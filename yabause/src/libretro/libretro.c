@@ -799,6 +799,7 @@ enum { YAB_VF_AUTO = 0, YAB_VF_NTSC = 1, YAB_VF_PAL = 2 };
 static int  opt_videoformat = YAB_VF_AUTO;
 static int  opt_videoformat_latched = VIDEOFORMATTYPE_NTSC;  /* for av_info/region */
 static int  opt_resolution_mode = 3;            /* RES_ORIGINAL */
+static int  opt_polygon_mode = PERSPECTIVE_CORRECTION_PLAIN;  /* plain perspective / +subdivision / CPU tess */
 static int  opt_rbg_resolution_mode = 0;        /* RBG_RES_ORIGINAL */
 static int  opt_rbg_use_compute_shader = 1;
 static int  opt_texcache_persist = 1;   /* on by default: the fence removed the old cost */
@@ -867,6 +868,28 @@ static void yab_options_read(void)
    if (opt_is("yabasanshiro_resolution_mode", "2x"))        opt_resolution_mode = 2;
    else if (opt_is("yabasanshiro_resolution_mode", "4x"))   opt_resolution_mode = 1;
    else                                                     opt_resolution_mode = 3;
+
+   /* Upstream libretro exposed this as "Polygon Mode"; the value names are kept
+      so existing front-end configs keep working.  Applied at YabauseInit only.
+      Default is plain perspective correction: quads are drawn as quads and only
+      degenerate ones take the triangle path, the pre-1.6.4 behaviour (fastest).
+      "perspective_correction_tess" is the 1.6.4 distortion-driven subdivision
+      (fixes the Need for Speed road/wall stripes, costs 1-2 fps on sprite-heavy
+      titles).  GPU tessellation is not offered: its stages are 310 es while the
+      fragment shaders it shares are 300 es, and this GLES driver refuses to link
+      a program that mixes shading-language versions (the machine stops on a
+      black screen).  A config that still asks for it falls back to plain
+      perspective correction instead of breaking the boot. */
+   if (opt_is("yabasanshiro_polygon_mode", "cpu_tesselation"))
+      opt_polygon_mode = CPU_TESSERATION;
+   else if (opt_is("yabasanshiro_polygon_mode", "perspective_correction_tess"))
+      opt_polygon_mode = PERSPECTIVE_CORRECTION;
+   else if (opt_is("yabasanshiro_polygon_mode", "gpu_tesselation")) {
+      opt_polygon_mode = PERSPECTIVE_CORRECTION_PLAIN;
+      LOG_WARN("option: GPU tessellation is not supported by the GLES renderer, using plain perspective correction");
+   }
+   else
+      opt_polygon_mode = PERSPECTIVE_CORRECTION_PLAIN;
 
    if (opt_is("yabasanshiro_rbg_resolution_mode", "2x"))         opt_rbg_resolution_mode = 1;
    else if (opt_is("yabasanshiro_rbg_resolution_mode", "720p"))  opt_rbg_resolution_mode = 2;
@@ -1135,7 +1158,9 @@ void LibretroEngineContextReset(void)
                gl_missing);
    if (engine_up) return;
    LOG_INFO("engine: YabauseInit (frontend consumer)");
+   LOG_INFO("option: polygon mode %d (0 perspective+subdiv, 1 CPU tess, 2 GPU tess, 3 plain perspective)", opt_polygon_mode);
    log_gl_state("before-init");
+
    Vdp2SetFrontendConsumer(1);
    {
       static yabauseinit_struct yinit;
@@ -1150,7 +1175,7 @@ void LibretroEngineContextReset(void)
       yinit.use_new_scsp    = 1;
       yinit.extend_backup   = 1;
       yinit.video_filter_type = 0;
-      yinit.polygon_generation_mode = PERSPECTIVE_CORRECTION;
+      yinit.polygon_generation_mode = opt_polygon_mode;   /* core option "Polygon Mode" */
       yinit.frameskip       = 0;
       yinit.resolution_mode = opt_resolution_mode;   /* core option, default RES_ORIGINAL */
       yinit.rbg_use_compute_shader = opt_rbg_use_compute_shader ? true : false;

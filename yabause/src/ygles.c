@@ -2182,6 +2182,18 @@ void YglCacheQuadGrowShading(YglSprite *input, float *colors, YglCache *cache)
       YglQuadGrowShading_in(input, NULL, colors, cache, 0);
     }
   }
+  else if (_Ygl->polygonmode == PERSPECTIVE_CORRECTION_PLAIN)
+  {
+    /* Pre-1.6.4: no distortion-driven subdivision, only degenerate quads. */
+    if (YglCheckTriangle(input->vertices))
+    {
+      YglTriangleGrowShading_in(input, NULL, colors, cache, 0);
+    }
+    else
+    {
+      YglQuadGrowShading_in(input, NULL, colors, cache, 0);
+    }
+  }
 }
 
 int YglQuadGrowShading(YglSprite *input, YglTexture *output, float *colors, YglCache *c)
@@ -2199,6 +2211,15 @@ int YglQuadGrowShading(YglSprite *input, YglTexture *output, float *colors, YglC
   else if (_Ygl->polygonmode == PERSPECTIVE_CORRECTION)
   {
     if (YglCheckTriangle(input->vertices) || TessFormNeeded(input, colors))
+    {
+      return YglTriangleGrowShading_in(input, output, colors, c, 1);
+    }
+    return YglQuadGrowShading_in(input, output, colors, c, 1);
+  }
+  else if (_Ygl->polygonmode == PERSPECTIVE_CORRECTION_PLAIN)
+  {
+    /* Pre-1.6.4: no distortion-driven subdivision, only degenerate quads. */
+    if (YglCheckTriangle(input->vertices))
     {
       return YglTriangleGrowShading_in(input, output, colors, c, 1);
     }
@@ -2367,7 +2388,10 @@ int YglTriangleGrowShading_in(YglSprite *input, YglTexture *output, float *color
       const float ex = v[0] - v[2] + v[4] - v[6], ey = v[1] - v[3] + v[5] - v[7];
       int nmin = (int)ceilf(sqrtf(sqrtf(ex * ex + ey * ey) * 0.5f));
       if (nmin > YGL_TESS_MAX) nmin = YGL_TESS_MAX;
-      if (_Ygl->polygonmode == PERSPECTIVE_CORRECTION && TessFormNeeded(input, colors))
+      if (_Ygl->polygonmode == PERSPECTIVE_CORRECTION_PLAIN) {
+        /* Pre-1.6.4 grid: size-based only, no distortion floor. */
+      }
+      else if (_Ygl->polygonmode == PERSPECTIVE_CORRECTION && TessFormNeeded(input, colors))
         tess_count = (nmin < 2) ? 2 : nmin;
       else if (tess_count < nmin) tess_count = nmin;
     } }

@@ -99,6 +99,21 @@ static struct retro_core_option_v2_definition option_defs_us[] = {
       "auto"
    },
    {
+      "yabasanshiro_polygon_mode",
+      "Polygon Mode (restart)",
+      NULL,
+      "Plain perspective correction is fastest. The tessellated variant also subdivides distorted flat-shaded quads (fixes road/wall stripes in some titles, 1-2 fps slower on sprite-heavy games). CPU tessellation subdivides every quad. GPU tessellation needs a desktop GL tessellation pipeline and is not offered here.",
+      NULL,
+      "video",
+      {
+         { "perspective_correction",      "Perspective Correct" },
+         { "perspective_correction_tess", "Perspective Correct + Subdivision" },
+         { "cpu_tesselation",             "CPU Tessellation" },
+         { NULL, NULL },
+      },
+      "perspective_correction"
+   },
+   {
       "yabasanshiro_resolution_mode",
       "Resolution Mode",
       NULL,
