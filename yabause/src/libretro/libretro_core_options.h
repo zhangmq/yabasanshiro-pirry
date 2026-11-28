@@ -99,6 +99,21 @@ static struct retro_core_option_v2_definition option_defs_us[] = {
       "auto"
    },
    {
+      "yabasanshiro_polygon_mode",
+      "Polygon Mode (restart)",
+      NULL,
+      "Plain perspective correction is fastest. The tessellated variant also subdivides distorted flat-shaded quads (fixes road/wall stripes in some titles, 1-2 fps slower on sprite-heavy games). CPU tessellation subdivides every quad. GPU tessellation needs a desktop GL tessellation pipeline and is not offered here.",
+      NULL,
+      "video",
+      {
+         { "perspective_correction",      "Perspective Correct" },
+         { "perspective_correction_tess", "Perspective Correct + Subdivision" },
+         { "cpu_tesselation",             "CPU Tessellation" },
+         { NULL, NULL },
+      },
+      "perspective_correction"
+   },
+   {
       "yabasanshiro_resolution_mode",
       "Resolution Mode",
       NULL,
@@ -187,39 +202,6 @@ static struct retro_core_option_v2_definition option_defs_us[] = {
    },
 
    /* ---- system -------------------------------------------------------- */
-   {
-      "yabasanshiro_scsp_timing",
-      "SCSP Timing (restart)",
-      NULL,
-      "machine: for games that do not start (or hang) because their mailbox "
-      "handshake needs exact timing. realtime: wall-clock sound CPU, full-rate audio.",
-      NULL,
-      "system",
-      {
-         { "machine",  "Machine (strict)" },
-         { "realtime", "Realtime (wall clock)" },
-         { NULL, NULL },
-      },
-      "realtime"
-   },
-   {
-      "yabasanshiro_vdp1_drawend",
-      "VDP1 Draw End",
-      NULL,
-      "When the SCU reports the VDP1 draw end. vdp1_time: as soon as the VDP1 has had its drawing "
-      "time, which is where the hardware raises it and what the emulator has always done. "
-      "field_boundary: hold the report for the VBlank IN boundary, needed by games whose DrawEnd "
-      "handler takes part in a master/slave handshake (Die Hard Trilogy); it costs frame pacing to "
-      "games that pace themselves on DrawEnd.",
-      NULL,
-      "system",
-      {
-         { "vdp1_time",      "VDP1 time" },
-         { "field_boundary", "Field boundary" },
-         { NULL, NULL },
-      },
-      "vdp1_time"
-   },
    {
       "yabasanshiro_sh2coretype",
       "SH2 Core (restart)",

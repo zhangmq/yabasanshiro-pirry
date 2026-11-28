@@ -191,6 +191,43 @@ YabEventQueue * q_scsp_frame_start;
 YabEventQueue * q_scsp_finish;
 
 
+#ifndef __LIBRETRO__
+/* Games that don't work with the default 4 MB RAM cart (from Mednafen ss/db.c cartdb[]):
+   Die Hard Trilogy hangs with any RAM cart -> none. Real Bout Garou Densetsu (and its demo, which shares
+   the ID with other discs, so match the name too) and Samurai Spirits Amakusa Kourin -> 1 MB.
+   Matched by product ID, swapped right after Cs2Init before the game runs.
+   Standalone only: the libretro front end selects the cart explicitly with the add-on cart core
+   option and per-game configs, so an automatic database here would override that choice. */
+static void CartListApply(yabauseinit_struct *init)
+{
+   static const struct { const char *id; const char *name; int type; } list[] = {
+      { "GS-9123",  NULL,        CART_NONE      },
+      { "T-16103H", NULL,        CART_NONE      },
+      { "T-3105G",  NULL,        CART_DRAM8MBIT },
+      { "T-99901G", "REAL BOUT", CART_DRAM8MBIT },
+      { "T-3116G",  NULL,        CART_DRAM8MBIT },
+   };
+   unsigned i;
+   if (init->carttype != CART_DRAM32MBIT || cdip == NULL) return;
+   memset(cdip->system, 0, sizeof(cdip->system));
+   Cs2GetIP(0);
+   if (memcmp(cdip->system, "SEGA SEGASATURN", 15) != 0) return;
+   for (i = 0; i < sizeof(list) / sizeof(list[0]); i++) {
+      if (strcmp(cdip->itemnum, list[i].id) != 0) continue;
+      if (list[i].name && strncmp(cdip->gamename, list[i].name, strlen(list[i].name)) != 0) continue;
+      CartDeInit();
+      if (CartInit(init->cartpath, list[i].type) != 0) {
+         CartInit(init->cartpath, CART_DRAM32MBIT);
+         MappedMemoryCartRemap();
+         return;
+      }
+      MappedMemoryCartRemap();
+      Cs2Area->carttype = list[i].type;
+      return;
+   }
+}
+#endif
+
 int YabauseInit(yabauseinit_struct *init)
 {
 
@@ -388,6 +425,9 @@ int YabauseInit(yabauseinit_struct *init)
       YabSetError(YAB_ERR_CANNOTINIT, _("CS2"));
       return -1;
    }
+#ifndef __LIBRETRO__
+   CartListApply(init);
+#endif
 
    if (ScuInit() != 0)
    {
@@ -980,30 +1020,14 @@ int YabauseEmulate(void) {
          if (yabsys.LineCount == yabsys.VBlankLineCount) {
 
 #if defined(ASYNC_SCSP)
-#ifdef __LIBRETRO__
-            /* CPUTIME and REALTIME only.  The machine-token SCSP thread follows
-               the grant published at the bottom of the emulation loop, so
-               clamping the counter to a whole field here would push the 68k
-               ahead of the SH-2 by the VBlank part of the field - the drift the
-               token mode exists to remove.  Both hooks are compiled out of the
-               standalone, which has no token mode. */
-            if (ScspGetMainMode() != SCSP_MAIN_MODE_MACHINE_TOKEN)
-#endif
-               setM68kCounter((u64)(44100 * 256 / 60) << SCSP_FRACTIONAL_BITS);
+            setM68kCounter((u64)(44100 * 256 / 60) << SCSP_FRACTIONAL_BITS);
 #endif
             PROFILE_START("vblankin");
             // VBlankIN
             SmpcINTBACKEnd();
             Vdp2VBlankIN();
 #if defined(ASYNC_SCSP)
-#ifdef __LIBRETRO__
-            /* CPUTIME only (SyncCPUtoSCSP does nothing for REALTIME): the machine
-               waits for the 68k to finish the field.  The machine-token mode is
-               one-way - the SCSP waits for the machine, never the other way
-               round - so it must not call this. */
-            if (ScspGetMainMode() != SCSP_MAIN_MODE_MACHINE_TOKEN)
-#endif
-               SyncCPUtoSCSP();
+            SyncCPUtoSCSP();
 #endif
             PROFILE_STOP("vblankin");
             CheatDoPatches();

@@ -120,7 +120,6 @@ static void disk_register_interface(void);
 
 /* engine-side caller mode: retro_run drains the VDP event queue (A+token) */
 extern void Vdp2SetFrontendConsumer(int on);
-extern void ScuSetDrawEndBoundary(int on);   /* scu.h: VDP1 draw-end delivery mode */
 extern void Vdp2SetRenderThreadHere(void);
 extern void Vdp2SetEventPostedHook(void (*fn)(void));
 extern int  Vdp2ConsumeFrontendEvent(void);
@@ -800,12 +799,12 @@ enum { YAB_VF_AUTO = 0, YAB_VF_NTSC = 1, YAB_VF_PAL = 2 };
 static int  opt_videoformat = YAB_VF_AUTO;
 static int  opt_videoformat_latched = VIDEOFORMATTYPE_NTSC;  /* for av_info/region */
 static int  opt_resolution_mode = 3;            /* RES_ORIGINAL */
+static int  opt_polygon_mode = PERSPECTIVE_CORRECTION_PLAIN;  /* plain perspective / +subdivision / CPU tess */
 static int  opt_rbg_resolution_mode = 0;        /* RBG_RES_ORIGINAL */
 static int  opt_rbg_use_compute_shader = 1;
 static int  opt_texcache_persist = 1;   /* on by default: the fence removed the old cost */
 static int  opt_interlace_half = 0;
 static int  opt_frameskip = 0;
-static int  opt_scsp_realtime;                  /* SCSP Timing: wall clock 68k? */
 static int  opt_sh2coretype = 3;                /* dynarec (DYNAREC_DEVMIYAX) */
 static int  opt_addon_cart = CART_DRAM32MBIT;
 /* "Region" core option: the area the emulated SMPC reports (smpc.c: SmpcInit).
@@ -870,6 +869,28 @@ static void yab_options_read(void)
    else if (opt_is("yabasanshiro_resolution_mode", "4x"))   opt_resolution_mode = 1;
    else                                                     opt_resolution_mode = 3;
 
+   /* Upstream libretro exposed this as "Polygon Mode"; the value names are kept
+      so existing front-end configs keep working.  Applied at YabauseInit only.
+      Default is plain perspective correction: quads are drawn as quads and only
+      degenerate ones take the triangle path, the pre-1.6.4 behaviour (fastest).
+      "perspective_correction_tess" is the 1.6.4 distortion-driven subdivision
+      (fixes the Need for Speed road/wall stripes, costs 1-2 fps on sprite-heavy
+      titles).  GPU tessellation is not offered: its stages are 310 es while the
+      fragment shaders it shares are 300 es, and this GLES driver refuses to link
+      a program that mixes shading-language versions (the machine stops on a
+      black screen).  A config that still asks for it falls back to plain
+      perspective correction instead of breaking the boot. */
+   if (opt_is("yabasanshiro_polygon_mode", "cpu_tesselation"))
+      opt_polygon_mode = CPU_TESSERATION;
+   else if (opt_is("yabasanshiro_polygon_mode", "perspective_correction_tess"))
+      opt_polygon_mode = PERSPECTIVE_CORRECTION;
+   else if (opt_is("yabasanshiro_polygon_mode", "gpu_tesselation")) {
+      opt_polygon_mode = PERSPECTIVE_CORRECTION_PLAIN;
+      LOG_WARN("option: GPU tessellation is not supported by the GLES renderer, using plain perspective correction");
+   }
+   else
+      opt_polygon_mode = PERSPECTIVE_CORRECTION_PLAIN;
+
    if (opt_is("yabasanshiro_rbg_resolution_mode", "2x"))         opt_rbg_resolution_mode = 1;
    else if (opt_is("yabasanshiro_rbg_resolution_mode", "720p"))  opt_rbg_resolution_mode = 2;
    else if (opt_is("yabasanshiro_rbg_resolution_mode", "1080p")) opt_rbg_resolution_mode = 3;
@@ -878,21 +899,12 @@ static void yab_options_read(void)
    opt_rbg_use_compute_shader = !opt_is("yabasanshiro_rbg_use_compute_shader", "disabled");
    opt_texcache_persist       = !opt_is("yabasanshiro_texcache_persist", "disabled");   /* default on */
    opt_interlace_half         =  opt_is("yabasanshiro_interlace_half", "enabled");
-   {
-      /* Off by default (the report follows the VDP1, as upstream does); only a game that needs
-         the report at the VBlank IN boundary asks for it, per game. */
-      const int boundary = opt_is("yabasanshiro_vdp1_drawend", "field_boundary");
-      ScuSetDrawEndBoundary(boundary);
-      LOG_INFO("option: vdp1 draw end = %s", boundary ? "field_boundary" : "vdp1_time");
-   }
    /* opt_is() cannot tell "the front end has no such option" from "the value is
-      something else".  For these two the table default is NOT the else branch,
-      so a missing answer must keep the declared default instead of flipping the
-      behaviour the menu shows (auto frameskip = on, SCSP timing = realtime). */
+      something else".  For auto frameskip the table default is NOT the else
+      branch, so a missing answer must keep the declared default instead of
+      flipping the behaviour the menu shows (on). */
    v = opt_str("yabasanshiro_frameskip");
    opt_frameskip     = (v == NULL) ? 1 : (strcmp(v, "auto")     == 0);
-   v = opt_str("yabasanshiro_scsp_timing");
-   opt_scsp_realtime = (v == NULL) ? 1 : (strcmp(v, "realtime") == 0);
 
    opt_sh2coretype = opt_is("yabasanshiro_sh2coretype", "interpreter")
                      ? SH2CORE_INTERPRETER : 3;
@@ -1146,7 +1158,9 @@ void LibretroEngineContextReset(void)
                gl_missing);
    if (engine_up) return;
    LOG_INFO("engine: YabauseInit (frontend consumer)");
+   LOG_INFO("option: polygon mode %d (0 perspective+subdiv, 1 CPU tess, 2 GPU tess, 3 plain perspective)", opt_polygon_mode);
    log_gl_state("before-init");
+
    Vdp2SetFrontendConsumer(1);
    {
       static yabauseinit_struct yinit;
@@ -1161,7 +1175,7 @@ void LibretroEngineContextReset(void)
       yinit.use_new_scsp    = 1;
       yinit.extend_backup   = 1;
       yinit.video_filter_type = 0;
-      yinit.polygon_generation_mode = PERSPECTIVE_CORRECTION;
+      yinit.polygon_generation_mode = opt_polygon_mode;   /* core option "Polygon Mode" */
       yinit.frameskip       = 0;
       yinit.resolution_mode = opt_resolution_mode;   /* core option, default RES_ORIGINAL */
       yinit.rbg_use_compute_shader = opt_rbg_use_compute_shader ? true : false;
@@ -1170,15 +1184,9 @@ void LibretroEngineContextReset(void)
          branches on these, so leaving them at their zero value is a silent config
          divergence (e.g. scsp_main_mode 0 = CpuTime changes the SCSP thread and
          makes SyncCPUtoSCSP wait every field).  See CONFIG-ALIGN-20261109.md. */
-      /* SCSP Timing core option.  Machine (strict, default): the 68k follows
-         the machine's emulated time one-way - it cannot run ahead of the SH-2
-         while the machine thread sits in a renderer join, and every SoundRam
-         access catches it up to the SH-2's instant.  Realtime: the original
-         wall-clock behaviour, full-rate clean audio but the 68k drifts ahead of
-         the main CPUs.  Latched here, so a change needs a restart.  See the
-         thread comment in scsp.c. */
-      yinit.scsp_main_mode  = opt_scsp_realtime ? SCSP_MAIN_MODE_REALTIME
-                                                : SCSP_MAIN_MODE_MACHINE_TOKEN;
+      /* Upstream timing: the SCSP thread paces the 68k on the wall clock (the
+         value the standalone and the upstream libretro front end pass). */
+      yinit.scsp_main_mode  = SCSP_MAIN_MODE_REALTIME;
       yinit.scsp_sync_count_per_frame = 1;    /* g_scsp_sync */
       yinit.rotate_screen   = 0;
       yinit.rbg_resolution_mode = opt_rbg_resolution_mode;

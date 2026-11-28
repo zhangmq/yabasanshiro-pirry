@@ -405,6 +405,8 @@ typedef enum
    PG_VFP1_GOURAUDSAHDING_SPD_TESS,
    PG_VDP2_DRAWFRAMEBUFF,
    PG_VDP2_DRAWFRAMEBUFF_DESTALPHA,
+   PG_VDP2_DRAWFRAMEBUFF_DESTALPHA_MSB_OFF,
+   PG_VDP2_DRAWFRAMEBUFF_DESTALPHA_MSB_ON,
    PG_VDP2_DRAWFRAMEBUFF_LESS_CCOL,
    PG_VDP2_DRAWFRAMEBUFF_EUQAL_CCOL,
    PG_VDP2_DRAWFRAMEBUFF_MORE_CCOL,
@@ -592,7 +594,11 @@ typedef enum
 {
 	PERSPECTIVE_CORRECTION = 0,
 	CPU_TESSERATION,
-	GPU_TESSERATION
+	GPU_TESSERATION,
+	/* Perspective correction without the distortion-driven subdivision: the
+	   pre-1.6.4 behaviour, where only degenerate quads take the triangle path.
+	   Only the libretro core selects it; the standalone front ends keep 0. */
+	PERSPECTIVE_CORRECTION_PLAIN
 } POLYGONMODE;
 
 typedef enum
