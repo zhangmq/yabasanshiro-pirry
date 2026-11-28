@@ -182,13 +182,27 @@ int g_vbe_armed = 0;              /* persists until the next swap field */
 int g_drawend_endless = 0;
 static unsigned char s_endless_seen[16384 / 8];
 extern "C" int Vdp1ListEndless(void) {
-  if (Vdp1Ram == NULL) return 0;
+  /* The verdict belongs to the list the renderer actually executed. At the frame-change
+     point Vdp1RamRender still holds the snapshot that was drawn for this field; the old code
+     re-walked live Vdp1Ram later, when the SH-2 had already started the next list. */
+  u8 *ram = Vdp1RamRender ? Vdp1RamRender : Vdp1Ram;
+  if (ram == NULL) return 0;
   memset(s_endless_seen, 0, sizeof(s_endless_seen));
-  u32 addr = 0, ret = 0; int has_ret = 0;
+  u32 addr = 0, ret = 0; int has_ret = 0; int empty_run = 0;
   for (int i = 0; i < 40000; i++) {
     const u32 a = addr & 0x7FFE0;
-    const u16 ctrl = T1ReadWord(Vdp1Ram, a);
+    const u16 ctrl = T1ReadWord(ram, a);
     if (ctrl & 0x8000) return 0;                                  /* END reached */
+    /* The renderer ends the list when it runs into unused RAM: four consecutive empty command
+       slots. An empty/zero-filled list must not be mistaken for an endless loop. */
+    if ((ctrl & 0x000F) > 11) return 0;                           /* the renderer aborts here */
+    {
+      int empty = 1;
+      for (int k = 0; k < 32; k += 2)
+        if (T1ReadWord(ram, (a + k) & 0x7FFFF)) { empty = 0; break; }
+      empty_run = empty ? empty_run + 1 : 0;
+      if (empty_run >= 4) return 0;
+    }
     if (!has_ret) {
       const u32 k = a >> 5;
       if (s_endless_seen[k >> 3] & (1u << (k & 7))) return 1;     /* loop */
@@ -196,8 +210,8 @@ extern "C" int Vdp1ListEndless(void) {
     }
     switch ((ctrl >> 12) & 3) {
       case 0: addr = a + 0x20; break;
-      case 1: addr = (u32)T1ReadWord(Vdp1Ram, a + 2) * 8; break;
-      case 2: if (!has_ret) { ret = a + 0x20; has_ret = 1; } addr = (u32)T1ReadWord(Vdp1Ram, a + 2) * 8; break;
+      case 1: addr = (u32)T1ReadWord(ram, a + 2) * 8; break;
+      case 2: if (!has_ret) { ret = a + 0x20; has_ret = 1; } addr = (u32)T1ReadWord(ram, a + 2) * 8; break;
       default: if (has_ret) { addr = ret; has_ret = 0; } else addr = a + 0x20; break;
     }
   }
@@ -205,10 +219,7 @@ extern "C" int Vdp1ListEndless(void) {
 }
 /* 1 while the endless list is still running */
 static int DrawEndStillEndless(void) {
-  if (!g_drawend_endless) return 0;
-  if (Vdp1ListEndless()) return 1;
-  g_drawend_endless = 0;
-  return 0;
+  return g_drawend_endless;   /* verdict computed once at the frame change, on the drawn list */
 }
 /* List with only clip/coordinate commands before END (max 16 commands, no call/return). */
 static int Vdp1ListDrawsNothing(void) {
