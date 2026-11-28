@@ -38,6 +38,13 @@
    table lists extension entry points only and none of the core ES 3.2 names the
    renderer calls. */
 
+/* RTLD_DEFAULT is only declared by glibc when _GNU_SOURCE is in effect, and
+   the include order differs between build hosts: ask for it explicitly rather
+   than relying on a define from the build system. */
+#if !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include <dlfcn.h>
 #include <stddef.h>
 #include <string.h>
