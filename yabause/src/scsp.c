@@ -5256,10 +5256,14 @@ scu_interrupt_handler (void)
 
 //////////////////////////////////////////////////////////////////////////////
 
+/* Set on every SH-2 read of sound RAM, checked by the dynarec idle loop detection. */
+volatile int g_sound_ram_read = 0;
+
 u8 FASTCALL
 SoundRamReadByte (u32 addr)
 {
   ScspCatchUp68k();
+  g_sound_ram_read = 1;
   addr &= 0xFFFFF;
   u8 val = 0;
 
@@ -5334,6 +5338,7 @@ u16 FASTCALL
 SoundRamReadWord (u32 addr)
 {
   ScspCatchUp68k();
+  g_sound_ram_read = 1;
   addr &= 0xFFFFF;
   u16 val = 0;
 
@@ -5378,6 +5383,7 @@ u32 FASTCALL
 SoundRamReadLong (u32 addr)
 {
   ScspCatchUp68k();
+  g_sound_ram_read = 1;
   addr &= 0xFFFFF;
   u32 val;
 

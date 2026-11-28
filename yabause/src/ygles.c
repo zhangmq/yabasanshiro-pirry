@@ -2148,6 +2148,17 @@ static int YglGetOptimalTessCount(const float * vertices) {
 
 static int YglQuadGrowShading_tesselation_in(YglSprite *input, YglTexture *output, float *colors, YglCache *c, int cash_flg);
 
+/* PERSPECTIVE_CORRECTION splits quads at v0-v2, VDP1 interpolates bilinearly along A-D/B-C. For
+   non-parallelograms that's off by up to |A-B+C-D|/4 px (stripes on NFS road/walls), so distorted
+   flat-shaded sprites above TESS_FORM_PIX go through the subdivided path. Gouraud quads are fine. */
+#define TESS_FORM_PIX 2.0f
+static INLINE int TessFormNeeded(const YglSprite *s, const float *colors) {
+  if (colors != NULL || s->dst != 1 || (s->w <= 1 && s->h <= 1)) return 0;
+  { const float *v = s->vertices;
+    const float ex = v[0] - v[2] + v[4] - v[6], ey = v[1] - v[3] + v[5] - v[7];
+    return (ex * ex + ey * ey > TESS_FORM_PIX * TESS_FORM_PIX); }
+}
+
 void YglCacheQuadGrowShading(YglSprite *input, float *colors, YglCache *cache)
 {
 
@@ -2162,7 +2173,7 @@ void YglCacheQuadGrowShading(YglSprite *input, float *colors, YglCache *cache)
   }
   else if (_Ygl->polygonmode == PERSPECTIVE_CORRECTION)
   {
-    if (YglCheckTriangle(input->vertices))
+    if (YglCheckTriangle(input->vertices) || TessFormNeeded(input, colors))
     {
       YglTriangleGrowShading_in(input, NULL, colors, cache, 0);
     }
@@ -2187,7 +2198,7 @@ int YglQuadGrowShading(YglSprite *input, YglTexture *output, float *colors, YglC
   }
   else if (_Ygl->polygonmode == PERSPECTIVE_CORRECTION)
   {
-    if (YglCheckTriangle(input->vertices))
+    if (YglCheckTriangle(input->vertices) || TessFormNeeded(input, colors))
     {
       return YglTriangleGrowShading_in(input, output, colors, c, 1);
     }
@@ -2349,6 +2360,16 @@ int YglTriangleGrowShading_in(YglSprite *input, YglTexture *output, float *color
     } else {
       tess_count = YglGetOptimalTessCount(input->vertices);
       if (tess_count < tmin) tess_count = tmin;     /* textured */
+    }
+    /* Error per cell is about |A-B+C-D|/(4 n^2) px, so n >= ceil(sqrt(|A-B+C-D|/2)) keeps it under half
+       a pixel. Capped at YGL_TESS_MAX. */
+    { const float *v = input->vertices;
+      const float ex = v[0] - v[2] + v[4] - v[6], ey = v[1] - v[3] + v[5] - v[7];
+      int nmin = (int)ceilf(sqrtf(sqrtf(ex * ex + ey * ey) * 0.5f));
+      if (nmin > YGL_TESS_MAX) nmin = YGL_TESS_MAX;
+      if (_Ygl->polygonmode == PERSPECTIVE_CORRECTION && TessFormNeeded(input, colors))
+        tess_count = (nmin < 2) ? 2 : nmin;
+      else if (tess_count < nmin) tess_count = nmin;
     } }
   float s_step = (float)(texv[2].s - texv[0].s) / (float)tess_count;
   float t_step = (float)(texv[2].t - texv[0].t) / (float)tess_count;
@@ -5165,6 +5186,8 @@ int YglCleanUpWindow(YglProgram *prg)
   return 0;
 }
 
+extern int g_destmsb_pass;
+
 void YglRenderDestinationAlpha(void)
 {
   YglLevel *level;
@@ -5323,6 +5346,7 @@ void YglRenderDestinationAlpha(void)
 
   for (i = from; i < _Ygl->vdp1_maxpri + 1; i++)
   {
+    int msb_pass = 0;
     if (((Vdp2Regs->CCCTL >> 6) & 0x01) == 0x01)
     {
       switch ((Vdp2Regs->SPCTL >> 12) & 0x3)
@@ -5361,22 +5385,21 @@ void YglRenderDestinationAlpha(void)
         }
         break;
       case 3:
-        /* SPCCCS == 3: the sprite ratio is selected per pixel by the MSB of the sprite colour
-           data, so a sprite that is not meant to be blended has to stay opaque. The
-           framebuffer composite has no MSB plane, but the sprite colour calculation ratio
-           index survives in the texel (bits 3-5 of the stored alpha), and a sprite whose
-           ratio register reads "top image : second image = 31 : 1" is a pixel that is drawn
-           as-is. Weighting the sprite with the destination alpha instead (blendfunc_src, as
-           the other three cases do) makes it disappear behind any VDP2 layer that stores
-           "1 : 31" in its alpha: the fighters in Dragon Ball Z - Shinbutouden vanished behind
-           the road overlay layer, which writes 0xFF - 31 * 8 = 7 there. Blending with the
-           sprite's own ratio keeps semitransparent sprites working and lets opaque ones win. */
-        glEnable(GL_BLEND);
-        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO);
+        /* SPCCCS=3: only MSB pixels get destination alpha, the rest is opaque (DBZ Shinbutouden
+           showed the background through sprites). Two passes below. */
+        msb_pass = 1;
         break;
       }
     }
-    if (Vdp1External.disptoggle & 0x01)
+    if ((Vdp1External.disptoggle & 0x01) && msb_pass)
+    {
+      g_destmsb_pass = 1; glDisable(GL_BLEND);
+      YglRenderFrameBuffer(i, i + 1);
+      g_destmsb_pass = 2; glEnable(GL_BLEND); glBlendFuncSeparate(blendfunc_src, blendfunc_dst, GL_ONE, GL_ZERO);
+      YglRenderFrameBuffer(i, i + 1);
+      g_destmsb_pass = 0;
+    }
+    else if (Vdp1External.disptoggle & 0x01)
     {
       YglRenderFrameBuffer(i, i + 1);
     }
