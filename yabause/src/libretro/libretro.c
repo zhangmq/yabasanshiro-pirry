@@ -120,7 +120,6 @@ static void disk_register_interface(void);
 
 /* engine-side caller mode: retro_run drains the VDP event queue (A+token) */
 extern void Vdp2SetFrontendConsumer(int on);
-extern void ScuSetDrawEndBoundary(int on);   /* scu.h: VDP1 draw-end delivery mode */
 extern void Vdp2SetRenderThreadHere(void);
 extern void Vdp2SetEventPostedHook(void (*fn)(void));
 extern int  Vdp2ConsumeFrontendEvent(void);
@@ -805,7 +804,6 @@ static int  opt_rbg_use_compute_shader = 1;
 static int  opt_texcache_persist = 1;   /* on by default: the fence removed the old cost */
 static int  opt_interlace_half = 0;
 static int  opt_frameskip = 0;
-static int  opt_scsp_realtime;                  /* SCSP Timing: wall clock 68k? */
 static int  opt_sh2coretype = 3;                /* dynarec (DYNAREC_DEVMIYAX) */
 static int  opt_addon_cart = CART_DRAM32MBIT;
 /* "Region" core option: the area the emulated SMPC reports (smpc.c: SmpcInit).
@@ -878,21 +876,12 @@ static void yab_options_read(void)
    opt_rbg_use_compute_shader = !opt_is("yabasanshiro_rbg_use_compute_shader", "disabled");
    opt_texcache_persist       = !opt_is("yabasanshiro_texcache_persist", "disabled");   /* default on */
    opt_interlace_half         =  opt_is("yabasanshiro_interlace_half", "enabled");
-   {
-      /* Off by default (the report follows the VDP1, as upstream does); only a game that needs
-         the report at the VBlank IN boundary asks for it, per game. */
-      const int boundary = opt_is("yabasanshiro_vdp1_drawend", "field_boundary");
-      ScuSetDrawEndBoundary(boundary);
-      LOG_INFO("option: vdp1 draw end = %s", boundary ? "field_boundary" : "vdp1_time");
-   }
    /* opt_is() cannot tell "the front end has no such option" from "the value is
-      something else".  For these two the table default is NOT the else branch,
-      so a missing answer must keep the declared default instead of flipping the
-      behaviour the menu shows (auto frameskip = on, SCSP timing = realtime). */
+      something else".  For auto frameskip the table default is NOT the else
+      branch, so a missing answer must keep the declared default instead of
+      flipping the behaviour the menu shows (on). */
    v = opt_str("yabasanshiro_frameskip");
    opt_frameskip     = (v == NULL) ? 1 : (strcmp(v, "auto")     == 0);
-   v = opt_str("yabasanshiro_scsp_timing");
-   opt_scsp_realtime = (v == NULL) ? 1 : (strcmp(v, "realtime") == 0);
 
    opt_sh2coretype = opt_is("yabasanshiro_sh2coretype", "interpreter")
                      ? SH2CORE_INTERPRETER : 3;
@@ -1170,15 +1159,9 @@ void LibretroEngineContextReset(void)
          branches on these, so leaving them at their zero value is a silent config
          divergence (e.g. scsp_main_mode 0 = CpuTime changes the SCSP thread and
          makes SyncCPUtoSCSP wait every field).  See CONFIG-ALIGN-20261109.md. */
-      /* SCSP Timing core option.  Machine (strict, default): the 68k follows
-         the machine's emulated time one-way - it cannot run ahead of the SH-2
-         while the machine thread sits in a renderer join, and every SoundRam
-         access catches it up to the SH-2's instant.  Realtime: the original
-         wall-clock behaviour, full-rate clean audio but the 68k drifts ahead of
-         the main CPUs.  Latched here, so a change needs a restart.  See the
-         thread comment in scsp.c. */
-      yinit.scsp_main_mode  = opt_scsp_realtime ? SCSP_MAIN_MODE_REALTIME
-                                                : SCSP_MAIN_MODE_MACHINE_TOKEN;
+      /* Upstream timing: the SCSP thread paces the 68k on the wall clock (the
+         value the standalone and the upstream libretro front end pass). */
+      yinit.scsp_main_mode  = SCSP_MAIN_MODE_REALTIME;
       yinit.scsp_sync_count_per_frame = 1;    /* g_scsp_sync */
       yinit.rotate_screen   = 0;
       yinit.rbg_resolution_mode = opt_rbg_resolution_mode;
