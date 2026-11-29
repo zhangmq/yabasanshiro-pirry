@@ -452,9 +452,9 @@ static void *machine_main(void *arg)
 }
 
 #ifdef LOG_ENABLED
-#define CORE_VERSION "1.6.3 (H700 port)"
+#define CORE_VERSION "1.6.4 (H700 port)"
 #else
-#define CORE_VERSION "1.6.3 (H700 port, logging off)"
+#define CORE_VERSION "1.6.4 (H700 port, logging off)"
 #endif
 
 #define AUDIO_FRAMES 735 /* 44100 Hz / 60 fps */
