@@ -43,8 +43,32 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 
 #include "VulkanTools.h"
 
+#ifdef __LIBRETRO__
+/* The front end creates the instance and the device (retro_hw_render_interface
+   _vulkan) and the core must use them as they are: a libretro core cannot bring
+   its own loader, and a second instance would not share the device the front
+   end hands to set_image.  Window_libretro.cpp owns those handles. */
+extern "C" VkInstance yabLibretroVkInstance(void);
+extern "C" VkPhysicalDevice yabLibretroVkGpu(void);
+extern "C" VkDevice yabLibretroVkDeviceHandle(void);
+extern "C" VkQueue yabLibretroVkQueueHandle(void);
+extern "C" uint32_t yabLibretroVkQueueIndex(void);
+#endif
+
 Renderer::Renderer()
 {
+#ifdef __LIBRETRO__
+  _instance = yabLibretroVkInstance();
+  _gpu      = yabLibretroVkGpu();
+  _device   = yabLibretroVkDeviceHandle();
+  _queue    = yabLibretroVkQueueHandle();
+  _queueCompute = _queue;
+  _graphics_family_index = yabLibretroVkQueueIndex();
+  _compute_family_index  = _graphics_family_index;
+  vkGetPhysicalDeviceProperties(_gpu, &_gpu_properties);
+  vkGetPhysicalDeviceMemoryProperties(_gpu, &_gpu_memory_properties);
+  return;
+#else
   LOGI("InitPlatform in");
   InitPlatform();
   LOGI("InitPlatform out");
@@ -61,12 +85,16 @@ Renderer::Renderer()
   LOGI("_InitDevice in");
   _InitDevice();
   LOGI("_InitDevice out");
+#endif /* __LIBRETRO__ */
 }
 
 Renderer::~Renderer()
 {
   delete _window;
-
+#ifdef __LIBRETRO__
+  /* The device and the instance belong to the front end. */
+  return;
+#endif
   _DeInitDevice();
 #if 0 //_DEBUG
   _DeInitDebug();

@@ -154,6 +154,50 @@ extern "C" void yabLibretroVkSetInterface(void *iface)
    g_iface = (retro_hw_render_interface_vulkan *)iface;
 }
 
+/* The renderer's device layer asks for these (Renderer.cpp, libretro build). */
+extern "C" VkInstance yabLibretroVkInstance(void)
+{
+   return g_iface != NULL ? g_iface->instance : VK_NULL_HANDLE;
+}
+extern "C" VkPhysicalDevice yabLibretroVkGpu(void)
+{
+   return g_iface != NULL ? g_iface->gpu : VK_NULL_HANDLE;
+}
+extern "C" VkDevice yabLibretroVkDeviceHandle(void)
+{
+   return g_iface != NULL ? g_iface->device : VK_NULL_HANDLE;
+}
+extern "C" VkQueue yabLibretroVkQueueHandle(void)
+{
+   return g_iface != NULL ? g_iface->queue : VK_NULL_HANDLE;
+}
+extern "C" uint32_t yabLibretroVkQueueIndex(void)
+{
+   return g_iface != NULL ? g_iface->queue_index : 0;
+}
+
+/* The bootstrap: mirror what the standalone entry point does (open the window,
+   hand the renderer to VIDVulkan, let it initialise) with the front end's
+   device.  Called by libretro.c after SET_HW_RENDER. */
+extern "C" int yabLibretroVkStartRenderer(unsigned width, unsigned height)
+{
+   static Renderer *renderer;
+   int rtn;
+
+   if (g_iface == NULL)
+      return -1;
+   if (renderer == NULL)
+      renderer = new Renderer();
+   renderer->OpenWindow(width, height, "yabause libretro", NULL);
+   VIDVulkan::getInstance()->setRenderer(renderer);
+   rtn = VIDVulkan::getInstance()->init();
+   if (rtn != 0) {
+      LOG_WARN("vkr: VIDVulkan::init failed (%d)", rtn);
+      return rtn;
+   }
+   return 0;
+}
+
 extern "C" int yabLibretroVkUp(void)
 {
    return g_iface != NULL && g_up ? 1 : 0;
