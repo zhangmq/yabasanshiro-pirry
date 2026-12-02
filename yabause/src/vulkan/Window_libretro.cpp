@@ -420,7 +420,15 @@ void Window::EndRender(std::vector<VkSemaphore> wait_semaphores)
    (void)wait_semaphores;
 }
 
-VkRenderPass Window::GetVulkanRenderPass()      { return _render_pass; }
+VkRenderPass Window::GetVulkanRenderPass()
+{
+   /* The renderer asks for the pass while it initialises, i.e. before the first
+      field, and builds its pipelines against it.  Build the pass and the images
+      on that first ask, so a pipeline never sees VK_NULL_HANDLE. */
+   if (_render_pass == VK_NULL_HANDLE)
+      BeginRender();
+   return _render_pass;
+}
 VkRenderPass Window::GetVulkanKeepRenderPass()  { return _render_pass; }
 VkExtent2D Window::GetVulkanSurfaceSize()
 {

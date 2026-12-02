@@ -2715,6 +2715,17 @@ void RBGGeneratorVulkan::init(VIDVulkan * vulkan, int width, int height) {
   VkDevice device = vulkan->getDevice();
   vk::Device d(device);
   resize(width,height);
+
+  /* The compute shader's workgroup size is substituted into its source, and the
+     dispatch below is tex_width_/16 by tex_height_/16, so it has to be 16x16.
+     Only the GL generator used to fill this buffer (from the GL limit); on a
+     Vulkan-only run it stayed empty, the compiled source therefore carried no
+     "#version" line, and glslang answered "not supported with this profile:
+     none" for every built-in it then tried to parse. */
+  {
+    int length = sizeof(prg_generate_rbg_base) + 256;
+    snprintf(prg_generate_rbg, length, prg_generate_rbg_base, 16, 16);
+  }
   if (queue) return;
 
   //queue = vk::Queue(vulkan->getVulkanQueue()); //d.getQueue(vulkan->getVulkanComputeQueueFamilyIndex(), 0);
