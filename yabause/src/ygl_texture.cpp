@@ -2817,6 +2817,14 @@ void RBGGeneratorVulkan::init(VIDVulkan * vulkan, int width, int height) {
   Compiler compiler;
   CompileOptions options;
   options.SetOptimizationLevel(shaderc_optimization_level_performance);
+#ifdef HAVE_VULKAN
+  /* These programs are SPIR-V for Vulkan, and their sources say
+     "#version 310 es": without a target environment glslang parses them with
+     profile "none" and rejects the ES built-ins ("'double' : not supported
+     with this profile: none"). */
+  options.SetTargetEnvironment(shaderc_target_env_vulkan,
+                             shaderc_env_version_vulkan_1_0);
+#endif
   SpvCompilationResult result = compiler.CompileGlslToSpv(
     target,
     shaderc_compute_shader,
@@ -2998,6 +3006,10 @@ vk::Pipeline RBGGeneratorVulkan::compile_color_dot(
   CompileOptions options;
   options.SetOptimizationLevel(shaderc_optimization_level_performance);
   //options.SetOptimizationLevel(shaderc_optimization_level_zero);
+#ifdef HAVE_VULKAN
+  options.SetTargetEnvironment(shaderc_target_env_vulkan,
+                             shaderc_env_version_vulkan_1_0);
+#endif
   SpvCompilationResult result = compiler.CompileGlslToSpv(
     target,
     shaderc_compute_shader,

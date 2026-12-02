@@ -1916,6 +1916,14 @@ void Vdp1Renderer::genClearPipeline() {
   Compiler compiler;
   CompileOptions options;
   options.SetOptimizationLevel(shaderc_optimization_level_performance);
+#ifdef HAVE_VULKAN
+/* SPIR-V for Vulkan from sources that say "#version 310 es": without a target
+   environment glslang parses them with profile "none" and rejects the ES
+   built-ins ("'double' : not supported with this profile: none"). */
+options.SetTargetEnvironment(shaderc_target_env_vulkan,
+                               shaderc_env_version_vulkan_1_0);
+#endif
+
 
   SpvCompilationResult result = compiler.CompileGlslToSpv(
     get_shader_header() + vertexShaderName,
