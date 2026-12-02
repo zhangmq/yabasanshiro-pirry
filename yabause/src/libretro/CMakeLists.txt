@@ -206,6 +206,11 @@ if(YAB_LIBRETRO_VULKAN)
       ${YAB_VK_HPP} ${YAB_VK_GLM} ${YAB_VK_SHADERC}
       ${ENGINE_DIR}/vulkan ${ENGINE_DIR}/vulkan/include
       ${ENGINE_DIR} ${ENGINE_DIR}/nanovg ${CMAKE_CURRENT_SOURCE_DIR})
+   # _OGLES3_ is required: ygl.h declares the GL entry points behind it and the
+   # renderer reuses those headers.  It also makes the shader sources say
+   # "#version 310 es", which is what the renderer's shaderc calls have to be
+   # told to target (Vulkan) -- without a target environment glslang rejects
+   # them with "not supported with this profile: none".
    target_compile_definitions(yab_vk_old PRIVATE
       HAVE_VULKAN=1 BUILD_USE_GLFW=1 __LIBRETRO__ _OGLES3_
       HAVE_LIBGL=1 HAVE_STDINT_H=1 ARCH_IS_LINUX=1)
