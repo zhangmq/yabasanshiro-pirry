@@ -161,6 +161,56 @@ set(ENGINE_SOURCES
 
 )
 
+# ---------------------------------------------------------------------------
+# The old Vulkan renderer (yabause/src/vulkan: devMiyax's standalone backend).
+# Stage 1: compile it into this build as its own object library, so the port can
+# grow its libretro pieces (front-end device, no swapchain) without touching the
+# default build lines.  Nothing here is linked into the core yet.
+#
+# The renderer assumes a window it owns (GLFW/XCB + swapchain); that layer is
+# what the port replaces.  Until it is replaced, this only proves the sources
+# compile against the host's headers.
+option(YAB_LIBRETRO_VULKAN "Compile the Vulkan video backend (yabause/src/vulkan)" OFF)
+if(YAB_LIBRETRO_VULKAN)
+   find_path(YAB_VK_HPP      vulkan/vulkan.hpp)
+   find_path(YAB_VK_GLM      glm/glm.hpp)
+   find_path(YAB_VK_SHADERC  shaderc/shaderc.hpp)
+   find_library(YAB_VK_SHADERC_LIB NAMES shaderc_shared shaderc)
+   find_library(YAB_VK_LOADER      NAMES vulkan)
+   foreach(_inc ${YAB_VK_HPP} ${YAB_VK_GLM} ${YAB_VK_SHADERC})
+      if(NOT _inc)
+         message(FATAL_ERROR "YAB_LIBRETRO_VULKAN=ON but a header is missing "
+                             "(vulkan/vulkan.hpp, glm/glm.hpp, shaderc/shaderc.hpp)")
+      endif()
+   endforeach()
+   if(NOT YAB_VK_SHADERC_LIB OR NOT YAB_VK_LOADER)
+      message(FATAL_ERROR "YAB_LIBRETRO_VULKAN=ON but shaderc or the Vulkan loader is missing")
+   endif()
+   set(YAB_VK_OLD_SOURCES
+      ${ENGINE_DIR}/vulkan/FramebufferRenderer.cpp
+      ${ENGINE_DIR}/vulkan/Renderer.cpp
+      ${ENGINE_DIR}/vulkan/Shared.cpp
+      ${ENGINE_DIR}/vulkan/TextureManager.cpp
+      ${ENGINE_DIR}/vulkan/Vdp1Renderer.cpp
+      ${ENGINE_DIR}/vulkan/VdpPipeline.cpp
+      ${ENGINE_DIR}/vulkan/VdpPipelineFactory.cpp
+      ${ENGINE_DIR}/vulkan/VertexManager.cpp
+      ${ENGINE_DIR}/vulkan/VIDVulkan.cpp
+      ${ENGINE_DIR}/vulkan/VulkanScene.cpp
+      ${ENGINE_DIR}/vulkan/VulkanTools.cpp
+      ${ENGINE_DIR}/vulkan/Window_libretro.cpp
+      ${ENGINE_DIR}/vulkan/WindowRenderer.cpp
+      ${ENGINE_DIR}/nanovg/nanovg_vulkan_osdcore.cpp)
+   add_library(yab_vk_old OBJECT ${YAB_VK_OLD_SOURCES})
+   target_include_directories(yab_vk_old PRIVATE
+      ${YAB_VK_HPP} ${YAB_VK_GLM} ${YAB_VK_SHADERC}
+      ${ENGINE_DIR}/vulkan ${ENGINE_DIR}/vulkan/include
+      ${ENGINE_DIR} ${ENGINE_DIR}/nanovg ${CMAKE_CURRENT_SOURCE_DIR})
+   target_compile_definitions(yab_vk_old PRIVATE
+      HAVE_VULKAN=1 BUILD_USE_GLFW=1 __LIBRETRO__ _OGLES3_
+      HAVE_LIBGL=1 HAVE_STDINT_H=1 ARCH_IS_LINUX=1)
+endif()
+
 add_library(yabasanshiro_libretro SHARED
    libretro.c
    engine/vdp2.cpp
