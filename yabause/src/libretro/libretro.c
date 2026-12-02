@@ -36,6 +36,9 @@
 
 #include "libretro.h"
 #include "libretro_core_options.h"   /* core options v2 table */
+#ifdef HAVE_VULKAN
+#include "vulkan/VIDVulkanCInterface.h"   /* VIDCORE_VULKAN, CVIDVulkan */
+#endif
 #include "log.h"
 #include <pthread.h>
 #include <signal.h>
@@ -1145,8 +1148,32 @@ static void yab_osd(int level, unsigned priority, unsigned duration_ms,
    }
 }
 
+/* Set when the front end prefers a Vulkan context: the engine then runs the
+   Vulkan renderer (yabause/src/vulkan) instead of the GL one. */
+static int hw_is_vulkan;
+
 void LibretroEngineContextReset(void)
 {
+   if (hw_is_vulkan) {
+#ifdef HAVE_VULKAN
+      /* The front end created the device; hand it over and let the renderer
+         initialise on it.  Geometry starts at the boot mode, the first field
+         publishes the real one. */
+      extern int yabLibretroVkStartRenderer(unsigned width, unsigned height);
+      const struct retro_hw_render_interface *iface = NULL;
+      if (environ_cb != NULL &&
+          environ_cb(RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE, &iface) &&
+          iface != NULL && iface->interface_type == RETRO_HW_RENDER_INTERFACE_VULKAN) {
+         extern void yabLibretroVkSetInterface(void *iface);
+         yabLibretroVkSetInterface((void *)iface);
+         if (yabLibretroVkStartRenderer(320, 224) != 0)
+            LOG_WARN("engine: the Vulkan renderer failed to start");
+      } else {
+         LOG_WARN("engine: the front end gave no Vulkan render interface");
+      }
+#endif
+      return;
+   }
    /* The front end's context is current here, and its callback is the only
       thing that knows where this context's entry points live: fill the table
       before the first GL call, which is log_gl_state() right below.  Nothing
@@ -1166,7 +1193,11 @@ void LibretroEngineContextReset(void)
       static yabauseinit_struct yinit;
       memset(&yinit, 0, sizeof(yinit));
       yinit.sh2coretype     = opt_sh2coretype;   /* core option "SH2 Core" */
+#ifdef HAVE_VULKAN
+      yinit.vidcoretype     = hw_is_vulkan ? VIDCORE_VULKAN : VIDCORE_OGL;
+#else
       yinit.vidcoretype     = VIDCORE_OGL;
+#endif
       yinit.sndcoretype     = SNDCORE_LIBRETRO;   /* SCSP thread -> retro_run -> audio_batch_cb */
       yinit.m68kcoretype    = M68KCORE_MUSASHI;
       yinit.percoretype     = PERCORE_LIBRETRO;   /* pad on port 1, see PERLIBRETROJoy */
@@ -2974,6 +3005,31 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
       set_environment: the front end creates the context only once the content
       is accepted, and a front end that refuses GLES3 has to fail the load
       here -- this core has no software frame path to fall back to. */
+#ifdef HAVE_VULKAN
+   /* A front end that prefers Vulkan gets a Vulkan context and the Vulkan
+      renderer; every other front end keeps the GLES3 path unchanged. */
+   {
+      unsigned pref = RETRO_HW_CONTEXT_NONE;
+      if (environ_cb != NULL)
+         environ_cb(RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, &pref);
+      if (pref == RETRO_HW_CONTEXT_VULKAN) {
+         memset(&hw, 0, sizeof(hw));
+         hw.context_type    = RETRO_HW_CONTEXT_VULKAN;
+         hw.version_major   = 1;
+         hw.version_minor   = 1;
+         hw.context_reset   = LibretroEngineContextReset;
+         hw.context_destroy = LibretroEngineContextDestroy;
+         if (environ_cb == NULL || !environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw)) {
+            yab_osd(LOG_LVL_ERROR, 3, 5000,
+                    "front end refused SET_HW_RENDER(Vulkan); failing the load");
+            return false;
+         }
+         hw_is_vulkan = 1;
+         LOG_INFO("engine: Vulkan context requested");
+         goto hw_ready;
+      }
+   }
+#endif
    memset(&hw, 0, sizeof(hw));
    hw.context_type       = RETRO_HW_CONTEXT_OPENGLES3;
    hw.version_major      = 3;
@@ -2990,6 +3046,9 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
       return false;
    }
 
+#ifdef HAVE_VULKAN
+hw_ready:
+#endif
    /* The front end owns these two directories and may have changed them for
       this content: ask again before anything builds a path from them. */
    resolve_frontend_paths(environ_cb, 1);

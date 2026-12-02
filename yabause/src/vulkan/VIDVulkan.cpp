@@ -898,6 +898,20 @@ void VIDVulkan::Vdp2DrawEnd(void)
 
   vkEndCommandBuffer(_command_buffers[fi]);
 
+#ifdef __LIBRETRO__
+  /* libretro: the front end owns the queue and the images, and there is no
+     swapchain to present to.  Submit this field's command buffer on the front
+     end's queue, hand the image over with set_image, and let the core's present
+     point (YuiSwapBuffers) report it.  Everything below is the standalone
+     renderer's own submission and swapchain present. */
+  {
+    extern int yabLibretroVkSubmitAndPresent(VkCommandBuffer cmd);
+    extern void YuiSwapBuffers(void);
+    if (yabLibretroVkSubmitAndPresent(_command_buffers[fi]) == 0)
+      YuiSwapBuffers();
+  }
+  return;
+#endif
 
   vector<VkSemaphore> waitSem;
 

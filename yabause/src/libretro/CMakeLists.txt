@@ -257,4 +257,14 @@ target_link_libraries(yabasanshiro_libretro PRIVATE
    chdr-static flac-static lzma-static crypto-static ${ZLIB_INSTALL}/lib/libz.a
    pthread dl m)
 
+if(YAB_LIBRETRO_VULKAN)
+   # Link the Vulkan renderer into this build only: the default lines stay as
+   # they are (no Vulkan headers, no shaderc, no loader).
+   target_sources(yabasanshiro_libretro PRIVATE $<TARGET_OBJECTS:yab_vk_old>)
+   target_include_directories(yabasanshiro_libretro PRIVATE
+      ${YAB_VK_HPP} ${YAB_VK_GLM} ${YAB_VK_SHADERC} ${ENGINE_DIR}/vulkan/include)
+   target_compile_definitions(yabasanshiro_libretro PRIVATE HAVE_VULKAN=1)
+   target_link_libraries(yabasanshiro_libretro PRIVATE ${YAB_VK_SHADERC_LIB} ${YAB_VK_LOADER})
+endif()
+
 set_target_properties(yabasanshiro_libretro PROPERTIES PREFIX "" OUTPUT_NAME "yabasanshiro_libretro")
