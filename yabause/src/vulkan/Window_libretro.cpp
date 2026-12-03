@@ -620,6 +620,23 @@ extern "C" void yabLibretroVkDeviceWaitIdle(VkDevice device)
 
 /* The field's command buffer, remembered from Vdp2DrawEnd and handed over at the
    present point. */
+/* One completion semaphore per slot: the renderer submits the field itself and
+   signals this one, and the front end waits on it before sampling the image --
+   the contract's "image plus semaphores" form of set_image.  Created on first
+   use, reused for the lifetime of the window. */
+static VkSemaphore g_slot_sem[8] = { VK_NULL_HANDLE };
+extern "C" VkSemaphore yabLibretroVkSlotSemaphore(unsigned slot)
+{
+   if (slot >= 8 || g_iface == NULL)
+      return VK_NULL_HANDLE;
+   if (g_slot_sem[slot] == VK_NULL_HANDLE) {
+      VkSemaphoreCreateInfo sci = {};
+      sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+      if (vkCreateSemaphore(g_iface->device, &sci, NULL, &g_slot_sem[slot]) != VK_SUCCESS)
+         g_slot_sem[slot] = VK_NULL_HANDLE;
+   }
+   return g_slot_sem[slot];
+}
 static VkCommandBuffer g_pending_cmd;
 static unsigned        g_pending_slot;
 static bool            g_pending_valid;
@@ -655,14 +672,23 @@ extern "C" int yabLibretroVkPresentFrame(void)
 
    /* The slot's own record, not a stack copy: the front end may keep the pointer
       past this call (see g_slot_image). */
-   g_iface->set_image(g_iface->handle, &g_slot_image[slot], 0, NULL,
-                      g_iface->queue_index);
-
-   if (g_iface->set_command_buffers == NULL) {
-      LOG_WARN("vkr: the front end provides no set_command_buffers");
-      return -1;
+   /* The renderer already submitted the field and signalled this slot's
+      semaphore (see VIDVulkan::Vdp2DrawEnd), so the image is final: the front
+      end only waits for it and samples it.  No command buffer is handed over --
+      the field must not be assembled at present time, or the front end's present
+      would carry our whole workload and stop being a swap. */
+   {
+      VkSemaphore sem = yabLibretroVkSlotSemaphore(slot);
+      g_iface->set_image(g_iface->handle, &g_slot_image[slot],
+                         sem != VK_NULL_HANDLE ? 1u : 0u,
+                         sem != VK_NULL_HANDLE ? &sem : NULL,
+                         /* The renderer submits on the front end's own queue, so
+                            the semaphore and the image are in that queue's
+                            family; RA only copies the semaphores out of this
+                            call (vulkan_set_image), so the family is nominal. */
+                         0u);
    }
-   g_iface->set_command_buffers(g_iface->handle, 1, &cmd);
+   (void)cmd;
    return 0;
 }
 
