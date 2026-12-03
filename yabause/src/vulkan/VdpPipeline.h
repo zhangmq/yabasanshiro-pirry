@@ -72,11 +72,13 @@ public:
     this->vulkan = vulkan;
   }
 
-  VkShaderModule getShader(uint32_t id);
   std::string get_shader_header();
-  
 
-  VkShaderModule compileShader(uint32_t id, const string & code, int type);
+  /* Shader modules are cached by the text that is actually handed to shaderc
+     (header included) and by the stage, not by the pipeline id: several ids use
+     byte-identical GLSL and differ only in pipeline state or in the uniform
+     contents, so keying on the id compiled the same source over and over. */
+  VkShaderModule getOrCompileShader(const string & code, int type);
 
 private:
   VIDVulkan * vulkan;
@@ -85,7 +87,8 @@ private:
 
   }
 
-  map<uint32_t, VkShaderModule> shaders;
+  map<string, VkShaderModule> shaders;   /* key: "<stage>|<compiled text>" */
+  int compile_count = 0;                 /* modules actually compiled */
 
 };
 

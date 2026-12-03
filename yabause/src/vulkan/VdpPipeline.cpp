@@ -41,18 +41,10 @@ const int VdpPipeline::bindIdWindow = 4;
 
 
 
-VkShaderModule ShaderManager::getShader(uint32_t id) {
-    auto it = shaders.find(id);
-    if (it == shaders.end()) {
-      return 0; // not found
-    }
-  return it->second;
-}
-
 ShaderManager::~ShaderManager() {
   const VkDevice device = vulkan->getDevice();
-  for (int i = 0; i < shaders.size(); i++) {
-    vkDestroyShaderModule(device, shaders[i], nullptr);
+  for (auto &entry : shaders) {
+    vkDestroyShaderModule(device, entry.second, nullptr);
   }
 }
 
@@ -66,12 +58,15 @@ std::string ShaderManager::get_shader_header() {
 #endif
 }
 
-VkShaderModule ShaderManager::compileShader(uint32_t id, const string & code, int type) {
+VkShaderModule ShaderManager::getOrCompileShader(const string & code, int type) {
     const VkDevice device = vulkan->getDevice();
 
-    LOGI("%s%d", "compiling: ", id);
-
     string target = get_shader_header() + code;
+    string key = std::to_string(type) + "|" + target;
+
+    auto it = shaders.find(key);
+    if (it != shaders.end())
+      return it->second;
 
     Compiler compiler;
     CompileOptions options;
@@ -91,6 +86,7 @@ options.SetTargetEnvironment(shaderc_target_env_vulkan,
       "VdpPipeline",
       options);
 
+    LOGI("shader module #%d (stage %d, %u bytes)", ++compile_count, type, (unsigned)target.size());
     LOGI("%s%d", "erros: ", (int)result.GetNumErrors());
     if (result.GetNumErrors() != 0) {
       LOGI("%s%s", "messages: ", result.GetErrorMessage().c_str());
@@ -107,7 +103,7 @@ options.SetTargetEnvironment(shaderc_target_env_vulkan,
     if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
       throw std::runtime_error("failed to create shader module!");
     }
-    shaders[id] = shaderModule;
+    shaders[key] = shaderModule;
     return shaderModule;
 }
 
@@ -275,12 +271,8 @@ std::string VdpPipeline::get_shader_header() {
 
 VkShaderModule VdpPipeline::compileShader(const string & code, int type) {
   ShaderManager * sm = ShaderManager::getInstance();
-  VkShaderModule shaderModule = sm->getShader(prgid | (type << 16));
-  if (shaderModule == 0) {
-    sm->setVulkan(vulkan);
-    shaderModule = sm->compileShader(prgid | (type << 16), code, type);
-  }
-  return shaderModule;
+  sm->setVulkan(vulkan);
+  return sm->getOrCompileShader(code, type);
 }
 
 void VdpPipeline::moveToVertexBuffer(const vector<Vertex> & vertices, const vector<uint16_t> & indices) {
