@@ -232,7 +232,7 @@ int Ygl_uniformVdp1CommonParam(void * p){
     glBindTexture(GL_TEXTURE_2D, _Ygl->vdp1FrameBuff[_Ygl->drawframe]);
     glUniform1i(param->fbowidth, _Ygl->width);
     glUniform1i(param->fboheight, _Ygl->height);
-#if !defined(_OGLES3_)
+#if !defined(_OGLES3_) && !defined(__LIBRETRO__)
     if (glTextureBarrierNV) glTextureBarrierNV();
 #elif defined(IOS)
 #else
@@ -855,7 +855,7 @@ int Ygl_uniformPerLineAlpha(void * p)
   prg->preblendmode = prg->blendmode;
   prg->blendmode = 0;
 
-#if !defined(_OGLES3_)
+#if !defined(_OGLES3_) && !defined(__LIBRETRO__)
   glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0, strlen(__FUNCTION__), __FUNCTION__);
 #endif
 
@@ -956,7 +956,7 @@ int Ygl_uniformNormal_blur(void * p)
 {
   YglProgram * prg;
   prg = p;
-#if !defined(_OGLES3_)
+#if !defined(_OGLES3_) && !defined(__LIBRETRO__)
   glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0, strlen(__FUNCTION__), __FUNCTION__);
 #endif
 
@@ -1106,7 +1106,7 @@ int Ygl_uniformWindow(void * p )
 {
    YglProgram * prg;
    prg = p;
-#if !defined(_OGLES3_)
+#if !defined(_OGLES3_) && !defined(__LIBRETRO__)
    glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0, strlen(__FUNCTION__), __FUNCTION__);
 #endif
    YglUseProgramCached(prg->prgid );
@@ -1173,7 +1173,7 @@ int Ygl_uniformVdp1Normal(void * p )
 {
    YglProgram * prg;
    prg = p;
-#if !defined(_OGLES3_)
+#if !defined(_OGLES3_) && !defined(__LIBRETRO__)
    glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0, strlen(__FUNCTION__), __FUNCTION__);
 #endif
    glEnableVertexAttribArray(prg->vertexp);
@@ -2008,7 +2008,7 @@ int Ygl_uniformStartUserClip(void * p )
 {
    YglProgram * prg;
    prg = p;
-#if !defined(_OGLES3_)
+#if !defined(_OGLES3_) && !defined(__LIBRETRO__)
    glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0, strlen(__FUNCTION__), __FUNCTION__);
 #endif
 

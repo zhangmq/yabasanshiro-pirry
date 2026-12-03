@@ -3064,18 +3064,38 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
    }
 #endif
    memset(&hw, 0, sizeof(hw));
+#if defined(YAB_GL_DESKTOP)
+   /* Host build.  The renderer draws from client memory (glVertexAttribPointer
+      with no buffer object bound) and reads glGetString(GL_EXTENSIONS), so it
+      needs a compatibility profile: a GL 3.2+ core profile rejects both.
+      RETRO_HW_CONTEXT_OPENGL is documented as "driver can choose to use latest
+      compatibility context", and RetroArch turns any request of 3.2 or newer
+      into a core profile unconditionally, so 2.0 is the version that yields the
+      newest compatibility context (the host's driver answers 4.6, which the
+      desktop shader variants need). */
+   hw.context_type       = RETRO_HW_CONTEXT_OPENGL;
+   hw.version_major      = 2;
+   hw.version_minor      = 0;
+#else
    hw.context_type       = RETRO_HW_CONTEXT_OPENGLES3;
    hw.version_major      = 3;
    hw.version_minor      = 0;
+#endif
    hw.depth              = true;
    hw.stencil            = true;
    hw.bottom_left_origin = true;
    hw.context_reset      = LibretroEngineContextReset;
    hw.context_destroy    = LibretroEngineContextDestroy;
    if (environ_cb == NULL || !environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw)) {
+#if defined(YAB_GL_DESKTOP)
+      yab_osd(LOG_LVL_ERROR, 3, 5000,
+              "front end refused SET_HW_RENDER(desktop GL); no software path, "
+              "failing the load");
+#else
       yab_osd(LOG_LVL_ERROR, 3, 5000,
               "front end refused SET_HW_RENDER(GLES3); no software path, "
               "failing the load");
+#endif
       return false;
    }
 

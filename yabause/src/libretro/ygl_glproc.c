@@ -59,6 +59,7 @@ PFNGLATTACHSHADERPROC p_glAttachShader;
 PFNGLBINDATTRIBLOCATIONPROC p_glBindAttribLocation;
 PFNGLBINDBUFFERPROC p_glBindBuffer;
 PFNGLBINDBUFFERBASEPROC p_glBindBufferBase;
+PFNGLBINDBUFFERRANGEPROC p_glBindBufferRange;
 PFNGLBINDFRAMEBUFFERPROC p_glBindFramebuffer;
 PFNGLBINDIMAGETEXTUREPROC p_glBindImageTexture;
 PFNGLBINDRENDERBUFFERPROC p_glBindRenderbuffer;
@@ -162,6 +163,7 @@ static const struct ygl_gl_sym ygl_gl_syms[] = {
    { "glBindAttribLocation", &p_glBindAttribLocation },
    { "glBindBuffer", &p_glBindBuffer },
    { "glBindBufferBase", &p_glBindBufferBase },
+   { "glBindBufferRange", &p_glBindBufferRange },
    { "glBindFramebuffer", &p_glBindFramebuffer },
    { "glBindImageTexture", &p_glBindImageTexture },
    { "glBindRenderbuffer", &p_glBindRenderbuffer },
