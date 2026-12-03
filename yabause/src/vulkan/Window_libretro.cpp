@@ -63,12 +63,6 @@ uint32_t g_slot_current;
 uint32_t g_slot_mask;      /* what get_sync_index_mask() answered last */
 bool g_up;
 uint32_t g_width, g_height;
-/* One fence per slot, for the fallback model where this core submits its own
-   frame command buffer (front ends without set_command_buffers).  The slot is
-   only handed out again once its fence has signalled, which is the pattern
-   libretro_vulkan.h describes for cores that submit themselves. */
-VkFence g_slot_fence[8];
-bool g_own_submit;         /* set_command_buffers was not available */
 
 /* What set_image hands over.  The header is explicit that the struct is not
    copied ("the data in the pointer to the image struct will not be copied as the
@@ -623,24 +617,6 @@ extern "C" void yabLibretroVkDeviceWaitIdle(VkDevice device)
       g_iface->unlock_queue(g_iface->handle);
 }
 
-/* One queue round-trip, used at the point where the renderer recycles state it
-   wrote while recording the previous field: its command pool, descriptor sets,
-   uniform buffers and the CPU staging buffers.  Under a libretro front end the
-   core has no fence for the frame it handed over (RetroArch's
-   wait_sync_index() is a no-op and its own fences are three frames deep), and
-   the emulation thread may already be inside the next field, so the only
-   proof that the previous field's GPU work is done is draining the queue.
-   Called from Vdp1Renderer::drawStart(), before it resets its pool. */
-extern "C" void yabLibretroVkQueueWaitIdle(void)
-{
-   if (g_iface == NULL || g_iface->queue == VK_NULL_HANDLE)
-      return;
-   if (g_iface->lock_queue)
-      g_iface->lock_queue(g_iface->handle);
-   vkQueueWaitIdle(g_iface->queue);
-   if (g_iface->unlock_queue)
-      g_iface->unlock_queue(g_iface->handle);
-}
 
 /* The field's command buffer, remembered from Vdp2DrawEnd and handed over at the
    present point. */
@@ -661,22 +637,13 @@ extern "C" void yabLibretroVkFrameRecorded(VkCommandBuffer cmd, unsigned slot)
    i.e. the engine's present point, which is where the standalone and the
    Android host present from too.
 
-   Two submission models, picked by what the front end offers:
-
-   - set_command_buffers (what the libretro Vulkan reference core does): the
-     front end submits this command buffer in its own submission, right before
-     it samples the image, so ordering between our rendering and its read comes
-     for free, no queue lock is needed and its own fences pace the ring.  The
-     core must NOT submit the buffer itself in this model.
-
-   - otherwise the core submits, under the queue lock, and waits the slot's
-     fence when that slot comes round again (Window::BeginRender).  That fence
-     is the only proof the previous submission finished: the front end's
-     wait_sync_index() is a no-op in RetroArch. */
+   The front end submits it in its own submission, right before it samples the
+   image, so ordering between our rendering and its read comes for free, no
+   queue lock is needed and its own fences pace the ring.  A front end without
+   set_command_buffers cannot be served: making this core submit and fence the
+   frame is exactly the waiting the three-slot hand-off exists to avoid. */
 extern "C" int yabLibretroVkPresentFrame(void)
 {
-   VkSubmitInfo submit;
-   VkResult res;
    VkCommandBuffer cmd;
    unsigned slot;
 
@@ -691,20 +658,11 @@ extern "C" int yabLibretroVkPresentFrame(void)
    g_iface->set_image(g_iface->handle, &g_slot_image[slot], 0, NULL,
                       g_iface->queue_index);
 
-   if (g_iface->set_command_buffers != NULL) {
-      g_iface->set_command_buffers(g_iface->handle, 1, &cmd);
-      return 0;
-   }
-
-   memset(&submit, 0, sizeof(submit));
-   submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-   submit.commandBufferCount = 1;
-   submit.pCommandBuffers    = &cmd;
-   res = yabLibretroVkQueueSubmit(g_iface->queue, 1, &submit, g_slot_fence[slot]);
-   if (res != VK_SUCCESS) {
-      LOG_WARN("vkr: vkQueueSubmit failed (%d)", (int)res);
+   if (g_iface->set_command_buffers == NULL) {
+      LOG_WARN("vkr: the front end provides no set_command_buffers");
       return -1;
    }
+   g_iface->set_command_buffers(g_iface->handle, 1, &cmd);
    return 0;
 }
 
@@ -809,10 +767,6 @@ int Window::BeginRender()
       if (mask != g_slot_mask) {
          for (uint32_t i = 0; i < g_slot_count; i++)
             destroy_slot(&g_slot[i]);
-         for (uint32_t i = 0; i < g_slot_count; i++)
-            if (g_slot_fence[i] != VK_NULL_HANDLE)
-               vkDestroyFence(g_iface->device, g_slot_fence[i], NULL);
-         memset(g_slot_fence, 0, sizeof(g_slot_fence));
          _swapchain_images.clear();
          g_slot_count = 0;
          g_up = false;
@@ -852,25 +806,9 @@ int Window::BeginRender()
       for (uint32_t i = 0; i < g_slot_count; i++)
          _swapchain_images[i] = g_slot[i].image;
       _swapchain_image_count = g_slot_count;
-      /* Only the fallback model needs them, but creating them here keeps the
-         per-slot pairing obvious. */
-      g_own_submit = (g_iface->set_command_buffers == NULL);
-      if (g_own_submit) {
-         for (uint32_t i = 0; i < g_slot_count; i++) {
-            VkFenceCreateInfo fci;
-            memset(&fci, 0, sizeof(fci));
-            fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-            /* Signalled: the first time a slot is handed out there is nothing to
-               wait for, and BeginRender resets it right after the wait. */
-            fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-            vkCreateFence(g_iface->device, &fci, NULL, &g_slot_fence[i]);
-         }
-      }
       g_up = true;
       _render_pass_keep = _render_pass;
-      LOG_INFO("vkr: %u sync slot(s), %s", g_slot_count,
-               g_own_submit ? "this core submits the frame (queue lock + per-slot fence)"
-                            : "the front end submits it (set_command_buffers)");
+      LOG_INFO("vkr: %u sync slot(s), the front end submits the frame", g_slot_count);
    }
 
    /* One answer per frame: the front end may answer differently per call. */
@@ -878,19 +816,11 @@ int Window::BeginRender()
    if (g_slot_current >= g_slot_count)
       g_slot_current = 0;
    /* Ask the front end first; RetroArch's implementation is a no-op ("already
-      waited in gfx_ctx_swap_buffers") but this is where the contract puts it. */
+      waited in gfx_ctx_swap_buffers") but this is where the contract puts it.
+      That wait is the whole hand-off: the index we get is one the front end is
+      done with, so this layer never waits for anything else. */
    if (g_iface->wait_sync_index)
       g_iface->wait_sync_index(g_iface->handle);
-   /* When this core submits its own frame command buffer, the only proof that
-      the previous submission using this slot has finished is its own fence --
-      and that is exactly what makes re-recording the slot's command buffer
-      legal.  In the set_command_buffers model the front end owns the
-      submission and its acquire paces us instead. */
-   if (g_own_submit && g_slot_fence[g_slot_current] != VK_NULL_HANDLE) {
-      vkWaitForFences(g_iface->device, 1, &g_slot_fence[g_slot_current], VK_TRUE,
-                      UINT64_MAX);
-      vkResetFences(g_iface->device, 1, &g_slot_fence[g_slot_current]);
-   }
    _active_swapchain_image_id = g_slot_current;
    _depth_stencil_image_view  = g_slot[g_slot_current].depth_view;
    return (int)g_slot_current;
