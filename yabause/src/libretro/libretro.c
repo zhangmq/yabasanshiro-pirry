@@ -580,10 +580,6 @@ static void core_apply_resolution(void)
    int nw = 0, nh = 0, interlace = 0;
    GLuint fb;
 
-   /* Everything below is GL state (_Ygl, the front end's FBO, the GL gramebuffer
-      rebuild).  The Vulkan renderer keeps its own images and needs none of it. */
-   if (hw_is_vulkan)
-      return;
    if (VIDCore == NULL || VIDCore->GetNativeResolution == NULL)
       return;
    VIDCore->GetNativeResolution(&nw, &nh, &interlace);
@@ -592,6 +588,21 @@ static void core_apply_resolution(void)
    if (!g_mode_pending && nw == game_width && nh == game_height)
       return;
    g_mode_pending = 0;
+
+   if (hw_is_vulkan) {
+      /* The Vulkan renderer owns its targets: Resize() reaches
+         VIDVulkanResize -> VIDVulkan::resize -> Window::resize, which rebuilds
+         the renderer's offscreen targets and the images handed to the front end
+         at the new extent.  Nothing here is GL state, so the _Ygl part below is
+         skipped.  on = 1 / aspect = FULL are the values the GL path has always
+         used: the engine must not letterbox its own frame, the front end scales.
+         A mode change is applied before this field's draw, so it shows one field
+         later -- the same rule the GL path follows. */
+      VIDCore->Resize(0, 0, (unsigned)nw, (unsigned)nh, 1, FULL);
+      game_width  = nw;
+      game_height = nh;
+      return;
+   }
 
    /* on = 1, aspect = FULL: the engine must not letterbox its own frame (the
       front end scales), and screen_width/height follow the frame so that
@@ -625,9 +636,17 @@ static unsigned drained_total, drained_none;
 /* Called by the platform layer (yui_libretro.c) at the engine's present point. */
 void LibretroPresentFrame(void)
 {
-   /* Called from YuiSwapBuffers(), i.e. inside the engine's YglRender stack.
-      Only record it here: video_cb must run outside the engine stack, where the
-      frontend can safely draw its own present/HUD/swap on this context. */
+   /* Called from YuiSwapBuffers(), i.e. inside the engine's render stack.  The
+      Vulkan renderer hands its picture over here -- the present point every host
+      of this renderer uses (the standalone and the Android port present from the
+      same hook) -- and video_cb still runs outside the engine stack, where the
+      frontend can safely draw its own present/HUD/swap. */
+   if (hw_is_vulkan) {
+#ifdef HAVE_VULKAN
+      extern int yabLibretroVkPresentFrame(void);
+      yabLibretroVkPresentFrame();
+#endif
+   }
    frame_ready++;
 }
 

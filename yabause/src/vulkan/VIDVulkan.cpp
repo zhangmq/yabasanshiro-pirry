@@ -82,7 +82,8 @@ extern "C" {
   /* Window_libretro.cpp: submit on the front end's queue and hand the image
      over.  Declared here (not in the function) because a linkage
      specification is only allowed at namespace scope. */
-  int yabLibretroVkSubmitAndPresent(VkCommandBuffer cmd);
+  /* The frame is recorded here and handed over in YuiSwapBuffers(). */
+  void yabLibretroVkFrameRecorded(VkCommandBuffer cmd, unsigned slot);
   /* Optional YAB_VK_DUMP readback, recorded into the frame before it ends. */
   void yabLibretroVkRecordFrameDump(VkCommandBuffer cmd, unsigned slot);
 
@@ -474,7 +475,7 @@ void VIDVulkan::Vdp2DrawStart(void)
        GPU -- the front end does not fence our submits for us -- and freeing or
        resetting pending objects is what "vkFreeCommandBuffers: ... is in use"
        catches.  Once per mode change, not per frame. */
-    vkDeviceWaitIdle(getDevice());
+    yabLibretroVkDeviceWaitIdle(getDevice());
     createCommandPool();
     vdp1->changeResolution(renderWidth, renderHeight);
     vdp1->setVdp2Resolution(vdp2width, vdp2height);
@@ -935,18 +936,14 @@ void VIDVulkan::Vdp2DrawEnd(void)
   vkEndCommandBuffer(_command_buffers[fi]);
 
 #ifdef __LIBRETRO__
-  /* libretro: the front end owns the queue and the images, and there is no
-     swapchain to present to.  Submit this field's command buffer on the front
-     end's queue, hand the image over with set_image, and let the core's present
-     point (YuiSwapBuffers) report it.  Everything below is the standalone
-     renderer's own submission and swapchain present. */
-  {
-    if (yabLibretroVkSubmitAndPresent(_command_buffers[fi]) == 0)
-      YuiSwapBuffers();
-  }
-  return;
-#endif
-
+  /* libretro: nothing is submitted here.  The field's command buffer is handed
+     to the front end at the engine's present point, YuiSwapBuffers() below --
+     the same hook the standalone and the Android host present from, and the same
+     one the reference libretro core hands its image over in.  Everything between
+     here and there is the standalone renderer's own submission, which has no
+     swapchain to present to under a libretro front end. */
+  yabLibretroVkFrameRecorded(_command_buffers[fi], (unsigned)fi);
+#else
   vector<VkSemaphore> waitSem;
 
   VkSemaphore texSem = tm->getCompleteSemaphore();
@@ -1031,7 +1028,10 @@ void VIDVulkan::Vdp2DrawEnd(void)
     vkDestroyFence(device, fence, nullptr);
     vkFreeCommandBuffers(device, _command_pool, 1, &cmdBuffer);
   }
-#endif
+#endif /* 0 */
+
+  (void)submit_info;
+#endif /* !__LIBRETRO__ */
 
   YuiSwapBuffers();
   fbRender->onEndFrame();
@@ -1258,6 +1258,7 @@ void VIDVulkan::Vdp2SetResolution(u16 TVMD)
   }
 
   hratio = 1;
+  _mode_known = true;
 
   // Check for interlace
   switch ((TVMD >> 6) & 0x3)
@@ -1275,6 +1276,17 @@ void VIDVulkan::Vdp2SetResolution(u16 TVMD)
   }
 
   SetSaturnResolution(width, height);
+#ifdef __LIBRETRO__
+  /* Same hook the GL core fires at this point (vidogl.c: Vdp2SetResolution):
+     the port records this field's mode, publishes it with SET_GEOMETRY and
+     reconfigures the renderer's targets.  The weak symbol keeps the standalone
+     linkable -- only the libretro build defines it. */
+  {
+    extern void Vdp2ModeChanged(int w, int h) __attribute__((weak));
+    if (Vdp2ModeChanged)
+      Vdp2ModeChanged(width, height);
+  }
+#endif
   vdp1->setTextureRatio(wratio, hratio);
 }
 
@@ -1359,6 +1371,21 @@ void VIDVulkan::SetSettingValue(int type, int value)
 
 void VIDVulkan::GetNativeResolution(int * width, int * height, int * interlace)
 {
+  /* The port polls this once per field to decide whether the front end's
+     geometry has to change (it is the GL core's contract, see
+     VIDOGLGetNativeResolution).  It used to be an empty stub, so a mode change
+     never reached either the front end or VIDVulkan::resize(). */
+  if (!_mode_known) {
+     /* Nothing has been drawn yet; the GL core reports the same (its vdp2width
+        starts at 0), and the port then keeps its base geometry for this field. */
+     if (width != NULL) *width = 0;
+     if (height != NULL) *height = 0;
+     if (interlace != NULL) *interlace = 0;
+     return;
+  }
+  if (width != NULL) *width = vdp2width;
+  if (height != NULL) *height = vdp2height;
+  if (interlace != NULL) *interlace = _vdp2_interlace;
 }
 
 void VIDVulkan::Vdp2DispOff(void)

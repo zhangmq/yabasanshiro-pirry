@@ -234,6 +234,70 @@ bool make_image(VkFormat format, VkImageCreateFlags flags, VkImageUsageFlags usa
    return true;
 }
 
+/* One sync slot: the colour image the front end samples (and the blit writes),
+   its depth image, the view create info set_image hands over, and the
+   framebuffer the window pass renders into.  Split out so a resize can rebuild
+   the slots without touching the pass (the pipelines the renderer built at init
+   have to stay compatible with it). */
+bool create_slot(uint32_t i, VkRenderPass pass)
+{
+   VkFramebufferCreateInfo fb;
+   VkImageView views[2];
+   Slot *s = &g_slot[i];
+
+   memset(s, 0, sizeof(*s));
+   /* MUTABLE_FORMAT: libretro_vulkan.h asks for it on 8-bit formats so the front
+      end may reinterpret the texture as sRGB or not (it keys on
+      create_info.format and builds its own view).
+      TRANSFER_DST: VIDVulkan::blitSubRenderTarget() writes this image with
+      vkCmdBlitImage, and libretro_vulkan.h only mandates TRANSFER_SRC and
+      SAMPLED.  Without it the blit is invalid usage -- black frame on most
+      drivers, silently tolerated by NVIDIA. */
+   if (!make_image(color_format(), VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                   s, &s->image, &s->memory, &s->view, VK_IMAGE_ASPECT_COLOR_BIT) ||
+       !make_image(VK_FORMAT_D32_SFLOAT_S8_UINT, 0,
+                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                   s, &s->depth, &s->depth_memory, &s->depth_view,
+                   VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+      LOG_WARN("vkr: window image %u failed", i);
+      return false;
+   }
+   /* The front end reinterprets the texture from this (sRGB on/off), so it needs
+      the real create info, not just the handle -- it keys on create_info.image
+      to tell "the core has a picture" apart from its own fallback texture. */
+   memset(&s->view_info, 0, sizeof(s->view_info));
+   s->view_info.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+   s->view_info.image                           = s->image;
+   s->view_info.viewType                        = VK_IMAGE_VIEW_TYPE_2D;
+   s->view_info.format                          = color_format();
+   s->view_info.components.r                    = VK_COMPONENT_SWIZZLE_IDENTITY;
+   s->view_info.components.g                    = VK_COMPONENT_SWIZZLE_IDENTITY;
+   s->view_info.components.b                    = VK_COMPONENT_SWIZZLE_IDENTITY;
+   s->view_info.components.a                    = VK_COMPONENT_SWIZZLE_IDENTITY;
+   s->view_info.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
+   s->view_info.subresourceRange.baseMipLevel   = 0;
+   s->view_info.subresourceRange.levelCount     = 1;
+   s->view_info.subresourceRange.baseArrayLayer = 0;
+   s->view_info.subresourceRange.layerCount     = 1;
+   views[0] = s->view;
+   views[1] = s->depth_view;
+   memset(&fb, 0, sizeof(fb));
+   fb.sType           = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+   fb.renderPass      = pass;
+   fb.attachmentCount = 2;
+   fb.pAttachments    = views;
+   fb.width           = g_width;
+   fb.height          = g_height;
+   fb.layers          = 1;
+   if (vkCreateFramebuffer(g_iface->device, &fb, NULL, &s->framebuffer) != VK_SUCCESS) {
+      LOG_WARN("vkr: window framebuffer %u failed", i);
+      return false;
+   }
+   return true;
+}
+
 } /* namespace */
 
 /* Called by libretro.c once RETRO_HW_RENDER has been negotiated.
@@ -327,6 +391,7 @@ struct DumpTarget {
    VkDeviceMemory memory;
    bool           recorded;
    unsigned       index;
+   uint32_t       width, height;   /* extent it was allocated (and recorded) at */
 };
 DumpTarget g_dump[8];
 bool   g_dump_init;
@@ -349,16 +414,25 @@ static bool dump_enabled(void)
    return g_dump_on;
 }
 
-static bool dump_ensure(DumpTarget *d)
+static bool dump_ensure(DumpTarget *d, uint32_t width, uint32_t height)
 {
    VkBufferCreateInfo bci;
    VkMemoryRequirements req;
    VkMemoryAllocateInfo mai;
-   VkDeviceSize size = (VkDeviceSize)g_width * g_height * 4;
+   VkDeviceSize size = (VkDeviceSize)width * height * 4;
    uint32_t type = 0;
 
-   if (d->buffer != VK_NULL_HANDLE)
-      return true;
+   if (d->buffer != VK_NULL_HANDLE) {
+      if (d->width == width && d->height == height)
+         return true;
+      /* The extent changed under us (a Saturn mode change): the copy would
+         overrun a buffer sized for the previous mode. */
+      if (d->memory != VK_NULL_HANDLE)
+         vkFreeMemory(g_iface->device, d->memory, NULL);
+      vkDestroyBuffer(g_iface->device, d->buffer, NULL);
+      d->buffer = VK_NULL_HANDLE;
+      d->memory = VK_NULL_HANDLE;
+   }
    memset(&bci, 0, sizeof(bci));
    bci.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
    bci.size        = size;
@@ -391,6 +465,8 @@ static bool dump_ensure(DumpTarget *d)
       return false;
    }
    vkBindBufferMemory(g_iface->device, d->buffer, d->memory, 0);
+   d->width  = width;
+   d->height = height;
    return true;
 }
 
@@ -410,7 +486,7 @@ extern "C" void yabLibretroVkRecordFrameDump(VkCommandBuffer cmd, unsigned slot)
    if (g_dump_frames % g_dump_every != 0)
       return;
    d = &g_dump[slot];
-   if (!dump_ensure(d))
+   if (!dump_ensure(d, g_width, g_height))
       return;
    memset(&ib, 0, sizeof(ib));
    ib.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -457,7 +533,7 @@ static void dump_flush(void)
    uint32_t i;
    for (i = 0; i < 8; i++) {
       DumpTarget *d = &g_dump[i];
-      VkDeviceSize size = (VkDeviceSize)g_width * g_height * 4;
+      VkDeviceSize size;
       void *mapped = NULL;
       char path[1024];
       FILE *fp;
@@ -466,16 +542,17 @@ static void dump_flush(void)
       if (!d->recorded)
          continue;
       d->recorded = false;
+      size = (VkDeviceSize)d->width * d->height * 4;
       if (vkMapMemory(g_iface->device, d->memory, 0, size, 0, &mapped) != VK_SUCCESS)
          continue;
       snprintf(path, sizeof(path), "%s%04u.ppm", g_dump_prefix, d->index);
       fp = fopen(path, "wb");
       if (fp != NULL) {
-         fprintf(fp, "P6\n%u %u\n255\n", g_width, g_height);
-         for (y = 0; y < g_height; y++) {
-            const uint8_t *row = (const uint8_t *)mapped + (size_t)y * g_width * 4;
+         fprintf(fp, "P6\n%u %u\n255\n", d->width, d->height);
+         for (y = 0; y < d->height; y++) {
+            const uint8_t *row = (const uint8_t *)mapped + (size_t)y * d->width * 4;
             uint32_t x;
-            for (x = 0; x < g_width; x++) {
+            for (x = 0; x < d->width; x++) {
                /* BGRA in memory, PPM wants RGB. */
                fputc(row[x * 4 + 2], fp);
                fputc(row[x * 4 + 1], fp);
@@ -508,8 +585,41 @@ extern "C" VkResult yabLibretroVkQueueSubmit(VkQueue queue, uint32_t submit_coun
    return res;
 }
 
-/* Hand this field's picture to the front end.  Called from
-   VIDVulkan::Vdp2DrawEnd in place of the standalone submit + swapchain present.
+/* vkDeviceWaitIdle touches the queue the front end submits on, so it needs the
+   same lock a submission does (libretro_vulkan.h: "If the core submits command
+   buffers itself to any of the queues provided in this interface, the core must
+   lock and unlock the frontend from racing on the VkQueue"). */
+extern "C" void yabLibretroVkDeviceWaitIdle(VkDevice device)
+{
+   if (g_iface == NULL) {
+      vkDeviceWaitIdle(device);
+      return;
+   }
+   if (g_iface->lock_queue)
+      g_iface->lock_queue(g_iface->handle);
+   vkDeviceWaitIdle(device);
+   if (g_iface->unlock_queue)
+      g_iface->unlock_queue(g_iface->handle);
+}
+
+/* The field's command buffer, remembered from Vdp2DrawEnd and handed over at the
+   present point. */
+static VkCommandBuffer g_pending_cmd;
+static unsigned        g_pending_slot;
+static bool            g_pending_valid;
+
+extern "C" void yabLibretroVkFrameRecorded(VkCommandBuffer cmd, unsigned slot)
+{
+   if (cmd == VK_NULL_HANDLE || slot >= 8)
+      return;
+   g_pending_cmd   = cmd;
+   g_pending_slot  = slot;
+   g_pending_valid = true;
+}
+
+/* Hand this field's picture to the front end.  Called from YuiSwapBuffers(),
+   i.e. the engine's present point, which is where the standalone and the
+   Android host present from too.
 
    Two submission models, picked by what the front end offers:
 
@@ -523,19 +633,24 @@ extern "C" VkResult yabLibretroVkQueueSubmit(VkQueue queue, uint32_t submit_coun
      fence when that slot comes round again (Window::BeginRender).  That fence
      is the only proof the previous submission finished: the front end's
      wait_sync_index() is a no-op in RetroArch. */
-extern "C" int yabLibretroVkSubmitAndPresent(VkCommandBuffer cmd)
+extern "C" int yabLibretroVkPresentFrame(void)
 {
    VkSubmitInfo submit;
    VkResult res;
    retro_vulkan_image image;
+   VkCommandBuffer cmd;
+   unsigned slot;
 
-   if (g_iface == NULL || cmd == VK_NULL_HANDLE || g_iface->set_image == NULL)
+   if (!g_pending_valid || g_iface == NULL || g_iface->set_image == NULL)
       return -1;
+   cmd  = g_pending_cmd;
+   slot = g_pending_slot;
+   g_pending_valid = false;
 
    memset(&image, 0, sizeof(image));
-   image.image_view   = g_slot[g_slot_current].view;
+   image.image_view   = g_slot[slot].view;
    image.image_layout = VK_IMAGE_LAYOUT_GENERAL;
-   image.create_info  = g_slot[g_slot_current].view_info;
+   image.create_info  = g_slot[slot].view_info;
    g_iface->set_image(g_iface->handle, &image, 0, NULL, g_iface->queue_index);
 
    if (g_iface->set_command_buffers != NULL) {
@@ -547,8 +662,7 @@ extern "C" int yabLibretroVkSubmitAndPresent(VkCommandBuffer cmd)
    submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
    submit.commandBufferCount = 1;
    submit.pCommandBuffers    = &cmd;
-   res = yabLibretroVkQueueSubmit(g_iface->queue, 1, &submit,
-                                  g_slot_fence[g_slot_current]);
+   res = yabLibretroVkQueueSubmit(g_iface->queue, 1, &submit, g_slot_fence[slot]);
    if (res != VK_SUCCESS) {
       LOG_WARN("vkr: vkQueueSubmit failed (%d)", (int)res);
       return -1;
@@ -586,7 +700,7 @@ void Window::Close()
    /* The images are handed to the front end through set_image; until the device
       is idle it may still be reading any of them (and our own submit may still
       be running), so nothing here may be destroyed before this wait. */
-   vkDeviceWaitIdle(g_iface->device);
+   yabLibretroVkDeviceWaitIdle(g_iface->device);
    for (uint32_t i = 0; i < g_slot_count; i++)
       destroy_slot(&g_slot[i]);
    if (_render_pass != VK_NULL_HANDLE)
@@ -607,12 +721,29 @@ void Window::cleanupSwapChain()
 
 void Window::resize(int width, int height)
 {
-   (void)width;
-   (void)height;
-   /* A resolution change recreates every image; the renderer calls this at the
-      top of a frame (see VIDVulkan::Vdp2DrawStart). */
-   if (g_up)
-      Close();
+   if (width <= 0 || height <= 0)
+      return;
+   if ((uint32_t)width == g_width && (uint32_t)height == g_height)
+      return;
+   g_width  = (uint32_t)width;
+   g_height = (uint32_t)height;
+   if (!g_up)
+      return;   /* nothing built yet: the first BeginRender uses the new extent */
+
+   /* A Saturn mode change lands here through VIDVulkan::resize().  The images
+      are handed to the front end, so nothing may be destroyed while the device
+      may still be reading them; and the render pass stays, because the
+      pipelines the renderer built at init have to remain compatible with it. */
+   yabLibretroVkDeviceWaitIdle(g_iface->device);
+   for (uint32_t i = 0; i < g_slot_count; i++)
+      destroy_slot(&g_slot[i]);
+   for (uint32_t i = 0; i < g_slot_count; i++) {
+      if (!create_slot(i, _render_pass))
+         break;
+      _swapchain_images[i] = g_slot[i].image;
+   }
+   _depth_stencil_image_view  = g_slot[g_slot_current < g_slot_count ? g_slot_current : 0].depth_view;
+   _active_swapchain_image_id = g_slot_current < g_slot_count ? g_slot_current : 0;
 }
 
 int Window::BeginRender()
@@ -621,6 +752,12 @@ int Window::BeginRender()
       frame is; the wait is what makes the copy readable, and it only happens
       while the knob is on. */
    if (dump_needs_flush()) {
+      /* Deliberately without the front end's queue lock: this is a debug knob,
+         it runs between frames while the front end may be inside its own
+         present, and taking that lock here parks the front end (RetroArch stops
+         the whole loop with the core waiting in lock_queue -- measured as
+         fps 61 -> 0 until the run was killed).  Nothing of the frame contract
+         depends on the readback. */
       vkDeviceWaitIdle(g_iface->device);
       dump_flush();
    }
@@ -665,58 +802,9 @@ int Window::BeginRender()
          }
       }
 
-      for (uint32_t i = 0; i < g_slot_count; i++) {
-         VkFramebufferCreateInfo fb;
-         VkImageView views[2];
-         Slot *s = &g_slot[i];
-         memset(s, 0, sizeof(*s));
-         /* MUTABLE_FORMAT: libretro_vulkan.h asks for it on 8-bit formats so the
-            front end may reinterpret the texture as sRGB or not (it keys on
-            create_info.format and builds its own view). */
-         if (!make_image(color_format(), VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
-                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                         s, &s->image, &s->memory, &s->view, VK_IMAGE_ASPECT_COLOR_BIT) ||
-             !make_image(_depth_stencil_format, 0,
-                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-                         s, &s->depth, &s->depth_memory, &s->depth_view,
-                         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
-            LOG_WARN("vkr: window image %u failed", i);
+      for (uint32_t i = 0; i < g_slot_count; i++)
+         if (!create_slot(i, _render_pass))
             return -1;
-         }
-         /* The front end reinterprets the texture from this (sRGB on/off), so it
-            needs the real create info, not just the handle -- it keys on
-            create_info.image to tell "the core has a picture" apart from its own
-            fallback texture. */
-         memset(&s->view_info, 0, sizeof(s->view_info));
-         s->view_info.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-         s->view_info.image                           = s->image;
-         s->view_info.viewType                        = VK_IMAGE_VIEW_TYPE_2D;
-         s->view_info.format                          = color_format();
-         s->view_info.components.r                    = VK_COMPONENT_SWIZZLE_IDENTITY;
-         s->view_info.components.g                    = VK_COMPONENT_SWIZZLE_IDENTITY;
-         s->view_info.components.b                    = VK_COMPONENT_SWIZZLE_IDENTITY;
-         s->view_info.components.a                    = VK_COMPONENT_SWIZZLE_IDENTITY;
-         s->view_info.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
-         s->view_info.subresourceRange.baseMipLevel   = 0;
-         s->view_info.subresourceRange.levelCount     = 1;
-         s->view_info.subresourceRange.baseArrayLayer = 0;
-         s->view_info.subresourceRange.layerCount     = 1;
-         views[0] = s->view;
-         views[1] = s->depth_view;
-         memset(&fb, 0, sizeof(fb));
-         fb.sType           = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-         fb.renderPass      = _render_pass;
-         fb.attachmentCount = 2;
-         fb.pAttachments    = views;
-         fb.width           = g_width;
-         fb.height          = g_height;
-         fb.layers          = 1;
-         if (vkCreateFramebuffer(g_iface->device, &fb, NULL, &s->framebuffer) != VK_SUCCESS) {
-            LOG_WARN("vkr: window framebuffer %u failed", i);
-            return -1;
-         }
-      }
       /* getCurrentImage() indexes this vector by the active image id: for the
          standalone that is the swapchain, here it is the front end's image of the
          slot being drawn.  VIDVulkan::blitSubRenderTarget() is what reads it --

@@ -23,6 +23,7 @@ extern "C" {
 
 VkResult yabLibretroVkQueueSubmit(VkQueue queue, uint32_t submit_count,
                                   const VkSubmitInfo *submits, VkFence fence);
+void yabLibretroVkDeviceWaitIdle(VkDevice device);
 
 #ifdef __cplusplus
 }
