@@ -596,9 +596,10 @@ void VIDVulkan::Vdp2DrawEnd(void)
 
 
 #ifdef __LIBRETRO__
-  /* This slot's buffer was handed to the front end (or submitted by us and its
-     fence waited in BeginRender above), so it is finished and can be re-recorded
-     on its own -- no pool-wide reset, which would touch the other two slots. */
+  /* This slot's buffer was handed to the front end, and the front end hands a
+     slot back only once the frame that used it is done -- so it is finished and
+     can be re-recorded on its own.  No pool-wide reset: it would touch the other
+     two slots, which may still be in flight. */
   vkResetCommandBuffer(_command_buffers[fi], 0);
 #endif
   vkBeginCommandBuffer(_command_buffers[fi], &command_buffer_begin_info);

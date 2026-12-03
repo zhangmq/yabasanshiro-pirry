@@ -160,6 +160,14 @@ protected:
 
   VkCommandBuffer getNextCommandBuffer() {
     VkCommandBuffer rtn = _command_buffers[_current_command_buffer];
+#ifdef __LIBRETRO__
+    /* Handed out again after ~16 fields (a field takes one or two of the 32),
+       while the front end's image ring bounds how far the CPU can run ahead of
+       the GPU to about three fields -- so this buffer has finished executing and
+       is reset on its own instead of resetting the whole pool, which would
+       discard buffers that may still be pending. */
+    vkResetCommandBuffer(rtn, 0);
+#endif
     _current_command_buffer += 1;
     if (_current_command_buffer >= _command_buffers.size()) {
       _current_command_buffer = 0;
