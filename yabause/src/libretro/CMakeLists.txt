@@ -176,15 +176,14 @@ if(YAB_LIBRETRO_VULKAN)
    find_path(YAB_VK_GLM      glm/glm.hpp)
    find_path(YAB_VK_SHADERC  shaderc/shaderc.hpp)
    find_library(YAB_VK_SHADERC_LIB NAMES shaderc_shared shaderc)
-   find_library(YAB_VK_LOADER      NAMES vulkan)
    foreach(_inc ${YAB_VK_HPP} ${YAB_VK_GLM} ${YAB_VK_SHADERC})
       if(NOT _inc)
          message(FATAL_ERROR "YAB_LIBRETRO_VULKAN=ON but a header is missing "
                              "(vulkan/vulkan.hpp, glm/glm.hpp, shaderc/shaderc.hpp)")
       endif()
    endforeach()
-   if(NOT YAB_VK_SHADERC_LIB OR NOT YAB_VK_LOADER)
-      message(FATAL_ERROR "YAB_LIBRETRO_VULKAN=ON but shaderc or the Vulkan loader is missing")
+   if(NOT YAB_VK_SHADERC_LIB)
+      message(FATAL_ERROR "YAB_LIBRETRO_VULKAN=ON but shaderc is missing")
    endif()
    set(YAB_VK_OLD_SOURCES
       ${ENGINE_DIR}/vulkan/FramebufferRenderer.cpp
@@ -199,21 +198,37 @@ if(YAB_LIBRETRO_VULKAN)
       ${ENGINE_DIR}/vulkan/VulkanScene.cpp
       ${ENGINE_DIR}/vulkan/VulkanTools.cpp
       ${ENGINE_DIR}/vulkan/Window_libretro.cpp
+      ${ENGINE_DIR}/vulkan/volk/volk.c
       ${ENGINE_DIR}/vulkan/WindowRenderer.cpp
       ${ENGINE_DIR}/nanovg/nanovg_vulkan_osdcore.cpp)
    add_library(yab_vk_old OBJECT ${YAB_VK_OLD_SOURCES})
    target_include_directories(yab_vk_old PRIVATE
       ${YAB_VK_HPP} ${YAB_VK_GLM} ${YAB_VK_SHADERC}
-      ${ENGINE_DIR}/vulkan ${ENGINE_DIR}/vulkan/include
+      ${ENGINE_DIR}/vulkan ${ENGINE_DIR}/vulkan/include ${ENGINE_DIR}/vulkan/volk
       ${ENGINE_DIR} ${ENGINE_DIR}/nanovg ${CMAKE_CURRENT_SOURCE_DIR})
    # _OGLES3_ is required: ygl.h declares the GL entry points behind it and the
    # renderer reuses those headers.  It also makes the shader sources say
    # "#version 310 es", which is what the renderer's shaderc calls have to be
    # told to target (Vulkan) -- without a target environment glslang rejects
    # them with "not supported with this profile: none".
+   # VK_NO_PROTOTYPES: the Vulkan entry points come from volk (volk.h declares
+   # every one of them as a function pointer), and volk fills them from the
+   # front end's get_instance_proc_addr / get_device_proc_addr.  The core must
+   # not link a loader of its own: the front end owns the instance, and a core
+   # that links libvulkan also gets its globals interposed by it.
    target_compile_definitions(yab_vk_old PRIVATE
       HAVE_VULKAN=1 BUILD_USE_GLFW=1 __LIBRETRO__ _OGLES3_
-      HAVE_LIBGL=1 HAVE_STDINT_H=1 ARCH_IS_LINUX=1)
+      HAVE_LIBGL=1 HAVE_STDINT_H=1 ARCH_IS_LINUX=1 VK_NO_PROTOTYPES=1)
+   # Every TU of this target gets volk's entry points declared up front: the
+   # renderer is third-party code that includes vulkan.h wherever it likes, and
+   # VK_NO_PROTOTYPES alone would leave those calls undeclared.  volk.h defines
+   # VK_NO_PROTOTYPES itself, so a later #include "vulkan/vulkan.h" is a no-op.
+   target_compile_options(yab_vk_old PRIVATE -include YabVkPreinclude.h)
+   # Hidden visibility: the renderer defines globals that share their names with
+   # Vulkan entry points (volk's dispatch table above all), and a preemptible
+   # global of that name is resolved to the front end's loader instead of ours.
+   set_target_properties(yab_vk_old PROPERTIES
+      C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden)
 endif()
 
 add_library(yabasanshiro_libretro SHARED
@@ -264,12 +279,23 @@ target_link_libraries(yabasanshiro_libretro PRIVATE
 
 if(YAB_LIBRETRO_VULKAN)
    # Link the Vulkan renderer into this build only: the default lines stay as
-   # they are (no Vulkan headers, no shaderc, no loader).
+   # they are (no Vulkan headers, no shaderc).  The loader is deliberately not
+   # linked -- volk resolves through the front end's proc-addr callbacks.
    target_sources(yabasanshiro_libretro PRIVATE $<TARGET_OBJECTS:yab_vk_old>)
    target_include_directories(yabasanshiro_libretro PRIVATE
       ${YAB_VK_HPP} ${YAB_VK_GLM} ${YAB_VK_SHADERC} ${ENGINE_DIR}/vulkan/include)
    target_compile_definitions(yabasanshiro_libretro PRIVATE HAVE_VULKAN=1)
-   target_link_libraries(yabasanshiro_libretro PRIVATE ${YAB_VK_SHADERC_LIB} ${YAB_VK_LOADER})
+   # The core target also compiles the RBG generator the Vulkan renderer uses
+   # (ygl_texture.cpp implements RBGGeneratorVulkan).  That is the one file
+   # outside yab_vk_old that calls Vulkan entry points, so it needs the same
+   # VK_NO_PROTOTYPES + volk treatment: without it the linker resolves its
+   # vkCreateImage() and friends to volk's *data* symbols of the same name and
+   # the first call jumps into .bss.
+   target_include_directories(yabasanshiro_libretro PRIVATE ${ENGINE_DIR}/vulkan/volk)
+   set_source_files_properties(${ENGINE_DIR}/ygl_texture.cpp PROPERTIES
+      COMPILE_DEFINITIONS "VK_NO_PROTOTYPES=1"
+      COMPILE_OPTIONS "-include;volk.h")
+   target_link_libraries(yabasanshiro_libretro PRIVATE ${YAB_VK_SHADERC_LIB})
 endif()
 
 set_target_properties(yabasanshiro_libretro PROPERTIES PREFIX "" OUTPUT_NAME "yabasanshiro_libretro")

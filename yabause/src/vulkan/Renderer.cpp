@@ -176,10 +176,19 @@ const VkPhysicalDeviceMemoryProperties & Renderer::GetVulkanPhysicalDeviceMemory
 
 void Renderer::_SetupLayersAndExtensions()
 {
+#ifdef __LIBRETRO__
+  /* The front end owns the instance and the device, so nothing here runs; this
+     body is also the only reference to the platform backend
+     (AddRequiredPlatformInstanceExtensions lives in Platform.cpp, which the
+     libretro build does not compile).  Leaving it compiled would make the core
+     carry an undefined symbol that a non-lazy front end refuses to load. */
+  return;
+#else
   _instance_extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
   AddRequiredPlatformInstanceExtensions(&_instance_extensions);
 
   _device_extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+#endif
 }
 
 void Renderer::_InitInstance()

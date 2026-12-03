@@ -393,7 +393,7 @@ void TextureManager::updateTextureImage(const std::function<void(VkCommandBuffer
   submitInfo.pCommandBuffers = &commandBuffer;
   submitInfo.signalSemaphoreCount = 0; //1;
   submitInfo.pSignalSemaphores = nullptr; // (VkSemaphore*)&complete;
-  vkQueueSubmit(vulkan->getVulkanQueue(), 1, &submitInfo, VK_NULL_HANDLE);
+  yabLibretroVkQueueSubmit(vulkan->getVulkanQueue(), 1, &submitInfo, VK_NULL_HANDLE);
 
 //  vkQueueWaitIdle(vulkan->getVulkanQueue());
   //vkDeviceWaitIdle(device);

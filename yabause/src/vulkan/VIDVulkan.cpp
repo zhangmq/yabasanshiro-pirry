@@ -79,6 +79,13 @@ extern "C" {
 #include "yui.h"
 #include "frameprofile.h"
 
+  /* Window_libretro.cpp: submit on the front end's queue and hand the image
+     over.  Declared here (not in the function) because a linkage
+     specification is only allowed at namespace scope. */
+  int yabLibretroVkSubmitAndPresent(VkCommandBuffer cmd);
+  /* Optional YAB_VK_DUMP readback, recorded into the frame before it ends. */
+  void yabLibretroVkRecordFrameDump(VkCommandBuffer cmd, unsigned slot);
+
   int VIDVulkanInit(void) { return VIDVulkan::getInstance()->init(); }
   void VIDVulkanDeInit(void) { VIDVulkan::getInstance()->deInit(); }
   void VIDVulkanResize(int originx, int originy, unsigned int w, unsigned int h, int on, int aspect_rate_mode) { VIDVulkan::getInstance()->resize(originx, originy, w, h, on, aspect_rate_mode); }
@@ -172,8 +179,14 @@ extern "C" {
   extern Vdp2 * fixVdp2Regs;
 
 
-  PFN_vkCmdSetStencilTestEnableEXT vkCmdSetStencilTestEnable = 0;
-  PFN_vkCmdSetStencilOpEXT vkCmdSetStencilOp = 0;
+  // Do not name these after the entry points: vkCmdSetStencilTestEnable and
+  // vkCmdSetStencilOp are Vulkan 1.3 core functions exported by libvulkan, and a
+  // default-visibility global of that name is interposed by the loader as soon
+  // as the renderer lives in a shared object (the core).  The assignment below
+  // would then write into the loader's read-only text and fault.  Internal
+  // linkage plus a pfn- name keeps the storage private.
+  static PFN_vkCmdSetStencilTestEnableEXT pfnCmdSetStencilTestEnableEXT = 0;
+  static PFN_vkCmdSetStencilOpEXT pfnCmdSetStencilOpEXT = 0;
 
 }
 
@@ -255,8 +268,8 @@ int VIDVulkan::init(void)
   std::set<std::string> exts = get_supported_extensions();
 
   const VkDevice device = _renderer->GetVulkanDevice();
-  vkCmdSetStencilTestEnable = (PFN_vkCmdSetStencilTestEnableEXT)vkGetDeviceProcAddr(device, "vkCmdSetStencilTestEnableEXT");
-  vkCmdSetStencilOp = (PFN_vkCmdSetStencilOpEXT)vkGetDeviceProcAddr(device, "vkCmdSetStencilOpEXT");
+  pfnCmdSetStencilTestEnableEXT = (PFN_vkCmdSetStencilTestEnableEXT)vkGetDeviceProcAddr(device, "vkCmdSetStencilTestEnableEXT");
+  pfnCmdSetStencilOpEXT = (PFN_vkCmdSetStencilOpEXT)vkGetDeviceProcAddr(device, "vkCmdSetStencilOpEXT");
 
   generateOffscreenRenderer();
 
@@ -456,6 +469,12 @@ void VIDVulkan::Vdp2DrawStart(void)
   ::fixVdp2Regs = &_baseVdp2Regs;
   Vdp2SetResolution(fixVdp2Regs->TVMD);
   if (rebuildFrameBuffer) {
+    /* A Saturn mode change rebuilds the command pool, the offscreen targets and
+       the sub-render-target.  Both this field's predecessors may still be on the
+       GPU -- the front end does not fence our submits for us -- and freeing or
+       resetting pending objects is what "vkFreeCommandBuffers: ... is in use"
+       catches.  Once per mode change, not per frame. */
+    vkDeviceWaitIdle(getDevice());
     createCommandPool();
     vdp1->changeResolution(renderWidth, renderHeight);
     vdp1->setVdp2Resolution(vdp2width, vdp2height);
@@ -470,7 +489,13 @@ void VIDVulkan::Vdp2DrawStart(void)
     }
     rebuildFrameBuffer = 0;
   }
+#ifndef __LIBRETRO__
+  /* Standalone: the swapchain acquire paces this, and one pool holds every
+     slot's buffer.  A libretro core must not reset buffers it cannot prove are
+     finished (Window::BeginRender waits the slot's own fence first), so there
+     only the slot that is about to be recorded is reset, in Vdp2DrawEnd. */
   vkResetCommandPool(getDevice(), this->_command_pool, 0);
+#endif
   tm->reset();
   tm->resetCache();
   vm->reset();
@@ -566,6 +591,12 @@ void VIDVulkan::Vdp2DrawEnd(void)
   render_pass_begin_info.pClearValues = clear_values.data();
 
 
+#ifdef __LIBRETRO__
+  /* This slot's buffer was handed to the front end (or submitted by us and its
+     fence waited in BeginRender above), so it is finished and can be re-recorded
+     on its own -- no pool-wide reset, which would touch the other two slots. */
+  vkResetCommandBuffer(_command_buffers[fi], 0);
+#endif
   vkBeginCommandBuffer(_command_buffers[fi], &command_buffer_begin_info);
 
   if ((Vdp2Regs->TVMD & 0x8000) == 0) {
@@ -896,6 +927,11 @@ void VIDVulkan::Vdp2DrawEnd(void)
   }
 
 
+#ifdef __LIBRETRO__
+  /* Optional readback (YAB_VK_DUMP): recorded into the frame so it is ordered
+     with it whichever model submits the buffer. */
+  yabLibretroVkRecordFrameDump(_command_buffers[fi], (unsigned)fi);
+#endif
   vkEndCommandBuffer(_command_buffers[fi]);
 
 #ifdef __LIBRETRO__
@@ -905,8 +941,6 @@ void VIDVulkan::Vdp2DrawEnd(void)
      point (YuiSwapBuffers) report it.  Everything below is the standalone
      renderer's own submission and swapchain present. */
   {
-    extern int yabLibretroVkSubmitAndPresent(VkCommandBuffer cmd);
-    extern void YuiSwapBuffers(void);
     if (yabLibretroVkSubmitAndPresent(_command_buffers[fi]) == 0)
       YuiSwapBuffers();
   }
@@ -944,7 +978,7 @@ void VIDVulkan::Vdp2DrawEnd(void)
   submit_info.pCommandBuffers = &_command_buffers[fi];
   submit_info.signalSemaphoreCount = 1;
   submit_info.pSignalSemaphores = &_render_complete_semaphore;
-  ErrorCheck(vkQueueSubmit(_renderer->GetVulkanQueue(), 1, &submit_info, VK_NULL_HANDLE));
+  ErrorCheck(yabLibretroVkQueueSubmit(_renderer->GetVulkanQueue(), 1, &submit_info, VK_NULL_HANDLE));
 
   //vkQueueWaitIdle(getVulkanQueue());
   //vkDeviceWaitIdle(device);
@@ -991,7 +1025,7 @@ void VIDVulkan::Vdp2DrawEnd(void)
     VkFence fence;
     VK_CHECK_RESULT(vkCreateFence(device, &fenceInfo, nullptr, &fence));
     // Submit to the queue
-    VK_CHECK_RESULT(vkQueueSubmit(getVulkanQueue(), 1, &submitInfo, fence));
+    VK_CHECK_RESULT(yabLibretroVkQueueSubmit(getVulkanQueue(), 1, &submitInfo, fence));
     // Wait for the fence to signal that command buffer has finished executing
     VK_CHECK_RESULT(vkWaitForFences(device, 1, &fence, VK_TRUE, DEFAULT_FENCE_TIMEOUT));
     vkDestroyFence(device, fence, nullptr);
