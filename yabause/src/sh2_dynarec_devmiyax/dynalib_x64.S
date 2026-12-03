@@ -1586,13 +1586,14 @@ MOVLS_off3: .byte 0xff
 x86_MOVBM:
   mov  ecx, 0
   mov  edx, 0
-  sub  dword ptr [r15+rdx*4], 1
   mov  edi, [r15+rdx*4]
   mov  esi, [r15+rcx*4]
+  sub  edi, 1
+  mov  [r15+rdx*4], edi
   call qword ptr [r15+128]
 .size x86_MOVBM, .-x86_MOVBM
 .global MOVBM_size
-MOVBM_size: .word 30
+MOVBM_size: .word 32
 .global MOVBM_src
 MOVBM_src: .byte 1
 .global MOVBM_dest
@@ -1608,13 +1609,14 @@ MOVBM_off3: .byte 0xff
 x86_MOVWM:
   mov  ecx, 0
   mov  edx, 0
-  sub  dword ptr [r15+rdx*4], 2
   mov  edi, [r15+rdx*4]
   mov  esi, [r15+rcx*4]
+  sub  edi, 2
+  mov  [r15+rdx*4], edi
   call qword ptr [r15+136]
 .size x86_MOVWM, .-x86_MOVWM
 .global MOVWM_size
-MOVWM_size: .word 30
+MOVWM_size: .word 32
 .global MOVWM_src
 MOVWM_src: .byte 1
 .global MOVWM_dest
@@ -1630,13 +1632,14 @@ MOVWM_off3: .byte 0xff
 x86_MOVLM:
   mov  ecx, 0
   mov  edx, 0
-  sub  dword ptr [r15+rdx*4], 4
   mov  edi, [r15+rdx*4]
   mov  esi, [r15+rcx*4]
+  sub  edi, 4
+  mov  [r15+rdx*4], edi
   call qword ptr [r15+144]
 .size x86_MOVLM, .-x86_MOVLM
 .global MOVLM_size
-MOVLM_size: .word 30
+MOVLM_size: .word 32
 .global MOVLM_src
 MOVLM_src: .byte 1
 .global MOVLM_dest

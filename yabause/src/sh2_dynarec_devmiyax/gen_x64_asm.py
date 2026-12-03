@@ -141,9 +141,9 @@ two2('MOVWS', '  mov  esi, [r15+rcx*4]\n  mov  edi, [r15+rdx*4]\n' + SETW)
 two2('MOVLS', '  mov  esi, [r15+rcx*4]\n  mov  edi, [r15+rdx*4]\n' + SETL)
 
 # Rm -> @-Rn  (Rn is decremented before the store; the value is Rm, not R0)
-add('MOVBM', TWON, '  sub  dword ptr [r15+rdx*4], 1\n  mov  edi, [r15+rdx*4]\n  mov  esi, [r15+rcx*4]\n' + SETB, src='1', dest='6')
-add('MOVWM', TWON, '  sub  dword ptr [r15+rdx*4], 2\n  mov  edi, [r15+rdx*4]\n  mov  esi, [r15+rcx*4]\n' + SETW, src='1', dest='6')
-add('MOVLM', TWON, '  sub  dword ptr [r15+rdx*4], 4\n  mov  edi, [r15+rdx*4]\n  mov  esi, [r15+rcx*4]\n' + SETL, src='1', dest='6')
+add('MOVBM', TWON, '  mov  edi, [r15+rdx*4]\n  mov  esi, [r15+rcx*4]\n  sub  edi, 1\n  mov  [r15+rdx*4], edi\n' + SETB, src='1', dest='6')
+add('MOVWM', TWON, '  mov  edi, [r15+rdx*4]\n  mov  esi, [r15+rcx*4]\n  sub  edi, 2\n  mov  [r15+rdx*4], edi\n' + SETW, src='1', dest='6')
+add('MOVLM', TWON, '  mov  edi, [r15+rdx*4]\n  mov  esi, [r15+rcx*4]\n  sub  edi, 4\n  mov  [r15+rdx*4], edi\n' + SETL, src='1', dest='6')
 
 # @Rm+ -> Rn  (post-increment before the read, the old value is the address)
 add('MOVBP', TWON, '  mov  edi, [r15+rcx*4]\n  add  dword ptr [r15+rcx*4], 1\n' + KEEP('rdx') + GETB + DROP('rdx') + LOADBS + '  mov  [r15+rdx*4], eax\n', src='1', dest='6')
