@@ -374,9 +374,12 @@ void VIDVulkan::resize(int originx, int originy, unsigned int w, unsigned int h,
   _device_height = h;
 
   isFullScreen = on;
-  originx = originx;
-  originy = originy;
-  aspect_rate_mode = aspect_rate_mode;
+  /* These three were parameter-to-itself (the parameters shadow the members),
+     so the caller's values never reached the object: originx/originy kept
+     whatever they had and aspect_rate_mode stayed at its default. */
+  this->originx = originx;
+  this->originy = originy;
+  this->aspect_rate_mode = (ASPECT_RATE_MODE)aspect_rate_mode;
 
   int tmpw = vdp2width;
   int tmph = vdp2height;
@@ -1435,7 +1438,18 @@ void VIDVulkan::SetSaturnResolution(int width, int height) {
       originx = 0;
       originy = 0;
 
-      if (aspect_rate_mode != FULL) {
+#ifdef __LIBRETRO__
+      /* libretro: the front end owns the aspect ratio and the scaling, the core
+         only reports the frame size (SET_GEOMETRY).  The standalone's centring
+         math below must never run here: it derives originx from the device and
+         VDP2 sizes, and for some mode combinations that value is negative, which
+         Vulkan rejects (vkCmdSetScissor / vkCmdBlitImage), and the driver then
+         drops the device. */
+      const int use_aspect = 0;
+#else
+      const int use_aspect = (aspect_rate_mode != FULL);
+#endif
+      if (use_aspect) {
 
         float hrate;
         float wrate;
