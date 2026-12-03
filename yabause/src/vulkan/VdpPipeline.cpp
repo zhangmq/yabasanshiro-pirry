@@ -1468,7 +1468,15 @@ Vdp1GroundShadingClipOutside::Vdp1GroundShadingClipOutside(VIDVulkan * vulkan, T
 Vdp1GroundShading::Vdp1GroundShading(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm)
   : VdpPipeline(vulkan, tm, vm) {
 
-  if (Vdp1GroundShading::polygonMode == PERSPECTIVE_CORRECTION) {
+  /* The patch/tessellation shaders expect one four-point patch per quad, and the
+     only data path that builds one is genPolygon()'s GPU_TESSERATION branch.  The
+     core's option values name the other three modes differently, so selecting the
+     patch pipeline for them fed it triangle data -- which is what stretched the
+     geometry whenever the option was not "perspective_correction_tess".  Align the
+     shader with the data path: GPU_TESSERATION takes the patch pipeline, every
+     other mode the plain one.  (The distortion-driven subdivision the GLES path
+     implements for perspective_correction_tess is still missing here.) */
+  if (Vdp1GroundShading::polygonMode != GPU_TESSERATION) {
       vertexShaderName = R"S(
       layout(binding = 0) uniform UniformBufferObject {
          mat4 u_mvpMatrix;
@@ -1499,7 +1507,7 @@ Vdp1GroundShading::Vdp1GroundShading(VIDVulkan * vulkan, TextureManager * tm, Ve
       tessEvaluation = "";
       geometry = "";
   }
-  else /*if(Vdp1GroundShading::polygonMode == GPU_TESSERATION)*/ {
+  else /* polygonMode == GPU_TESSERATION */ {
     vertexShaderName = R"S(
 
     layout(binding = 0) uniform UniformBufferObject {
