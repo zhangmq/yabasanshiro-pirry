@@ -70,6 +70,17 @@ uint32_t g_width, g_height;
 VkFence g_slot_fence[8];
 bool g_own_submit;         /* set_command_buffers was not available */
 
+/* What set_image hands over.  The header is explicit that the struct is not
+   copied ("the data in the pointer to the image struct will not be copied as the
+   pNext field in create_info cannot be reliably deep-copied"), and a front end
+   may look at it later than the refresh call: RetroArch stores the pointer
+   (vulkan_set_image: vk->hw.image = image) and dereferences it again when it
+   re-renders a cached frame -- which is exactly what a GPU screenshot does.  A
+   stack local would be a dangling pointer by then (garbage image handle in the
+   front end's copy pass: crash in the driver, or a black shot), so each slot
+   owns one for as long as its image exists. */
+retro_vulkan_image g_slot_image[8];
+
 VkFormat color_format(void)
 {
    /* What set_image hands to the front end: one of the formats
@@ -159,6 +170,11 @@ void destroy_slot(Slot *s)
       vkDestroyImage(g_iface->device, s->depth, NULL);
    if (s->depth_memory != VK_NULL_HANDLE)
       vkFreeMemory(g_iface->device, s->depth_memory, NULL);
+   /* The hand-off record names this slot's image: retract it in the same step,
+      so a front end that looks at it between destroy and rebuild sees nothing
+      rather than a freed handle. */
+   if (s >= g_slot && s < g_slot + 8)
+      memset(&g_slot_image[s - g_slot], 0, sizeof(g_slot_image[0]));
    memset(s, 0, sizeof(*s));
 }
 
@@ -281,6 +297,11 @@ bool create_slot(uint32_t i, VkRenderPass pass)
    s->view_info.subresourceRange.levelCount     = 1;
    s->view_info.subresourceRange.baseArrayLayer = 0;
    s->view_info.subresourceRange.layerCount     = 1;
+   /* The hand-off record (see g_slot_image): keep it in sync with the view it
+      describes, and republish it on every rebuild. */
+   g_slot_image[i].image_view   = s->view;
+   g_slot_image[i].image_layout = VK_IMAGE_LAYOUT_GENERAL;
+   g_slot_image[i].create_info  = s->view_info;
    views[0] = s->view;
    views[1] = s->depth_view;
    memset(&fb, 0, sizeof(fb));
@@ -602,6 +623,25 @@ extern "C" void yabLibretroVkDeviceWaitIdle(VkDevice device)
       g_iface->unlock_queue(g_iface->handle);
 }
 
+/* One queue round-trip, used at the point where the renderer recycles state it
+   wrote while recording the previous field: its command pool, descriptor sets,
+   uniform buffers and the CPU staging buffers.  Under a libretro front end the
+   core has no fence for the frame it handed over (RetroArch's
+   wait_sync_index() is a no-op and its own fences are three frames deep), and
+   the emulation thread may already be inside the next field, so the only
+   proof that the previous field's GPU work is done is draining the queue.
+   Called from Vdp1Renderer::drawStart(), before it resets its pool. */
+extern "C" void yabLibretroVkQueueWaitIdle(void)
+{
+   if (g_iface == NULL || g_iface->queue == VK_NULL_HANDLE)
+      return;
+   if (g_iface->lock_queue)
+      g_iface->lock_queue(g_iface->handle);
+   vkQueueWaitIdle(g_iface->queue);
+   if (g_iface->unlock_queue)
+      g_iface->unlock_queue(g_iface->handle);
+}
+
 /* The field's command buffer, remembered from Vdp2DrawEnd and handed over at the
    present point. */
 static VkCommandBuffer g_pending_cmd;
@@ -637,7 +677,6 @@ extern "C" int yabLibretroVkPresentFrame(void)
 {
    VkSubmitInfo submit;
    VkResult res;
-   retro_vulkan_image image;
    VkCommandBuffer cmd;
    unsigned slot;
 
@@ -647,11 +686,10 @@ extern "C" int yabLibretroVkPresentFrame(void)
    slot = g_pending_slot;
    g_pending_valid = false;
 
-   memset(&image, 0, sizeof(image));
-   image.image_view   = g_slot[slot].view;
-   image.image_layout = VK_IMAGE_LAYOUT_GENERAL;
-   image.create_info  = g_slot[slot].view_info;
-   g_iface->set_image(g_iface->handle, &image, 0, NULL, g_iface->queue_index);
+   /* The slot's own record, not a stack copy: the front end may keep the pointer
+      past this call (see g_slot_image). */
+   g_iface->set_image(g_iface->handle, &g_slot_image[slot], 0, NULL,
+                      g_iface->queue_index);
 
    if (g_iface->set_command_buffers != NULL) {
       g_iface->set_command_buffers(g_iface->handle, 1, &cmd);

@@ -447,6 +447,14 @@ void Vdp1Renderer::drawStart(void) {
   piplelines.clear();
   currentPipeLine = nullptr;
 
+#ifdef __LIBRETRO__
+  /* Every field recycles the pool, the descriptor sets and the staging buffers
+     this renderer wrote while recording the previous one.  The front end owns
+     the submission, so there is no fence to wait on for that frame; draining
+     the queue is what makes the reset below legal ("All VkCommandBuffer
+     objects allocated from commandPool must not be in the pending state"). */
+  yabLibretroVkQueueWaitIdle();
+#endif
   vkResetCommandPool(vulkan->getDevice(),this->_command_pool,0);
   tm->reset();
   vm->reset();
@@ -3722,6 +3730,10 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
 
 extern "C" {
   extern u8 * Vdp1FrameBuffer[2];
+}
+
+void Vdp1Renderer::waitUploads() {
+  if (tm != nullptr) tm->waitUploads();
 }
 
 void Vdp1Renderer::readFrameBuffer(u32 type, u32 addr, void * out) {

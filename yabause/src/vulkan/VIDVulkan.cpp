@@ -1307,6 +1307,23 @@ void VIDVulkan::SetFilterMode(int type)
 
 void VIDVulkan::Sync()
 {
+#ifdef __LIBRETRO__
+  /* Field boundary.  Both texture managers record this field's uploads into one
+     command buffer and remap their staging buffers straight after submitting it
+     (TextureManager::updateTextureImage), so by the time the engine calls Sync()
+     -- after present, before the next field touches those buffers -- the GPU
+     must have executed those copies.  Without this wait the next field's CPU
+     writes race the pending copies and the command buffer is re-begun while
+     still pending (the validation layer reports both as VUID violations).
+
+     This is the same rule the GLES path keeps in VIDOGLSync(): it waits for its
+     atlas upload fence before the atlas may be mapped again.  It waits that one
+     submission only -- not the frame, which under a libretro front end is the
+     front end's to submit and fence. */
+  if (vdp1 != nullptr) vdp1->waitUploads();
+  if (tm != nullptr) tm->waitUploads();
+
+#endif
 }
 
 void VIDVulkan::Vdp1WriteFrameBuffer(u32 type, u32 addr, u32 val)

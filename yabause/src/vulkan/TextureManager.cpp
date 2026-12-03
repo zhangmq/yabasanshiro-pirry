@@ -22,10 +22,17 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "VIDVulkan.h"
 #include "vulkan/vulkan.hpp"
 
+#include <cstdio>
+
 TextureManager::~TextureManager() {
   const VkDevice device = vulkan->getDevice();
 
   vkQueueWaitIdle(vulkan->getVulkanQueue());
+
+  if (_uploadFence != VK_NULL_HANDLE) {
+    vkDestroyFence(device, _uploadFence, nullptr);
+    _uploadFence = VK_NULL_HANDLE;
+  }
 
   vkDestroyBuffer(device, stagingBuffer, nullptr);
   vkFreeMemory(device, stagingBufferMemory, nullptr);
@@ -68,7 +75,27 @@ int TextureManager::init(unsigned int w, unsigned int h) {
   semaphore_create_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
   vkCreateSemaphore(device, &semaphore_create_info, nullptr, &complete);
 
+  /* Unsignalled and waited only when _uploadPending says a submission is out;
+     creating it signalled would make the first vkQueueSubmit illegal. */
+  VkFenceCreateInfo fence_create_info{};
+  fence_create_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+  fence_create_info.flags = 0;
+  vkCreateFence(device, &fence_create_info, nullptr, &_uploadFence);
+  _uploadPending = false;
+
   return 0;
+}
+
+void TextureManager::waitUploads() {
+
+  if (!_uploadPending || _uploadFence == VK_NULL_HANDLE) return;
+  const VkDevice device = vulkan->getDevice();
+  VkResult res = vkWaitForFences(device, 1, &_uploadFence, VK_TRUE, UINT64_MAX);
+  if (res != VK_SUCCESS) {
+    std::fprintf(stderr, "waitUploads: vkWaitForFences returned %d\n", (int)res);
+  }
+  vkResetFences(device, 1, &_uploadFence);
+  _uploadPending = false;
 }
 
 void TextureManager::reset() {
@@ -295,6 +322,12 @@ void TextureManager::updateTextureImage(const std::function<void(VkCommandBuffer
 
   VkDeviceSize imageSize = _width * _height * 4;
 
+  /* Fail-safe: the field boundary (VIDVulkan::Sync) is what normally waits this,
+     and it always runs before the next field writes the staging buffers.  If a
+     caller ever gets here with the previous submission still out, re-beginning
+     the one command buffer would be illegal, so wait instead. */
+  if (_uploadPending) waitUploads();
+
   vkUnmapMemory(device, stagingBufferMemory);
 
 
@@ -393,7 +426,8 @@ void TextureManager::updateTextureImage(const std::function<void(VkCommandBuffer
   submitInfo.pCommandBuffers = &commandBuffer;
   submitInfo.signalSemaphoreCount = 0; //1;
   submitInfo.pSignalSemaphores = nullptr; // (VkSemaphore*)&complete;
-  yabLibretroVkQueueSubmit(vulkan->getVulkanQueue(), 1, &submitInfo, VK_NULL_HANDLE);
+  yabLibretroVkQueueSubmit(vulkan->getVulkanQueue(), 1, &submitInfo, _uploadFence);
+  _uploadPending = (_uploadFence != VK_NULL_HANDLE);
 
 //  vkQueueWaitIdle(vulkan->getVulkanQueue());
   //vkDeviceWaitIdle(device);
