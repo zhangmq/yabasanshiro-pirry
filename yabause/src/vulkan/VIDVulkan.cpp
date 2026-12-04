@@ -964,9 +964,11 @@ void VIDVulkan::Vdp2DrawEnd(void)
     VkSemaphore texSem = tm->getCompleteSemaphore();
     if (texSem != VK_NULL_HANDLE)
       waitSem.push_back(texSem);
-    VkSemaphore rbgSem = rbgGenerator->getCompleteSemaphore();
-    if (rbgSem != VK_NULL_HANDLE)
-      waitSem.push_back(rbgSem);
+    for (int i = 0; i < 2; i++) {
+      VkSemaphore rbgSem = rbgGenerator->getCompleteSemaphore(i);
+      if (rbgSem != VK_NULL_HANDLE)
+        waitSem.push_back(rbgSem);
+    }
 
     VkSemaphore doneSem = yabLibretroVkSlotSemaphore((unsigned)fi);
     VkSubmitInfo submit_info{};
@@ -990,26 +992,21 @@ void VIDVulkan::Vdp2DrawEnd(void)
     waitSem.push_back(texSem);
   }
 
-  VkSemaphore rbgSem = rbgGenerator->getCompleteSemaphore();
-  if (rbgSem != VK_NULL_HANDLE) {
-    waitSem.push_back(rbgSem);
+  for (int i = 0; i < 2; i++) {
+    VkSemaphore rbgSem = rbgGenerator->getCompleteSemaphore(i);
+    if (rbgSem != VK_NULL_HANDLE) {
+      waitSem.push_back(rbgSem);
+    }
   }
 
-  /*
-    VkSemaphore fbSem = vdp1->getFrameBufferSem();
-    if (fbSem != VK_NULL_HANDLE) {
-      waitSem.push_back(fbSem);
-    }
-  */
-  VkPipelineStageFlags graphicsWaitStageMasks[] = { VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT };
-  VkSemaphore graphicsWaitSemaphores[] = { rbgGenerator->getCompleteSemaphore() };
-
   // Submit command buffer
+  vector<VkPipelineStageFlags> waitMasks(waitSem.size(),
+      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
   VkSubmitInfo submit_info{};
   submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-  submit_info.waitSemaphoreCount = waitSem.size();
-  submit_info.pWaitSemaphores = waitSem.data();
-  submit_info.pWaitDstStageMask = graphicsWaitStageMasks;
+  submit_info.waitSemaphoreCount = (uint32_t)waitSem.size();
+  submit_info.pWaitSemaphores = waitSem.empty() ? nullptr : waitSem.data();
+  submit_info.pWaitDstStageMask = waitMasks.empty() ? nullptr : waitMasks.data();
   submit_info.commandBufferCount = 1;
   submit_info.pCommandBuffers = &_command_buffers[fi];
   submit_info.signalSemaphoreCount = 1;

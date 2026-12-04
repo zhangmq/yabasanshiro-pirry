@@ -31,11 +31,23 @@ extern "C" {
 #include <math.h>
 #include <string.h> // strcat() for combining shader #define injections
 #include <time.h>
+#include <chrono>
+
+#ifdef __LIBRETRO__
+#include "libretro/log.h"
+#else
+#define LOG_DEBUG(...) ((void)0)
+#endif
 
 
 #if defined(HAVE_VULKAN)
 #include "vulkan/VIDVulkan.h"
 #include "vulkan/vulkan.hpp"
+#ifdef __LIBRETRO__
+/* Takes the front end's queue lock (see Window_libretro.cpp). */
+extern "C" VkResult yabLibretroVkQueueSubmit(VkQueue queue, uint32_t submit_count,
+                                             const VkSubmitInfo *submits, VkFence fence);
+#endif
 #endif
 
 
@@ -2732,7 +2744,10 @@ void RBGGeneratorVulkan::init(VIDVulkan * vulkan, int width, int height) {
   queue = d.getQueue(vulkan->getVulkanComputeQueueFamilyIndex(), 0);
 
   semaphores.ready = d.createSemaphore({});
-  semaphores.complete = d.createSemaphore({});
+  semaphores.complete[0] = d.createSemaphore({});
+  semaphores.complete[1] = d.createSemaphore({});
+  /* Created signalled: the first update() has nothing to wait for. */
+  fence = d.createFence(vk::FenceCreateInfo{ vk::FenceCreateFlagBits::eSignaled });
 
   //vk::SubmitInfo computeSubmitInfo;
   //computeSubmitInfo.signalSemaphoreCount = 1;
@@ -4242,6 +4257,8 @@ void RBGGeneratorVulkan::update(VIDVulkan::RBGDrawInfo * rbg, const vdp2rotation
 
 
 
+  const auto rbg_t0 = std::chrono::steady_clock::now();
+
   void* data;
   if (rbg->info.pWinInfo != nullptr) {
     int wsize = sizeof(vdp2WindowInfo)*(int(rbg->vres / rbg->rotate_mval_v) << rbg->info.hres_shift);
@@ -4302,7 +4319,15 @@ void RBGGeneratorVulkan::update(VIDVulkan::RBGDrawInfo * rbg, const vdp2rotation
   memcpy(data, rbgUniformParam, sizeof(*rbgUniformParam));
   d.unmapMemory(rbgUniform.mem);
 
-  queue.waitIdle();
+  const auto rbg_t1 = std::chrono::steady_clock::now();
+  /* Only our own previous submission, not the queue: see the fence's comment in
+     RBGGeneratorVulkan.h.  It reads the buffers refilled above and the command
+     buffer reused below. */
+  if (fence) {
+    d.waitForFences(fence, VK_TRUE, UINT64_MAX);
+    d.resetFences(fence);
+  }
+  const auto rbg_t2 = std::chrono::steady_clock::now();
 
   //vk::CommandBufferUsageFlagBits::eSimultaneousUse
 
@@ -4371,9 +4396,21 @@ void RBGGeneratorVulkan::update(VIDVulkan::RBGDrawInfo * rbg, const vdp2rotation
   //computeSubmitInfo.pWaitSemaphores = &semaphores.ready;
   //computeSubmitInfo.pWaitDstStageMask = waitStages.data();
   computeSubmitInfo.signalSemaphoreCount = 1;
-  computeSubmitInfo.pSignalSemaphores = &semaphores.complete;
+  computeSubmitInfo.pSignalSemaphores = &semaphores.complete[texindex];
   tex_surface[texindex].rendered = true;
-  queue.submit(computeSubmitInfo, {});
+#ifdef __LIBRETRO__
+  /* The queue is the front end's: libretro_vulkan.h requires the core to take
+     its lock for any submission of its own. */
+  yabLibretroVkQueueSubmit(static_cast<VkQueue>(queue), 1,
+                           &static_cast<const VkSubmitInfo &>(computeSubmitInfo), fence);
+#else
+  queue.submit(computeSubmitInfo, fence);
+#endif
+  const auto rbg_t3 = std::chrono::steady_clock::now();
+  LOG_DEBUG("rbg: update copy=%.3f wait=%.3f submit=%.3f ms",
+            std::chrono::duration<double, std::milli>(rbg_t1 - rbg_t0).count(),
+            std::chrono::duration<double, std::milli>(rbg_t2 - rbg_t1).count(),
+            std::chrono::duration<double, std::milli>(rbg_t3 - rbg_t2).count());
   
   
   //vulkan->transitionImageLayout(VkImage(tex_surface[0].image), 
