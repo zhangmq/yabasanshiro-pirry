@@ -141,6 +141,14 @@ public:
     CharTexture * output,
     float * colors, TextureCache * c, int cash_flg);
 
+  /* Fixed atlas position for full-frame content that is rewritten every field
+     (port of YglQuadSlot): see the definition in VIDVulkan.cpp. */
+  int genSlotPolygon(
+    VdpPipeline ** pipleLine,
+    vdp2draw_struct * input,
+    CharTexture * texture,
+    uint64_t key);
+
   void onUpdateColorRamWord(u32 addr);
 
   VkImageView getCramImageView() {

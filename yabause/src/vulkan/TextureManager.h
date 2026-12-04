@@ -34,6 +34,19 @@ public:
   uint64_t addr = 0;
   float x = 0.0f;
   float y = 0.0f;
+  /* Persistence bookkeeping, one for one with YglCacheHash (ygl.h): the range of
+     emulated VRAM the texels were decoded from, the write-sequence generation it
+     was decoded at, which unit it came from, the VDP2 character-bank mask and the
+     SPCTL/CCCTL generation (both are baked into the texels and change without any
+     VRAM write). Only consulted when persistence is on. */
+  uint32_t srcaddr = 0;
+  uint32_t srclen = 0;
+  uint32_t srcaddr2 = 0;
+  uint32_t srclen2 = 0;
+  uint32_t gen = 0;
+  uint32_t decode_gen = 0;
+  uint8_t unit = 0;
+  uint8_t bankmask = 0;
 };
 
 class VIDVulkan;
@@ -43,6 +56,29 @@ protected:
   unsigned int _currentX = 0;
   unsigned int _currentY = 0;
   unsigned int _yMax = 0;
+  /* Upload bookkeeping: the rows this field has written, as at most four bands
+     (same merge rule as the GLES side, see YglTMDirtyRect). Only used while
+     persistence is on; otherwise the whole 0.._yMax range is copied, exactly as
+     before. */
+  int _dirtyY0[4] = { -1, -1, -1, -1 };
+  int _dirtyY1[4] = { 0, 0, 0, 0 };
+  int _dirtyN = 0;
+  bool _flushRequested = false;
+  /* Atlas growth predictor (port of vidogl.c's field-start estimate): growth per
+     field as a decaying peak, so the atlas is grown or flushed at the field
+     boundary instead of from inside a field, where quads already generated would
+     sample the wrong place (the shader divides by u_texsize). */
+  int _grow = 0;
+  int _growPrevY = -1;
+  bool _freshAlloc = false;
+  unsigned _atlFrame = 0;
+  unsigned _flushSeq = 0;
+  unsigned _lastFlushFrame = 0xFFFFFFFFu;
+  /* Range of the decode about to be registered; set by the caller right before
+     isCached()/addCache(), mirroring YglCacheSetSource(). */
+  uint32_t _srcAddr = 0, _srcLen = 0, _srcAddr2 = 0, _srcLen2 = 0, _srcGen = 0;
+  int _srcUnit = 0;
+  uint8_t _srcBankmask = 0;
   unsigned int * _texture = nullptr;
   unsigned int _width = 0;
   unsigned int _height = 0;
@@ -64,6 +100,26 @@ public:
   virtual ~TextureManager();
   int init(unsigned int w, unsigned int h);
   void reset();
+  /* True when the atlas is allowed to survive the field: the renderer's
+     persistence option is on and this build is the libretro one (the standalone
+     keeps its original per-field behaviour). */
+  bool persist() const;
+  /* Source range of the next decode (see YglCacheSetSource) and the VDP2
+     character-bank mask it is decoded with (see yglcache.c). */
+  void setSource(uint32_t srcaddr, uint32_t srclen, uint32_t srcaddr2, uint32_t srclen2, int unit);
+  void setCharBankMask(uint32_t mask);
+  /* Marks rows [y, y+h) as written this field; used by updateTextureImage(). */
+  void markDirty(unsigned int y, unsigned int h);
+  void requestFlush() { _flushRequested = true; }
+  /* Fixed-position slot for full-frame content that is rewritten every field
+     (port of YglQuadSlot): 1 = hit, the caller must rebuild texdata at (x,y) and
+     raster again; 0 = miss, the caller allocates and then calls addSlot();
+     -1 = persistence off, the caller uses its normal path. */
+  int slotLookup(uint64_t key, unsigned int w, unsigned int h, unsigned int * x, unsigned int * y);
+  void addSlot(uint64_t key, unsigned int x, unsigned int y);
+  unsigned int getWidth() const { return _width; }
+  unsigned int getHeight() const { return _height; }
+  unsigned int getYMax() const { return _yMax; }
   void realloc(unsigned int width, unsigned int height);
   void allocate(CharTexture *, unsigned int, unsigned int, unsigned int *, unsigned int *);
   void push();
@@ -115,4 +171,7 @@ public:
 
   VkSemaphore complete;
 
+protected:
+  void flushCache();
+  void predictGrowth();
 };

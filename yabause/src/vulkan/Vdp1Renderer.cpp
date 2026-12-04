@@ -83,6 +83,24 @@ extern "C" int YglCalcTextureQ(float   *pnts, float *q);
 #endif
 
 
+/* Source range of this sprite's texels in VDP1 VRAM, for the texture cache's
+   freshness check (same convention as the GLES path, vidogl.c: conservatively the
+   16bpp size; in LUT colour mode the content also depends on the 32-byte colour
+   table at CMDCOLR<<3). */
+extern u32 g_vdp1_decode_gen;
+
+static void SetVdp1Source(TextureManager * tm, const vdp1cmd_struct & cmd) {
+  u32 s_w = ((cmd.CMDSIZE >> 8) & 0x3F) * 8;
+  u32 s_h = cmd.CMDSIZE & 0xFF;
+  u32 s_len = s_w * s_h * 2;
+  if (s_len == 0) s_len = 32;
+  if (((cmd.CMDPMOD >> 3) & 0x7) == 1)
+    tm->setSource((cmd.CMDSRCA << 3) & 0x7FFFF, s_len,
+                  ((u32)cmd.CMDCOLR << 3) & 0x7FFFF, 32, YGL_TEXSRC_VDP1);
+  else
+    tm->setSource((cmd.CMDSRCA << 3) & 0x7FFFF, s_len, 0, 0, YGL_TEXSRC_VDP1);
+}
+
 Vdp1Renderer::Vdp1Renderer(int width, int height, VIDVulkan * vulkan) {
   this->vulkan = vulkan;
   this->width = width;
@@ -489,6 +507,16 @@ void Vdp1Renderer::drawStart(void) {
   if (fixVdp2Regs == NULL) fixVdp2Regs = Vdp2Regs;
   memcpy(&baseVdp2Regs, fixVdp2Regs, sizeof(Vdp2));
   fixVdp2Regs = &baseVdp2Regs;
+
+  {
+    /* SPCTL and CCCTL decide what is baked into the atlas texels (priority, colour
+       calculation index, shadow flag via VDP1COLOR) and are neither in the cache
+       key nor in the VRAM freshness check, so a register change bumps a generation
+       that cached sprites have to match (same as vidogl.c). */
+    static u32 last_id = 0xFFFFFFFFu;
+    u32 id_val = ((u32)fixVdp2Regs->SPCTL << 16) ^ (u32)fixVdp2Regs->CCCTL;
+    if (id_val != last_id) { last_id = id_val; g_vdp1_decode_gen++; }
+  }
 
   msbShadowCount[drawframe] = 0;
 
@@ -986,6 +1014,7 @@ void Vdp1Renderer::NormalSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
 
     if (sprite.w > 0 && sprite.h > 0)
     {
+      SetVdp1Source(tm, cmd);
       if (tm->isCached(tmp, &cash)) {
         genPolygon(&sprite, NULL, col, &cash, 0);
         return;
@@ -1001,6 +1030,7 @@ void Vdp1Renderer::NormalSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
   {
     if (sprite.w > 0 && sprite.h > 0)
     {
+      SetVdp1Source(tm, cmd);
       if (tm->isCached(tmp, &cash)) {
         genPolygon(&sprite, NULL, NULL, &cash, 0);
         return;
@@ -1196,6 +1226,8 @@ void Vdp1Renderer::ScaledSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
     if (sprite.w > 0 && sprite.h > 0)
     {
 
+      SetVdp1Source(tm, cmd);
+
       if (tm->isCached(tmp, &cash)) {
         genPolygon(&sprite, NULL, col, &cash, 0);
         return;
@@ -1225,6 +1257,8 @@ void Vdp1Renderer::ScaledSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
 
     if (sprite.w > 0 && sprite.h > 0)
     {
+
+      SetVdp1Source(tm, cmd);
 
       if (tm->isCached(tmp, &cash)) {
         genPolygon(&sprite, NULL, NULL, &cash, 0);
@@ -1467,6 +1501,8 @@ void Vdp1Renderer::DistortedSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuf
       col[(i << 2) + 3] = 1.0f;
     }
 
+    SetVdp1Source(tm, cmd);
+
     if (tm->isCached(tmp, &cash)) {
       genPolygon(&sprite, NULL, col, &cash, 0);
       return;
@@ -1478,6 +1514,7 @@ void Vdp1Renderer::DistortedSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuf
   }
   else // No Gouraud shading, use same color for all 4 vertices
   {
+    SetVdp1Source(tm, cmd);
     if (tm->isCached(tmp, &cash)) {
       genPolygon(&sprite, NULL, NULL, &cash, 0);
       return;

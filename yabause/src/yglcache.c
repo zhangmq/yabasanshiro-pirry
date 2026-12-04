@@ -97,6 +97,12 @@ static int YglRangeClean(int unit, u32 srcaddr, u32 srclen, u32 gen) {
   return 1;
 }
 
+/* Same check with the arguments passed in, for the Vulkan renderer: it keeps its
+   own atlas but must agree with this path on what counts as "unchanged". */
+int YglRangeCleanFor(int unit, u32 srcaddr, u32 srclen, u32 gen) {
+  return YglRangeClean(unit, srcaddr, srclen, gen);
+}
+
 static void YglCacheStamp(YglCacheHash * e) {
   e->srcaddr = s_src_addr; e->srclen = s_src_len;
   e->srcaddr2 = s_src_addr2; e->srclen2 = s_src_len2;

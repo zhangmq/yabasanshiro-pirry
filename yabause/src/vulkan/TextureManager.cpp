@@ -24,6 +24,16 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 
 #include <cstdio>
 
+/* The page stamps and the option live in the emulation side (yglcache.c, vdp1.cpp,
+   libretro/engine/vdp2.cpp): the same bookkeeping the GLES renderer uses, so both
+   paths agree on what "the source data did not change" means. */
+extern "C" int g_texcache_persist;
+extern "C" int YglRangeCleanFor(int unit, u32 srcaddr, u32 srclen, u32 gen);
+extern u32 v1_wseq;
+extern u32 v2_wseq;
+extern u32 g_vdp2_char_bank_mask;
+extern u32 g_vdp1_decode_gen;
+
 TextureManager::~TextureManager() {
   const VkDevice device = vulkan->getDevice();
 
@@ -98,11 +108,134 @@ void TextureManager::waitUploads() {
   _uploadPending = false;
 }
 
-void TextureManager::reset() {
+bool TextureManager::persist() const {
+#ifdef __LIBRETRO__
+  return g_texcache_persist != 0;
+#else
+  /* The standalone keeps devMiyax's per-field behaviour: its own option means
+     nothing to this renderer. */
+  return false;
+#endif
+}
+
+void TextureManager::flushCache() {
   _currentX = 0;
   _currentY = 0;
   _yMax = 0;
+  _dirtyN = 0;
+  _grow = 0;
+  _growPrevY = 0;
+  _freshAlloc = true;
   resetCache();
+}
+
+/* Field-start estimate of what this field will add, copied from the GLES path
+   (vidogl.c, VIDogLVdp2DrawStart): growth is tracked as a decaying peak, and the
+   atlas is flushed -- or grown -- before any quad of this field is generated,
+   because the shader divides texture coordinates by the current atlas size. */
+void TextureManager::predictGrowth() {
+  const int ym = (int)_yMax;
+  if (_growPrevY >= 0 && !_freshAlloc && ym >= _growPrevY) {
+    const int dz = ym - _growPrevY;
+    _grow = (dz > _grow) ? dz : (_grow - (_grow >> 6));
+  }
+  _freshAlloc = false;
+  _growPrevY = ym;
+  if ((int)_height - ym < _grow + (_grow >> 1) + 256) {
+    _grow -= _grow >> 2;
+    requestFlush();
+    /* Flushes that keep coming within a few fields of each other mean the working
+       set does not fit: grow here, where no queued quad refers to the old buffer
+       yet (same rule as vidogl.c). */
+    _flushSeq = (_atlFrame - _lastFlushFrame <= 3) ? _flushSeq + 1 : 0;
+    _lastFlushFrame = _atlFrame;
+    if (_flushSeq >= 4 && _height < 4096) {
+      unsigned int nh = _height + 1024;
+      if (nh > 4096) nh = 4096;
+      realloc(_width, nh);
+      _flushSeq = 0;
+    }
+  }
+  _atlFrame++;
+}
+
+void TextureManager::reset() {
+  if (persist()) {
+    predictGrowth();
+    if (_flushRequested) {
+      _flushRequested = false;
+      flushCache();
+    }
+    return;
+  }
+  _currentX = 0;
+  _currentY = 0;
+  _yMax = 0;
+  _dirtyN = 0;
+  resetCache();
+}
+
+void TextureManager::setSource(uint32_t srcaddr, uint32_t srclen, uint32_t srcaddr2, uint32_t srclen2, int unit) {
+  _srcAddr = srcaddr; _srcLen = srclen;
+  _srcAddr2 = srcaddr2; _srcLen2 = srclen2;
+  _srcUnit = unit;
+  if (unit == YGL_TEXSRC_VDP1) _srcGen = v1_wseq;
+  else if (unit == YGL_TEXSRC_VDP2) _srcGen = v2_wseq;
+  else _srcGen = 0;
+  _srcBankmask = (unit == YGL_TEXSRC_VDP2) ? (uint8_t)g_vdp2_char_bank_mask : 0;
+}
+
+void TextureManager::setCharBankMask(uint32_t mask) {
+  g_vdp2_char_bank_mask = mask;
+}
+
+void TextureManager::markDirty(unsigned int y, unsigned int h) {
+  int y0, y1, i, j;
+  if (!persist() || h == 0) return;
+  y0 = (int)y; y1 = (int)(y + h);
+  if (_dirtyN >= 4) {   /* full: merge the two closest bands, then add */
+    int a = 0, b = 1, best = 0x7FFFFFFF;
+    for (i = 0; i < 4; i++) for (j = 0; j < 4; j++) if (i != j) {
+      int gap = _dirtyY0[j] - _dirtyY1[i];
+      if (gap >= 0 && gap < best) { best = gap; a = i; b = j; }
+    }
+    if (_dirtyY0[b] < _dirtyY0[a]) _dirtyY0[a] = _dirtyY0[b];
+    if (_dirtyY1[b] > _dirtyY1[a]) _dirtyY1[a] = _dirtyY1[b];
+    _dirtyY0[b] = _dirtyY0[3]; _dirtyY1[b] = _dirtyY1[3];
+    _dirtyN = 3;
+  }
+  _dirtyY0[_dirtyN] = y0; _dirtyY1[_dirtyN] = y1; _dirtyN++;
+  /* merge bands that touch (gaps up to 8 rows are cheaper to upload than to split) */
+  for (i = 0; i < _dirtyN; i++) {
+    for (j = i + 1; j < _dirtyN; j++) {
+      if (_dirtyY0[j] <= _dirtyY1[i] + 8 && _dirtyY0[i] <= _dirtyY1[j] + 8) {
+        if (_dirtyY0[j] < _dirtyY0[i]) _dirtyY0[i] = _dirtyY0[j];
+        if (_dirtyY1[j] > _dirtyY1[i]) _dirtyY1[i] = _dirtyY1[j];
+        _dirtyY0[j] = _dirtyY0[_dirtyN - 1]; _dirtyY1[j] = _dirtyY1[_dirtyN - 1];
+        _dirtyN--; j = i;   /* re-check from this band */
+      }
+    }
+  }
+}
+
+int TextureManager::slotLookup(uint64_t key, unsigned int w, unsigned int h, unsigned int * x, unsigned int * y) {
+  TextureCache c;
+  if (!persist()) return -1;
+  setSource(0, ((uint32_t)w << 16) | ((uint32_t)h & 0xFFFF), 0, 0, YGL_TEXSRC_SLOT);
+  if (1 == isCached(key, &c)) {
+    *x = (unsigned int)c.x;
+    *y = (unsigned int)c.y;
+    markDirty(*y, h);
+    return 1;
+  }
+  return 0;
+}
+
+void TextureManager::addSlot(uint64_t key, unsigned int x, unsigned int y) {
+  TextureCache c;
+  c.x = (float)x;
+  c.y = (float)y;
+  addCache(key, &c);
 }
 
 void TextureManager::realloc(unsigned int width, unsigned int height) {
@@ -127,6 +260,7 @@ void TextureManager::allocate(CharTexture * output, unsigned int w, unsigned int
   }
 
   if ((_width - _currentX) >= w) {
+    markDirty(_currentY, h);
     *x = _currentX;
     *y = _currentY;
     output->w = _width - w;
@@ -159,7 +293,25 @@ int TextureManager::isCached(uint64_t addr, TextureCache * c) {
     return 0; // not found
   }
 
-  //*c = _texCache[addr];
+  if (persist()) {
+    /* Same checks, in the same order, as YglIsCached's persistence branch
+       (yglcache.c): unit, then the source range's page stamps, then the VDP2
+       character-bank mask, then the VDP1 SPCTL/CCCTL generation. */
+    const TextureCache & e = it->second;
+    if (e.unit != YGL_TEXSRC_NONE && _srcUnit != YGL_TEXSRC_NONE && e.unit != (uint8_t)_srcUnit) {
+      return 0;
+    }
+    if (e.unit == YGL_TEXSRC_SLOT) {
+      if (e.srclen != _srcLen) return 0;
+    }
+    else if (!YglRangeCleanFor(e.unit, e.srcaddr, e.srclen, e.gen) ||
+             (e.srclen2 != 0 && !YglRangeCleanFor(e.unit, e.srcaddr2, e.srclen2, e.gen))) {
+      return 0;
+    }
+    if (e.unit == YGL_TEXSRC_VDP2 && e.bankmask != _srcBankmask) return 0;
+    if (e.unit == YGL_TEXSRC_VDP1 && e.decode_gen != g_vdp1_decode_gen) return 0;
+  }
+
   c->addr = it->second.addr;
   c->x = it->second.x;
   c->y = it->second.y;
@@ -168,7 +320,19 @@ int TextureManager::isCached(uint64_t addr, TextureCache * c) {
 }
 
 void TextureManager::addCache(uint64_t addr, TextureCache * c) {
-  _texCache[addr] = *c;
+  TextureCache e;
+  e.addr = addr;
+  e.x = c->x;
+  e.y = c->y;
+  e.srcaddr = _srcAddr;
+  e.srclen = _srcLen;
+  e.srcaddr2 = _srcAddr2;
+  e.srclen2 = _srcLen2;
+  e.gen = _srcGen;
+  e.unit = (uint8_t)_srcUnit;
+  e.bankmask = _srcBankmask;
+  e.decode_gen = g_vdp1_decode_gen;
+  _texCache[addr] = e;
 }
 
 void TextureManager::resetCache() {
@@ -251,6 +415,12 @@ void * TextureManager::createTextureImage(int texWidth, int texHeight) {
 void * TextureManager::reallocTextureImage(void * pixels, int texWidth, int texHeight) {
 
   std::cout << "reallocTextureImage height:" << texHeight << std::endl;
+  /* This frees the image the GPU (and the field still in flight) may be reading
+     and re-uploads the whole buffer, so drain first; it only runs when the atlas
+     has to grow, which is rare. */
+  waitUploads();
+  if (vulkan->getDevice() != VK_NULL_HANDLE) vkDeviceWaitIdle(vulkan->getDevice());
+  _dirtyN = 0;
 
   const VkDevice device = vulkan->getDevice();
   if (device == VK_NULL_HANDLE) return NULL;
@@ -337,7 +507,19 @@ void TextureManager::updateTextureImage(const std::function<void(VkCommandBuffer
   vkBeginCommandBuffer(commandBuffer, &beginInfo);
 
   //------------------------------------------------------------------------
-  if (this->_yMax > 0) {
+  /* Rows to copy: with persistence on, only the bands this field wrote; otherwise
+     the whole 0.._yMax range, exactly as before. */
+  int copyY0[4], copyY1[4], copyN = 0;
+  if (persist()) {
+    int i;
+    for (i = 0; i < _dirtyN; i++) { copyY0[copyN] = _dirtyY0[i]; copyY1[copyN] = _dirtyY1[i]; copyN++; }
+    _dirtyN = 0;
+  }
+  else if (this->_yMax > 0) {
+    copyY0[0] = 0; copyY1[0] = (int)this->_yMax; copyN = 1;
+  }
+
+  if (copyN > 0) {
 
     VkPipelineStageFlags sourceStage;
     VkPipelineStageFlags destinationStage;
@@ -371,30 +553,36 @@ void TextureManager::updateTextureImage(const std::function<void(VkCommandBuffer
       1, &barrier
     );
 
-    VkBufferImageCopy region = {};
-    region.bufferOffset = 0;
-    region.bufferRowLength = 0;
-    region.bufferImageHeight = 0;
+    for (int ci = 0; ci < copyN; ci++) {
+      int y0 = copyY0[ci], y1 = copyY1[ci];
+      if (y0 < 0) y0 = 0;
+      if (y1 > (int)_height) y1 = (int)_height;
+      if (y0 >= y1) continue;
+      VkBufferImageCopy region = {};
+      region.bufferOffset = (VkDeviceSize)y0 * _width * 4;
+      region.bufferRowLength = 0;
+      region.bufferImageHeight = 0;
 
-    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    region.imageSubresource.mipLevel = 0;
-    region.imageSubresource.baseArrayLayer = 0;
-    region.imageSubresource.layerCount = 1;
+      region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+      region.imageSubresource.mipLevel = 0;
+      region.imageSubresource.baseArrayLayer = 0;
+      region.imageSubresource.layerCount = 1;
 
-    region.imageOffset = { 0, 0, 0 };
-    region.imageExtent = {
-      _width,
-      this->_yMax,
-      1
-    };
-    vkCmdCopyBufferToImage(
-      commandBuffer,
-      stagingBuffer,
-      _textureImage,
-      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-      1,
-      &region
-    );
+      region.imageOffset = { 0, y0, 0 };
+      region.imageExtent = {
+        _width,
+        (uint32_t)(y1 - y0),
+        1
+      };
+      vkCmdCopyBufferToImage(
+        commandBuffer,
+        stagingBuffer,
+        _textureImage,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        1,
+        &region
+      );
+    }
 
     VkImageMemoryBarrier destbarrier = {};
     destbarrier = barrier;
