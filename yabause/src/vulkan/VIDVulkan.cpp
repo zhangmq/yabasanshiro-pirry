@@ -5817,9 +5817,17 @@ void VIDVulkan::getPalAndCharAddr(vdp2draw_struct *info, int planex, int x, int 
 
 void VIDVulkan::drawPattern(vdp2draw_struct *info, CharTexture *texture, int x, int y, int cx, int cy)
 {
-  u64 cacheaddr = ((u32)(info->alpha >> 3) << 27) |
+  /* Tile cache key: a copy of the GLES formula (vidogl.c, Vdp2DrawPatternPos).  It has to
+     stay identical to that one -- this path used to carry a hand-rolled subset that
+     lacked the bit depth, linescreen, the special colour mode and the priority, and that
+     pushed coloroffset>>8 into bits 32-34, which are part of the alpha field. */
+  u64 cacheaddr = (((u64)(info->priority&0xF))<<35) | ((u32)(info->alpha >> 3) << 27) |
     (info->paladdr << 20) | info->charaddr | info->transparencyenable |
-    ((info->patternpixelwh >> 4) << 1) | (((u64)(info->coloroffset >> 8) & 0x07) << 32);
+    ((info->patternpixelwh >> 4) << 1) |
+    ((u64)(info->colornumber & 0x07) << 40) |
+    ((u64)(info->linescreen & 0x03) << 43) |
+    ((u64)(info->specialcolormode & 0x03) << 45) |
+    ((u64)(info->coloroffset & 0x7FF) << 47);
 
   TextureCache c;
   vdp2draw_struct tile = {};
