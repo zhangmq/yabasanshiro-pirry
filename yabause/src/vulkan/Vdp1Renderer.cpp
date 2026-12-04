@@ -3539,9 +3539,85 @@ u32 Vdp1Renderer::readPolygonColor(vdp1cmd_struct *cmd)
   return color;
 }
 
+/* ---- Degenerate (zero-area-corner) quads -------------------------------------
+   Split into two triangles a quad whose two neighbouring corners coincide loses
+   the texture half carried by that corner -- one of the two triangles has no
+   area -- and the other triangle is stretched over the whole area, so the
+   texture comes out wrong (not merely imprecise).  The GLES renderer handles
+   this in YglTriangleGrowShading_in (ygles.c): it draws such a quad as a
+   tess x tess grid with positions interpolated between the two opposite edges
+   and texture coordinates linear along u and v, which is what VDP1 hardware
+   interpolation looks like.  The helpers below are a copy of the GLES ones
+   (YglCheckTriangle, YglGetOptimalTessCount and the tmin rule in
+   YglTriangleGrowShading_in) so both renderers pick the same subdivision;
+   keep them in step with ygles.c.  The distortion-driven subdivision of the
+   "perspective_correction_tess" option is a separate thing and is still
+   missing here. */
+static int Vdp1QuadIsDegenerate(const float * p)
+{
+  if ((p[0] == p[2]) && (p[1] == p[3])) return 1;
+  if ((p[2] == p[4]) && (p[3] == p[5])) return 1;
+  if ((p[4] == p[6]) && (p[5] == p[7])) return 1;
+  if ((p[6] == p[0]) && (p[7] == p[1])) return 1;
+  return 0;
+}
+
+/* area of the quad, Gauss trapezoid formula (ygles.c YglCalculatePolygonArea) */
+static float Vdp1QuadArea(const float * vertices)
+{
+  float area = 0.0f;
+  int j = 3;
+  for (int i = 0; i < 4; i++) {
+    area += (vertices[j * 2] + vertices[i * 2]) * (vertices[j * 2 + 1] - vertices[i * 2 + 1]);
+    j = i;
+  }
+  return fabsf(area) * 0.5f;
+}
+
+/* longest edge of the quad (ygles.c YglCalculateMaxEdgeLength) */
+static float Vdp1QuadMaxEdge(const float * vertices)
+{
+  float maxLength = 0.0f;
+  for (int i = 0; i < 4; i++) {
+    int next = (i + 1) % 4;
+    float dx = vertices[next * 2] - vertices[i * 2];
+    float dy = vertices[next * 2 + 1] - vertices[i * 2 + 1];
+    float length = sqrtf(dx * dx + dy * dy);
+    if (length > maxLength) maxLength = length;
+  }
+  return maxLength;
+}
+
+/* 1 / 2 / 4 / 8 subdivisions depending on size (ygles.c YglGetOptimalTessCount) */
+static int Vdp1QuadOptimalTess(const float * vertices)
+{
+  const float area    = Vdp1QuadArea(vertices);
+  const float maxEdge = Vdp1QuadMaxEdge(vertices);
+  int tessCount;
+
+  if (area > 10000.0f || maxEdge > 256.0f)      tessCount = 8;
+  else if (area > 1000.0f || maxEdge > 64.0f)   tessCount = 4;
+  else if (area > 100.0f || maxEdge > 16.0f)    tessCount = 2;
+  else                                          tessCount = 1;
+  if (tessCount < 1) tessCount = 1;
+  return tessCount;
+}
+
+/* Grid size for this quad, 1 = draw it as the plain two-triangle quad.  Only
+   degenerate quads are subdivided here, with the GLES minimum of two cells for
+   a textured one; a flat-colour 1x1 tile stays a quad because any subdivision
+   of a constant texture is wasted work. */
+static int Vdp1QuadTessCount(const YglSprite * input, int textured)
+{
+  int tess;
+  if (!Vdp1QuadIsDegenerate(input->vertices)) return 1;
+  if (input->w <= 1 && input->h <= 1) return textured ? 2 : 1;
+  tess = Vdp1QuadOptimalTess(input->vertices);
+  if (tess < 2) tess = 2;
+  return tess;
+}
 
 int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * colors, TextureCache * c, int cash_flg) {
-
   unsigned int x, y;
   VdpPipeline *program;
   float * vtxa;
@@ -3735,6 +3811,76 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
     program->vertices.push_back(tmp[3]);
 
   }else{
+
+    /* Degenerate quad: draw the subdivision grid the GLES renderer uses (see
+       Vdp1QuadTessCount above) instead of two triangles, one of which would
+       have no area.  Texture coordinates stay in atlas texel units here (the
+       vertex shader divides by u_texsize) and q is 1, exactly like
+       YglTriangleGrowShading_in. */
+    {
+      int qtess = Vdp1QuadTessCount(input, colors != NULL);
+      while (qtess > 2 && program->vertices.size() + (size_t)6 * qtess * qtess > 60000u)
+        qtess >>= 1;         /* uint16 indices: keep the pass inside one block */
+      if (qtess > 1) {
+        const float * v = input->vertices;
+        const int T = qtess;
+        const float s_step = (tmp[2].texCoord[0] - tmp[0].texCoord[0]) / (float)T;
+        const float t_step = (tmp[2].texCoord[1] - tmp[0].texCoord[1]) / (float)T;
+        const float adx = (v[6] - v[0]) / (float)T, ady = (v[7] - v[1]) / (float)T;
+        const float bcx = (v[4] - v[2]) / (float)T, bcy = (v[5] - v[3]) / (float)T;
+
+        for (int tv = 0; tv < T; tv++) {
+          const float ax = v[0] + adx * tv, ay = v[1] + ady * tv;
+          const float bx = v[2] + bcx * tv, by = v[3] + bcy * tv;
+          const float abx = (bx - ax) / (float)T, aby = (by - ay) / (float)T;
+          const float cx = v[2] + bcx * (tv + 1), cy = v[3] + bcy * (tv + 1);
+          const float dx = v[0] + adx * (tv + 1), dy = v[1] + ady * (tv + 1);
+          const float dcx = (cx - dx) / (float)T, dcy = (cy - dy) / (float)T;
+
+          for (int tu = 0; tu < T; tu++) {
+            const float dax = ax + abx * tu, day = ay + aby * tu;
+            const float dbx = dax + abx,     dby = day + aby;
+            const float ddx = dx + dcx * tu, ddy = dy + dcy * tu;
+            const float dcx2 = ddx + dcx,    dcy2 = ddy + dcy;
+            /* cell corners: lower left, lower right, upper right, then the two
+               shared ones for the second triangle (same order as ygles.c) */
+            const float cpx[6] = { dax, dbx, dcx2, dax, dcx2, ddx };
+            const float cpy[6] = { day, dby, dcy2, day, dcy2, ddy };
+            const int   cpu2[6] = { 0, 1, 1, 0, 1, 0 };
+            const int   cpv2[6] = { 0, 0, 1, 0, 1, 1 };
+            const float s0 = tmp[0].texCoord[0] + s_step * tu;
+            const float t0 = tmp[0].texCoord[1] + t_step * tv;
+            const int base = (int)program->vertices.size();
+
+            for (int k = 0; k < 6; k++) {
+              Vertex nv;
+              nv.pos[0] = cpx[k];  nv.pos[1] = cpy[k];
+              nv.pos[2] = 0.0f;    nv.pos[3] = 1.0f;
+              nv.texCoord[0] = s0 + s_step * cpu2[k];
+              nv.texCoord[1] = t0 + t_step * cpv2[k];
+              nv.texCoord[2] = 0.0f;
+              nv.texCoord[3] = 1.0f;
+              if (colors != NULL) {
+                const float uu = (float)(tu + cpu2[k]), vv = (float)(tv + cpv2[k]);
+                for (int ch = 0; ch < 4; ch++) {
+                  /* bilinear vertex colour, same weights as ygles.c */
+                  nv.color[ch] = (((tmp[0].color[ch] * (T - uu) + tmp[1].color[ch] * uu) / (float)T * (T - vv))
+                                + ((tmp[3].color[ch] * (T - uu) + tmp[2].color[ch] * uu) / (float)T * vv)) / (float)T;
+                }
+              }
+              program->vertices.push_back(nv);
+            }
+            program->indices.push_back((uint16_t)(base + 0));
+            program->indices.push_back((uint16_t)(base + 1));
+            program->indices.push_back((uint16_t)(base + 2));
+            program->indices.push_back((uint16_t)(base + 3));
+            program->indices.push_back((uint16_t)(base + 4));
+            program->indices.push_back((uint16_t)(base + 5));
+          }
+        }
+        return 0;
+      }
+    }
 
     if (input->dst == 1)
     {
