@@ -2416,7 +2416,7 @@ const GLchar Yglprg_vdp2_drawfb_cram_less_line_dest_alpha_fv[] =
 "  linepos.y = 0; \n "
 "  linepos.x = int((gl_FragCoord.y-u_viewport_offset) * u_emu_height);\n"
 "  vec4 lncol = texelFetch( s_line, linepos,0 );      \n"
-"  if( depth <= u_cctl ){ fragColor = (fragColor*lncol.a) + lncol*(1.0-lncol.a); } \n";
+"  if( depth <= u_cctl ){ fragColor = (fragColor*(1.0-lncol.a)) + lncol*lncol.a; } \n";
 
 const GLchar Yglprg_vdp2_drawfb_cram_equal_line_dest_alpha_fv[] =
 "  ivec2 linepos; \n "
@@ -2430,14 +2430,14 @@ const GLchar Yglprg_vdp2_drawfb_cram_more_line_dest_alpha_fv[] =
 "  linepos.y = 0; \n "
 "  linepos.x = int((gl_FragCoord.y-u_viewport_offset) * u_emu_height);\n"
 "  vec4 lncol = texelFetch( s_line, linepos,0 );      \n"
-"  if( depth >= u_cctl ){ fragColor =(fragColor*lncol.a) + lncol*(1.0-lncol.a); } \n";
+"  if( depth >= u_cctl ){ fragColor =(fragColor*(1.0-lncol.a)) + lncol*lncol.a; } \n";
 
 const GLchar Yglprg_vdp2_drawfb_cram_msb_line_dest_alpha_fv[] =
 "  ivec2 linepos; \n "
 "  linepos.y = 0; \n "
 "  linepos.x = int((gl_FragCoord.y-u_viewport_offset) * u_emu_height);\n"
 "  vec4 lncol = texelFetch( s_line, linepos,0 );      \n"
-"  if( txcol.a != 0.0 ){ fragColor = (fragColor*lncol.a) + lncol*(1.0-lncol.a); }\n";
+"  if( txcol.a != 0.0 ){ fragColor = (fragColor*(1.0-lncol.a)) + lncol*lncol.a; }\n";
 
 const GLchar Yglprg_vdp2_drawfb_cram_eiploge_f[] =
 "  gl_FragDepth = (depth+1.0)*0.5;\n"

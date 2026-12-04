@@ -778,7 +778,7 @@ VdpLineCol::VdpLineCol(VIDVulkan * vulkan, TextureManager * tm, VertexManager * 
 
 VdpCramLine::VdpCramLine(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm) : VdpLineBase(vulkan, tm, vm) {
   fragShaderName += R"s(
-        vec4 txcolc = texelFetch( s_color,  ivec2( ( int(txcol.g*65280.0) | int(txcol.r*255.0)) ,0 )  , 0 );
+        vec4 txcolc = texelFetch( s_color,  ivec2( ( int(round(txcol.g*65280.0)) | int(round(txcol.r*255.0)) ) ,0 )  , 0 );
         fragColor = txcolc+u_color_offset+lncol;
         fragColor.a = 1.0;
         //if( specialPriority == 2 ){ gl_FragDepth = txcol.b*255.0/10.0; }else{ gl_FragDepth = gl_FragCoord.z; }
@@ -1020,7 +1020,7 @@ VdpPipelineSpecialPriorityColorOffset::VdpPipelineSpecialPriorityColorOffset(VID
     checkWindow();
         vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
         if(txindex.a == 0.0) { discard; }
-        vec4 txcol = texelFetch( s_color,  ivec2( ( int(txindex.g*65280.0) | int(txindex.r*255.0)) ,0 )  , 0 );
+        vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
         vec4 color_offset = texelFetch( s_linetexture, ivec2( int(v_texcoord.q), 0), 0 );
         fragColor.r = txcol.r + (color_offset.r-0.5)*2.0;
         fragColor.g = txcol.g + (color_offset.g-0.5)*2.0;
@@ -1117,7 +1117,7 @@ VdpPipelineCram::VdpPipelineCram(
     checkWindow();
         vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
         if(txindex.a == 0.0) { discard; }
-        vec4 txcol = texelFetch( s_color,  ivec2( ( int(txindex.g*65280.0) | int(txindex.r*255.0)) ,0 )  , 0 );
+        vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
         fragColor = txcol + u_color_offset;
         fragColor.a = txindex.a;
         if( specialPriority == 2 ){ gl_FragDepth = txindex.b*255.0/10.0; }else{ gl_FragDepth = gl_FragCoord.z; }
@@ -1155,7 +1155,7 @@ VdpPipelinePreLineAlphaCram::VdpPipelinePreLineAlphaCram(
     checkWindow();
         vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
         if(txindex.a == 0.0) { discard; }
-        vec4 txcol = texelFetch( s_color,  ivec2( ( int(txindex.g*65280.0) | int(txindex.r*255.0)) ,0 )  , 0 );
+        vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
         ivec2 addr;
         addr.x = int(u_th * v_texcoord.y);
         addr.y = 0;
@@ -1211,7 +1211,7 @@ VdpPipelineCramSpecialPriority::VdpPipelineCramSpecialPriority(
     checkWindow();
     vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
     if(txindex.a == 0.0) { discard; }
-    vec4 txcol = texelFetch( s_color,  ivec2( ( int(txindex.g*65280.0) | int(txindex.r*255.0)) ,0 )  , 0 );
+    vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
     fragColor = clamp(txcol+u_color_offset,vec4(0.0),vec4(1.0));
     fragColor.a = txindex.a;
     gl_FragDepth = (txindex.b*255.0/10.0) ;
@@ -1245,7 +1245,7 @@ VdpPipelineCramAdd::VdpPipelineCramAdd(
     checkWindow();
         vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
         if(txindex.a == 0.0) { discard; }
-        vec4 txcol = texelFetch( s_color,  ivec2( ( int(txindex.g*65280.0) | int(txindex.r*255.0)) ,0 )  , 0 );
+        vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
         fragColor = txcol + u_color_offset;
         if( txindex.a > 0.5) { fragColor.a = 1.0;} else {fragColor.a = 0.0;};
     }
@@ -1870,7 +1870,7 @@ VDP1Shadow::VDP1Shadow(VIDVulkan * vulkan, TextureManager * tm, VertexManager * 
       vec4 spriteColor = texture(u_sprite,addr);
       if( spriteColor.a == 0.0 ){ discard; }
       vec4 fboColor = texture(u_fbo,faddr);
-      int additional = int(fboColor.a * 255.0);
+      int additional = int(round(fboColor.a * 255.0));
       if( ((additional & 0xC0)==0x80) ) {
         fragColor = vec4(fboColor.r*0.5,fboColor.g*0.5,fboColor.b*0.5,fboColor.a);
       }else{
@@ -1923,7 +1923,7 @@ VDP1GlowShadingAndHalfTransOperation::VDP1GlowShadingAndHalfTransOperation(VIDVu
       vec4 spriteColor = texture(u_sprite,addr);
       if( spriteColor.a == 0.0 ) discard;
       vec4 fboColor    = texture(u_fbo,faddr);
-      int additional = int(fboColor.a * 255.0);
+      int additional = int(round(fboColor.a * 255.0));
       spriteColor += vec4(v_vtxcolor.r,v_vtxcolor.g,v_vtxcolor.b,0.0);
       if( (additional & 0x40) == 0 )
       {
@@ -1994,14 +1994,14 @@ VdpRbgCramLinePipeline::VdpRbgCramLinePipeline(VIDVulkan * vulkan, TextureManage
     "   } \n"
     "  vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );         \n"
     "  if(txindex.a > 0.0) {\n"
-    "    highp int highg = int(txindex.g*255.0);"
-    "    vec4 txcol = texelFetch( s_color, ivec2( ((highg&0x7F)<<8) | int(txindex.r*255.0) , 0 ) , 0 );\n"
+    "    highp int highg = int(round(txindex.g*255.0));"
+    "    vec4 txcol = texelFetch( s_color, ivec2( ((highg&0x7F)<<8) | int(round(txindex.r*255.0)) , 0 ) , 0 );\n"
     "    txcol.a = txindex.a; \n"
     "    if( (highg & 0x80)  != 0) {\n"
-    "      int coef = int(txindex.b*255.0);\n"
+    "      int coef = int(round(txindex.b*255.0));\n"
     "      vec4 linecol;\n"
     "      vec4 lineindex = texelFetch( s_line_texture,  ivec2( int(v_texcoord.z),int(v_texcoord.w))  ,0 );\n"
-    "      int lineparam = ((int(lineindex.g*255.0) & 0x7F)<<8) | int(lineindex.r*255.0); \n"
+    "      int lineparam = ((int(round(lineindex.g*255.0)) & 0x7F)<<8) | int(round(lineindex.r*255.0)); \n"
     "      if( (coef & 0x80) != 0 ){\n"
     "        int caddr = (lineparam&0x780) | (coef&0x7F);\n "
     "        linecol = texelFetch( s_color, ivec2( caddr,0  ) , 0 );\n"

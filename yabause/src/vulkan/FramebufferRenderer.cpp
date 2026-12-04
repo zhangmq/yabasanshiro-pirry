@@ -779,7 +779,7 @@ void FramebufferRenderer::drawShadow(Vdp2 * fixVdp2Regs, VkCommandBuffer command
     "{\n"
     "  vec2 addr = v_texcoord;\n"
     "  highp vec4 fbColor = texture(s_vdp1FrameBuffer,addr);\n"
-    "  int additional = int(fbColor.a * 255.0);\n"
+    "  int additional = int(round(fbColor.a * 255.0));\n"
     "  if( (additional & 0x80) == 0 ){ discard; } // show? \n"
     "  highp float depth = u_pri[ (additional&0x07) ];\n"
     "  if( (additional & 0x40) != 0 && fbColor.b != 0.0 ){  // index color and shadow? \n"
