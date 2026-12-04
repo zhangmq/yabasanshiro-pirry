@@ -48,6 +48,21 @@ class VertexManager;
 
 #define MAX_UBO_SIZE (256)
 
+/* The half of a pipeline that depends only on the program id, the polygon mode
+   and the render pass -- the compiled VkPipeline and the two layouts.  The
+   renderer creates one VdpPipeline object per pipeline *switch* in a field (the
+   VDP1 pass alone can switch several hundred times), and every one of those used
+   to compile and create its own pipeline: hundreds of identical VkPipelines, and
+   ~1 ms of driver work each, in the field where a new scene first appeared.
+   The factory owns one of these per id and every object borrows it; the object
+   keeps only what really is per-object (its uniform buffer and descriptor set). */
+struct VdpPipelineShared {
+  VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+  VkPipelineLayout      layout    = VK_NULL_HANDLE;
+  VkPipeline            pipeline  = VK_NULL_HANDLE;
+  bool                  built     = false;
+};
+
 
 class ShaderManager {
 
@@ -178,6 +193,11 @@ public:
   void createGraphicsPipeline();
   virtual void updateDescriptorSets();
 
+  /* The factory's shared entry for this object's id (see VdpPipelineShared).
+     Set before createGraphicsPipeline(); NULL means "build your own", which is
+     what the subclasses outside the factory (the back and window pipelines) do. */
+  void setShared(VdpPipelineShared * s) { shared = s; }
+
 
   VkPipelineLayout getPipelineLayout() { return _pipelineLayout; }
   VkPipeline getGraphicsPipeline() { return _graphicsPipeline; }
@@ -221,6 +241,10 @@ protected:
   VkShaderModule geometryModule;
   VkPipelineLayout _pipelineLayout;
   VkPipeline _graphicsPipeline;
+
+  /* Where the three handles above come from: the factory's entry when borrowed,
+     NULL when this object built (and then owned) them itself. */
+  VdpPipelineShared * shared = NULL;
 
   virtual void createColorAttachment(VkPipelineColorBlendAttachmentState & colorAttachment);
   virtual void createDpethStencil(VkPipelineDepthStencilStateCreateInfo & depthStencil);

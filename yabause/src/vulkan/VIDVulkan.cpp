@@ -206,6 +206,7 @@ VIDVulkan::VIDVulkan()
   pipleLineRBG0 = NULL;
   frameCount = 0;
   pipleLineFactory = NULL;
+  polygonMode = PERSPECTIVE_CORRECTION;
   layers.reserve(10);
 }
 
@@ -403,8 +404,19 @@ void VIDVulkan::Vdp1DrawStart(void)
 {
   if (rebuildPipelines == 1) {
     pipleLineFactory->dicardAllPielines();
+#ifdef __LIBRETRO__
+    /* The VDP1 objects built by the port share one pipeline per id, so a new
+       object would keep borrowing the pipeline built for the previous polygon
+       mode; the standalone does not share and keeps its old path. */
+    vdp1->discardPipelines();
+#endif
     vdp1->setPolygonMode(polygonMode);
     Vdp1GroundShading::polygonMode = polygonMode;
+    /* One-shot.  The flag used to stay set, so every VDP1 frame discarded the
+       pipeline sets again -- and dicardAllPielines() drops them without deleting
+       (they may still be referenced by a submission in flight), i.e. the whole
+       free list leaked once per frame. */
+    rebuildPipelines = 0;
   }
 
   vdp1->drawStart();

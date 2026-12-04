@@ -23,8 +23,10 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "TextureManager.h"
 #include "VertexManager.h"
 #include "VulkanTools.h"
+#include "../libretro/log.h"
 
 #include "shaderc/shaderc.hpp"
+#include <chrono>
 using shaderc::Compiler;
 using shaderc::CompileOptions;
 using shaderc::SpvCompilationResult;
@@ -68,6 +70,7 @@ VkShaderModule ShaderManager::getOrCompileShader(const string & code, int type) 
     if (it != shaders.end())
       return it->second;
 
+    const auto compile_started = std::chrono::steady_clock::now();
     Compiler compiler;
     CompileOptions options;
     options.SetOptimizationLevel(shaderc_optimization_level_performance);
@@ -86,7 +89,10 @@ options.SetTargetEnvironment(shaderc_target_env_vulkan,
       "VdpPipeline",
       options);
 
-    LOGI("shader module #%d (stage %d, %u bytes)", ++compile_count, type, (unsigned)target.size());
+    LOGI("shader module #%d (stage %d, %u bytes, %lld ms)", ++compile_count, type,
+         (unsigned)target.size(),
+         (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now() - compile_started).count());
     LOGI("%s%d", "erros: ", (int)result.GetNumErrors());
     if (result.GetNumErrors() != 0) {
       LOGI("%s%s", "messages: ", result.GetErrorMessage().c_str());
@@ -232,19 +238,30 @@ VdpPipeline::~VdpPipeline() {
 
   VkDevice device = vulkan->getDevice();
 
+  /* Only the per-object state is destroyed here.  The descriptor set layout, the
+     pipeline layout and the pipeline belong to the factory's shared entry (see
+     VdpPipelineShared), which is what lets a whole field's worth of objects --
+     one per pipeline switch -- share one compiled pipeline. */
   if (_descriptorPool != VK_NULL_HANDLE) {
     vkDestroyDescriptorPool(device, _descriptorPool, nullptr);
     _descriptorPool = VK_NULL_HANDLE;
   }
 
-  if (_descriptorSetLayout != VK_NULL_HANDLE) {
-    vkDestroyDescriptorSetLayout(device, _descriptorSetLayout, nullptr);
-    _descriptorSetLayout = VK_NULL_HANDLE;
-  }
-
-  if (_pipelineLayout != VK_NULL_HANDLE) {
-    vkDestroyPipelineLayout(device, _pipelineLayout, nullptr);
-    _pipelineLayout = VK_NULL_HANDLE;
+  if (shared == NULL) {
+    /* Built for itself (the back pipeline and the ones outside the factory):
+       this object still owns them. */
+    if (_descriptorSetLayout != VK_NULL_HANDLE) {
+      vkDestroyDescriptorSetLayout(device, _descriptorSetLayout, nullptr);
+      _descriptorSetLayout = VK_NULL_HANDLE;
+    }
+    if (_pipelineLayout != VK_NULL_HANDLE) {
+      vkDestroyPipelineLayout(device, _pipelineLayout, nullptr);
+      _pipelineLayout = VK_NULL_HANDLE;
+    }
+    if (_graphicsPipeline != VK_NULL_HANDLE) {
+      vkDestroyPipeline(device, _graphicsPipeline, nullptr);
+      _graphicsPipeline = VK_NULL_HANDLE;
+    }
   }
 
 #if 0
@@ -259,10 +276,6 @@ VdpPipeline::~VdpPipeline() {
   }
 #endif
 
-  if (_graphicsPipeline != 0) {
-    vkDestroyPipeline(device, _graphicsPipeline, nullptr);
-    _graphicsPipeline = VK_NULL_HANDLE;
-  }
 }
 
 std::string VdpPipeline::get_shader_header() {
@@ -321,8 +334,17 @@ void VdpPipeline::createGraphicsPipeline() {
     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
     _uniformBuffer, _uniformBufferMemory);
 
-
   initDescriptorSets(bindid);
+
+  if (shared != NULL && shared->built) {
+    /* Someone already built this id for this render pass and polygon mode: take
+       its pipeline instead of compiling and creating an identical one.  Only the
+       per-object half above (uniform buffer, descriptor set) is new work. */
+    _descriptorSetLayout = shared->setLayout;
+    _pipelineLayout      = shared->layout;
+    _graphicsPipeline    = shared->pipeline;
+    return;
+  }
 
   _vertShaderModule = compileShader(vertexShaderName, shaderc_vertex_shader);
   VkPipelineShaderStageCreateInfo vertShaderStageInfo = {};
@@ -504,6 +526,15 @@ void VdpPipeline::createGraphicsPipeline() {
     throw std::runtime_error("failed to create graphics pipeline!");
   }
 
+  if (shared != NULL) {
+    /* Publish: the factory hands the same three handles to every following
+       object with this id, and destroys them when it goes away. */
+    shared->setLayout = _descriptorSetLayout;
+    shared->layout    = _pipelineLayout;
+    shared->pipeline  = _graphicsPipeline;
+    shared->built     = true;
+    LOG_DEBUG("vkp: built pipeline for id %d", (int)prgid);
+  }
 }
 
 void VdpPipeline::createInputAssembly(VkPipelineInputAssemblyStateCreateInfo & inputAssembly) {
@@ -794,9 +825,17 @@ void VdpPipeline::initDescriptorSets(const vector<int> & bindid) {
   layoutInfo.bindingCount = static_cast<uint32_t>(layoutBindings.size());
   layoutInfo.pBindings = layoutBindings.data();
 
-
-  if (vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &_descriptorSetLayout) != VK_SUCCESS) {
+  if (shared != NULL && shared->setLayout != VK_NULL_HANDLE) {
+    /* Same id, so the same bindings: reuse the layout the first object built.
+       The set itself is still per object -- it points at this object's uniform
+       buffer. */
+    _descriptorSetLayout = shared->setLayout;
+  }
+  else if (vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &_descriptorSetLayout) != VK_SUCCESS) {
     throw std::runtime_error("failed to create descriptor set layout!");
+  }
+  else if (shared != NULL) {
+    shared->setLayout = _descriptorSetLayout;
   }
 
   vector<VkDescriptorPoolSize> poolSizes;
