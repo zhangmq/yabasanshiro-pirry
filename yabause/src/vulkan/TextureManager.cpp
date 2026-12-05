@@ -219,14 +219,14 @@ void TextureManager::markDirty(unsigned int y, unsigned int h) {
   }
 }
 
-int TextureManager::slotLookup(uint64_t key, unsigned int w, unsigned int h, unsigned int * x, unsigned int * y) {
+int TextureManager::slotLookup(uint64_t key, unsigned int w, unsigned int h, unsigned int * x, unsigned int * y, int mark_dirty) {
   TextureCache c;
   if (!persist()) return -1;
   setSource(0, ((uint32_t)w << 16) | ((uint32_t)h & 0xFFFF), 0, 0, YGL_TEXSRC_SLOT);
   if (1 == isCached(key, &c)) {
     *x = (unsigned int)c.x;
     *y = (unsigned int)c.y;
-    markDirty(*y, h);
+    if (mark_dirty) markDirty(*y, h);
     return 1;
   }
   return 0;

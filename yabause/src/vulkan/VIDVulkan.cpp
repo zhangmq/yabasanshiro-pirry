@@ -477,8 +477,12 @@ int VIDVulkan::Vdp2Reset(void)
   return 0;
 }
 
+/* Per-field tick for the slot raster skip; defined with that state below. */
+static void VkRsField(void);
+
 void VIDVulkan::Vdp2DrawStart(void)
 {
+  VkRsField();
   fixVdp2Regs = Vdp2RestoreRegs(0, Vdp2Lines);
   if (fixVdp2Regs == NULL) fixVdp2Regs = Vdp2Regs;
   memcpy(&_baseVdp2Regs, fixVdp2Regs, sizeof(Vdp2));
@@ -1619,14 +1623,154 @@ void VIDVulkan::SetSaturnResolution(int width, int height) {
 #define SLOT_KEY_NBG2         SLOT_KEY(7)
 #define SLOT_KEY_NBG3         SLOT_KEY(8)
 
-int VIDVulkan::genSlotPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, CharTexture * texture, uint64_t key) {
+/* ---- Per-line raster skip (port of the GLES fast path) ---------------------
+   The GLES renderer skips the per-line background raster when nothing that the
+   last raster read has changed (ygles.c YglQuadSlot + vidogl.c OnewayQuad).
+   The fixed slot keeps its content, the quad is still emitted from it, but the
+   CPU raster, the dirty rect and the upload are dropped.  Ported here for the
+   same two sites, NBG0 and NBG1 per-line (3 and 6).
+
+   What the cached content depends on: the draw struct, the VDP2 registers the
+   raster reads, the line-scroll table, the colour RAM (when the special colour
+   mode resolves colours on the CPU) and the atlas geometry, all folded into one
+   signature; and the VRAM pages the raster actually read, compared by content
+   (FNV over each 4 KB page) so that rewriting the same data does not count as a
+   change.  The pages are re-hashed only when v2_page_seq says they were written.
+   Unlike the GLES raster, which reads the per-field snapshot, this one reads the
+   live Vdp2Ram, so the hashes are taken from Vdp2Ram as well. */
+#define VK_RS_MARK(a) do { const u32 rp_ = ((u32)(a) & 0x7FFFF) >> 12; s_vk_rs_mask[rp_ >> 6] |= 1ULL << (rp_ & 63); } while (0)
+
+static int s_vk_rs_mask_on = 0;
+static u64 s_vk_rs_mask[2];
+static unsigned int s_vk_rs_frame = 1;
+static unsigned int s_vk_rs_last[8];
+static void VkRsField(void) { s_vk_rs_frame++; }
+static struct {
+  int valid;
+  u64 sig;
+  unsigned int skips;
+  u64 mask[2];
+  u64 gh;          /* hash of the pages read by the last raster */
+} s_vk_rs[8];
+
+static u64 VkRsFnv(const void *p, size_t n, u64 f) {
+  const unsigned char *b = (const unsigned char *)p;
+  size_t i;
+  for (i = 0; i < n; i++) { f ^= b[i]; f *= 1099511628211ULL; }
+  return f;
+}
+
+static u32 s_vk_rs_pseq[128];
+static u64 s_vk_rs_phash[128];
+static u32 s_vk_rs_pgen[128];
+static int s_vk_rs_pinit = 0;
+
+/* Re-hash the pages whose stamp changed since the last call.  A page whose
+   content hash did not change does not bump its generation, so a game that
+   rewrites the same tile data leaves the signature alone. */
+static void VkRsPages(void) {
+  int p;
+  for (p = 0; p < 128; p++) {
+    const u32 q = v2_page_seq[p];
+    if (!s_vk_rs_pinit || q != s_vk_rs_pseq[p]) {
+      const u64 hh = VkRsFnv(Vdp2Ram + (p << 12), 4096, 1469598103934665603ULL);
+      s_vk_rs_pseq[p] = q;
+      if (!s_vk_rs_pinit || hh != s_vk_rs_phash[p]) { s_vk_rs_phash[p] = hh; s_vk_rs_pgen[p]++; }
+    }
+  }
+  s_vk_rs_pinit = 1;
+}
+
+static u64 VkRsGenHash(const u64 *m) {
+  u64 f = 1469598103934665603ULL;
+  int p;
+  for (p = 0; p < 128; p++) if (m[p >> 6] & (1ULL << (p & 63))) {
+    f = VkRsFnv(&p, sizeof(p), f);
+    f = VkRsFnv(&s_vk_rs_pgen[p], 4, f);
+  }
+  return f;
+}
+
+/* Inputs of the per-line raster other than the VRAM content.  The field list is
+   the GLES one (vidogl.c, RsSig) minus the values that only the GLES path reads
+   (interlace half, vdp1_interlace, the GL atlas generation); the atlas geometry
+   is included instead so a reallocation forces one fresh raster. */
+static u64 VkRsSig(const vdp2draw_struct *it, int v2w, int v2h,
+                   unsigned int atlas_w, unsigned int atlas_h) {
+  u64 f = 1469598103934665603ULL;
+#define VK_RSF(x) f = VkRsFnv(&it->x, sizeof(it->x), f)
+  VK_RSF(flipfunction); VK_RSF(supplementdata); VK_RSF(cellw); VK_RSF(cellh);
+  VK_RSF(pagewh); VK_RSF(patternwh); VK_RSF(colornumber); VK_RSF(coordincx);
+  VK_RSF(transparencyenable); VK_RSF(specialcolormode); VK_RSF(planew); VK_RSF(planeh);
+  VK_RSF(islinescroll); VK_RSF(coloroffset); VK_RSF(specialcode); VK_RSF(sv); VK_RSF(sh);
+  VK_RSF(lineinc); VK_RSF(coordincy); VK_RSF(alpha); VK_RSF(char_bank);
+  VK_RSF(specialprimode); VK_RSF(bEnWin0); VK_RSF(bEnWin1); VK_RSF(priority);
+  VK_RSF(patterndatasize); VK_RSF(mapwh); VK_RSF(auxmode); VK_RSF(PlaneAddr);
+  VK_RSF(maxzoom); VK_RSF(isverticalscroll); VK_RSF(id); VK_RSF(cor); VK_RSF(cog);
+  VK_RSF(cob); VK_RSF(WindowArea0); VK_RSF(WindowArea1); VK_RSF(mosaicymask);
+  VK_RSF(mosaicxmask); VK_RSF(linescreen); VK_RSF(lineTexture); VK_RSF(blendmode);
+  VK_RSF(bEnSpriteWin); VK_RSF(WindowAreaSprite); VK_RSF(LogicWin);
+  VK_RSF(linescrolltbl); VK_RSF(isbitmap);
+  if (it->isverticalscroll) { VK_RSF(verticalscrolltbl); VK_RSF(verticalscrollinc); }
+#undef VK_RSF
+#define VK_RSR(x) f = VkRsFnv(&fixVdp2Regs->x, sizeof(fixVdp2Regs->x), f)
+  VK_RSR(CHCTLA); VK_RSR(CHCTLB); VK_RSR(BMPNA); VK_RSR(BMPNB); VK_RSR(MPOFN);
+  VK_RSR(PLSZ); VK_RSR(SCRCTL); VK_RSR(ZMCTL); VK_RSR(PRINA); VK_RSR(PRINB);
+  VK_RSR(SFPRMD); VK_RSR(SFCCMD); VK_RSR(CRAOFA); VK_RSR(BGON); VK_RSR(CCCTL);
+  VK_RSR(SFSEL); VK_RSR(SFCODE); VK_RSR(PNCN0); VK_RSR(PNCN1); VK_RSR(MPABN0);
+  VK_RSR(MPCDN0); VK_RSR(MPABN1); VK_RSR(MPCDN1); VK_RSR(RAMCTL);
+  VK_RSR(VCSTA.all); VK_RSR(LSTA0.all); VK_RSR(LSTA1.all); VK_RSR(VRSIZE);
+#undef VK_RSR
+  if (it->specialcolormode == 3) f = VkRsFnv(Vdp2ColorRam, 0x1000, f);
+  if (it->lineinfo && it->islinescroll && it->lineinc) {
+    const int linemask = (it->lineinc == 2) ? 1 : (it->lineinc == 4) ? 3 : (it->lineinc == 8) ? 7 : 0;
+    int n = v2h / (linemask + 1) + 1;
+    if (n > 512) n = 512;
+    f = VkRsFnv(it->lineinfo, (size_t)n * sizeof(vdp2Lineinfo), f);
+  }
+  {
+    u32 live[4];
+    live[0] = Vdp2Regs->VRSIZE; live[1] = fixVdp2Regs->CCCTL;
+    live[2] = (u32)Vdp2Internal.ColorMode; live[3] = v2_flush_seq;
+    f = VkRsFnv(live, sizeof(live), f);
+  }
+  f = VkRsFnv(&v2w, sizeof(v2w), f);
+  f = VkRsFnv(&v2h, sizeof(v2h), f);
+  f = VkRsFnv(&atlas_w, sizeof(atlas_w), f);
+  f = VkRsFnv(&atlas_h, sizeof(atlas_h), f);
+  return f;
+}
+
+static void VkRsBefore(void) { s_vk_rs_mask[0] = s_vk_rs_mask[1] = 0; s_vk_rs_mask_on = 1; }
+
+static void VkRsAfter(int site, const vdp2draw_struct *info) {
+  s_vk_rs_mask_on = 0;
+  /* the vertical scroll table is read once per cell, outside getPalAndCharAddr */
+  if (info->isverticalscroll) { VK_RS_MARK(info->verticalscrolltbl); VK_RS_MARK(info->verticalscrolltbl + 3); }
+  s_vk_rs[site].mask[0] = s_vk_rs_mask[0];
+  s_vk_rs[site].mask[1] = s_vk_rs_mask[1];
+  s_vk_rs[site].gh = VkRsGenHash(s_vk_rs_mask);
+}
+
+/* Returns 1 when the caller has to raster into *texture, 0 when the stored slot
+   content is still valid and only the quad had to be emitted (quad_only, see
+   genSlotPerLine). */
+int VIDVulkan::genSlotPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, CharTexture * texture, uint64_t key, int quad_only) {
   TextureCache c;
   unsigned int sx = 0, sy = 0;
-  const int slot = tm->slotLookup(key, (unsigned int)input->cellw, (unsigned int)input->cellh, &sx, &sy);
+  const int slot = tm->slotLookup(key, (unsigned int)input->cellw, (unsigned int)input->cellh, &sx, &sy,
+                                  quad_only ? 0 : 1);
   if (slot == 1) {
     c.x = (float)sx;
     c.y = (float)sy;
     genPolygon(pipleLine, input, NULL, NULL, &c, 0);
+    if (quad_only) {
+      /* content unchanged: the quad was emitted from the stored position; no
+         raster, no dirty rows, no upload */
+      texture->textdata = NULL;
+      texture->w = 0;
+      return 0;
+    }
     texture->w = (int)tm->getWidth() - (int)input->cellw;
     texture->textdata = (uint32_t *)tm->data() + (size_t)sy * tm->getWidth() + sx;
     return 1;
@@ -1638,6 +1782,37 @@ int VIDVulkan::genSlotPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input,
   }
   /* persistence off: the original call, unchanged */
   genPolygon(pipleLine, input, texture, NULL, &c, 0);
+  return 1;
+}
+
+/* NBG0/NBG1 per-line sites: decide whether this field's raster can be skipped,
+   emit the quad, and run the raster when it is needed, recording what it read.
+   site is 3 (NBG0) or 6 (NBG1), matching the GLES pos_val. */
+int VIDVulkan::genSlotPerLine(VdpPipeline ** pipleLine, vdp2draw_struct * slot_info,
+                              vdp2draw_struct * raster_info, CharTexture * texture,
+                              uint64_t key, int site) {
+  int quad_only;
+  u64 sig;
+  const int twice = (s_vk_rs_last[site] == s_vk_rs_frame);
+
+  s_vk_rs_last[site] = s_vk_rs_frame;
+  VkRsPages();
+  sig = VkRsSig(raster_info, vdp2width, vdp2height, tm->getWidth(), tm->getHeight());
+  /* A site needed twice in one field overwrites its own slot with the second
+     raster, so the stored content is only good for the first use. */
+  quad_only = !twice && s_vk_rs[site].valid && s_vk_rs[site].sig == sig &&
+              s_vk_rs[site].skips < 60 && VkRsGenHash(s_vk_rs[site].mask) == s_vk_rs[site].gh;
+
+  if (genSlotPolygon(pipleLine, slot_info, texture, key, quad_only) == 0) {
+    s_vk_rs[site].skips++;
+    return 0;
+  }
+  VkRsBefore();
+  drawMapPerLine(raster_info, texture);
+  VkRsAfter(site, raster_info);
+  s_vk_rs[site].sig = sig;
+  s_vk_rs[site].valid = (texture->textdata != NULL);
+  s_vk_rs[site].skips = 0;
   return 1;
 }
 
@@ -2544,8 +2719,7 @@ void VIDVulkan::drawNBG0() {
         infotmp.cellh = vdp2height;
 
         infotmp.flipfunction = 0;
-        genSlotPolygon(&pipleLineNBG0, &infotmp, &texture, SLOT_KEY_NBG0_PERLINE);
-        drawMapPerLine(&info, &texture);
+        genSlotPerLine(&pipleLineNBG0, &infotmp, &info, &texture, SLOT_KEY_NBG0_PERLINE, 3);
       }
       else {
         info.x = fixVdp2Regs->SCXIN0 & 0x7FF;
@@ -2871,8 +3045,7 @@ void VIDVulkan::drawNBG1() {
       infotmp.cellw = vdp2width;
       infotmp.cellh = vdp2height;
       infotmp.flipfunction = 0;
-      genSlotPolygon(&pipleLineNBG1, &infotmp, &texture, SLOT_KEY_NBG1_PERLINE);
-      drawMapPerLine(&info, &texture);
+      genSlotPerLine(&pipleLineNBG1, &infotmp, &info, &texture, SLOT_KEY_NBG1_PERLINE, 6);
     }
     else {
       //Vdp2DrawMap(&info, &texture);
@@ -5813,6 +5986,12 @@ void VIDVulkan::getPalAndCharAddr(vdp2draw_struct *info, int planex, int x, int 
     info->charaddr &= 0x3FFF;
 
   info->charaddr *= 0x20; // thanks Runik
+  if (s_vk_rs_mask_on) {   /* pages of the pattern name and of the cell data */
+    const u32 bits = (info->colornumber == 0) ? 4u : (info->colornumber == 1) ? 8u : (info->colornumber == 4) ? 32u : 16u;
+    const u32 cb = (u32)(info->patternwh * 8) * (u32)(info->patternwh * 8) * bits / 8u;
+    VK_RS_MARK(addr); VK_RS_MARK(addr + info->patterndatasize * 2 - 1);
+    VK_RS_MARK(info->charaddr); VK_RS_MARK(info->charaddr + cb - 1);
+  }
 }
 
 void VIDVulkan::drawPattern(vdp2draw_struct *info, CharTexture *texture, int x, int y, int cx, int cy)

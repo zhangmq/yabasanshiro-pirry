@@ -114,8 +114,10 @@ public:
   /* Fixed-position slot for full-frame content that is rewritten every field
      (port of YglQuadSlot): 1 = hit, the caller must rebuild texdata at (x,y) and
      raster again; 0 = miss, the caller allocates and then calls addSlot();
-     -1 = persistence off, the caller uses its normal path. */
-  int slotLookup(uint64_t key, unsigned int w, unsigned int h, unsigned int * x, unsigned int * y);
+     -1 = persistence off, the caller uses its normal path.  mark_dirty = 0 is
+     used when the raster is skipped (the stored rows are still valid). */
+  int slotLookup(uint64_t key, unsigned int w, unsigned int h, unsigned int * x, unsigned int * y,
+                 int mark_dirty = 1);
   void addSlot(uint64_t key, unsigned int x, unsigned int y);
   unsigned int getWidth() const { return _width; }
   unsigned int getHeight() const { return _height; }
