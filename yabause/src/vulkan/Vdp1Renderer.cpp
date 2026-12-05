@@ -946,8 +946,8 @@ void Vdp1Renderer::NormalSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
   if ((CMDXA & 0x1000)) CMDXA |= 0xE000; else CMDXA &= ~(0xE000);
   if ((CMDYA & 0x1000)) CMDYA |= 0xE000; else CMDYA &= ~(0xE000);
 
-  x = CMDXA + localX;
-  y = CMDYA + localY;
+  x = CMDXA + Vdp1Regs->localX;
+  y = CMDYA + Vdp1Regs->localY;
   sprite.w = ((cmd.CMDSIZE >> 8) & 0x3F) * 8;
   sprite.h = cmd.CMDSIZE & 0xFF;
   if (sprite.w == 0 || sprite.h == 0) {
@@ -1075,8 +1075,8 @@ void Vdp1Renderer::ScaledSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
   if ((cmd.CMDYB & 0x1000)) cmd.CMDYB |= 0xE000; else cmd.CMDYB &= ~(0xE000);
   if ((cmd.CMDYD & 0x1000)) cmd.CMDYD |= 0xE000; else cmd.CMDYD &= ~(0xE000);
 
-  x = cmd.CMDXA + localX;
-  y = cmd.CMDYA + localY;
+  x = cmd.CMDXA + Vdp1Regs->localX;
+  y = cmd.CMDYA + Vdp1Regs->localY;
   sprite.w = ((cmd.CMDSIZE >> 8) & 0x3F) * 8;
   sprite.h = cmd.CMDSIZE & 0xFF;
   sprite.flip = (cmd.CMDCTRL & 0x30) >> 4;
@@ -1085,8 +1085,8 @@ void Vdp1Renderer::ScaledSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
   switch ((cmd.CMDCTRL & 0xF00) >> 8)
   {
   case 0x0: // Only two coordinates
-    rw = cmd.CMDXC - x + localX;
-    rh = cmd.CMDYC - y + localY;
+    rw = cmd.CMDXC - x + Vdp1Regs->localX;
+    rh = cmd.CMDYC - y + Vdp1Regs->localY;
     if (rw > 0) { rw += 1; }
     else { x += 1; }
     if (rh > 0) { rh += 1; }
@@ -1442,14 +1442,14 @@ void Vdp1Renderer::DistortedSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuf
 #endif
 
 
-  sprite.vertices[0] = (sprite.vertices[0] + localX) * vdp1wratio;
-  sprite.vertices[1] = (sprite.vertices[1] + localY) * vdp1hratio;
-  sprite.vertices[2] = (sprite.vertices[2] + localX) * vdp1wratio;
-  sprite.vertices[3] = (sprite.vertices[3] + localY) * vdp1hratio;
-  sprite.vertices[4] = (sprite.vertices[4] + localX) * vdp1wratio;
-  sprite.vertices[5] = (sprite.vertices[5] + localY) * vdp1hratio;
-  sprite.vertices[6] = (sprite.vertices[6] + localX) * vdp1wratio;
-  sprite.vertices[7] = (sprite.vertices[7] + localY) * vdp1hratio;
+  sprite.vertices[0] = (sprite.vertices[0] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[1] = (sprite.vertices[1] + Vdp1Regs->localY) * vdp1hratio;
+  sprite.vertices[2] = (sprite.vertices[2] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[3] = (sprite.vertices[3] + Vdp1Regs->localY) * vdp1hratio;
+  sprite.vertices[4] = (sprite.vertices[4] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[5] = (sprite.vertices[5] + Vdp1Regs->localY) * vdp1hratio;
+  sprite.vertices[6] = (sprite.vertices[6] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[7] = (sprite.vertices[7] + Vdp1Regs->localY) * vdp1hratio;
 
 
   tmp = cmd.CMDSRCA;
@@ -1722,14 +1722,14 @@ void Vdp1Renderer::PolygonDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
 
   }
 
-  sprite.vertices[0] = (sprite.vertices[0] + localX) * vdp1wratio;
-  sprite.vertices[1] = (sprite.vertices[1] + localY) * vdp1hratio;
-  sprite.vertices[2] = (sprite.vertices[2] + localX) * vdp1wratio;
-  sprite.vertices[3] = (sprite.vertices[3] + localY) * vdp1hratio;
-  sprite.vertices[4] = (sprite.vertices[4] + localX) * vdp1wratio;
-  sprite.vertices[5] = (sprite.vertices[5] + localY) * vdp1hratio;
-  sprite.vertices[6] = (sprite.vertices[6] + localX) * vdp1wratio;
-  sprite.vertices[7] = (sprite.vertices[7] + localY) * vdp1hratio;
+  sprite.vertices[0] = (sprite.vertices[0] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[1] = (sprite.vertices[1] + Vdp1Regs->localY) * vdp1hratio;
+  sprite.vertices[2] = (sprite.vertices[2] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[3] = (sprite.vertices[3] + Vdp1Regs->localY) * vdp1hratio;
+  sprite.vertices[4] = (sprite.vertices[4] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[5] = (sprite.vertices[5] + Vdp1Regs->localY) * vdp1hratio;
+  sprite.vertices[6] = (sprite.vertices[6] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[7] = (sprite.vertices[7] + Vdp1Regs->localY) * vdp1hratio;
 
   color = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x6);
   CMDPMOD = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x4);
@@ -2332,14 +2332,14 @@ void Vdp1Renderer::PolylineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
   polygon.blendmode = VDP1_COLOR_CL_REPLACE;
   polygon.linescreen = 0;
   polygon.dst = 0;
-  v[0] = localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x0C));
-  v[1] = localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x0E));
-  v[2] = localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x10));
-  v[3] = localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x12));
-  v[4] = localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x14));
-  v[5] = localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x16));
-  v[6] = localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x18));
-  v[7] = localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x1A));
+  v[0] = Vdp1Regs->localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x0C));
+  v[1] = Vdp1Regs->localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x0E));
+  v[2] = Vdp1Regs->localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x10));
+  v[3] = Vdp1Regs->localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x12));
+  v[4] = Vdp1Regs->localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x14));
+  v[5] = Vdp1Regs->localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x16));
+  v[6] = Vdp1Regs->localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x18));
+  v[7] = Vdp1Regs->localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x1A));
 
   color = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x6);
   CMDPMOD = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x4);
@@ -2606,10 +2606,10 @@ void Vdp1Renderer::LineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
   polygon.blendmode = VDP1_COLOR_CL_REPLACE;
   polygon.linescreen = 0;
   polygon.dst = 0;
-  v[0] = localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x0C));
-  v[1] = localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x0E));
-  v[2] = localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x10));
-  v[3] = localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x12));
+  v[0] = Vdp1Regs->localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x0C));
+  v[1] = Vdp1Regs->localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x0E));
+  v[2] = Vdp1Regs->localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x10));
+  v[3] = Vdp1Regs->localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x12));
 
   color = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x6);
   CMDPMOD = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x4);
@@ -2693,8 +2693,8 @@ void Vdp1Renderer::LineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
 }
 
 void Vdp1Renderer::LocalCoordinate(u8 * ram, Vdp1 * regs) {
-  localX = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0xC);
-  localY = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0xE);
+  Vdp1Regs->localX = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0xC);
+  Vdp1Regs->localY = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0xE);
 }
 
 void Vdp1Renderer::readPriority(vdp1cmd_struct *cmd, int * priority, int * colorcl, int * normal_shadow)
