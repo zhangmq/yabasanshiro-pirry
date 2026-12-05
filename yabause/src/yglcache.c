@@ -47,6 +47,11 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include <stdlib.h>
 
 int g_texcache_persist = 0;
+/* `texcache persist` switch.  The write hooks on the emulation thread read the
+   int directly (they run per VRAM write); front ends go through here so the
+   option is parsed and clamped in one place. */
+void YabSetTexcachePersist(int on) { g_texcache_persist = (on != 0) ? 1 : 0; }
+int  YabGetTexcachePersist(void)   { return g_texcache_persist; }
 /* Character-bank validity of the layer currently being drawn.  Vdp2DrawCell
    fills a tile with transparent texels when the bank that holds its character
    address is not marked as character data for that layer (BankInvalid).  That

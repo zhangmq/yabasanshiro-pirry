@@ -3643,8 +3643,10 @@ static INLINE u32 *PlWordRun(const vdp2draw_struct *info, int charx0, int chary,
    line only; space and texture are half as high and the quad keeps full height (the GPU stretches it), like in the
    bitmap path. This halves the CPU rasterising cost and the texture upload at the price of half vertical
    resolution in these backgrounds only (VDP1/3D are unaffected). Controlled by the game config `interlace half`. */
-int g_interlace_half_menu = 0;   /* game config `interlace half`, set from main.cpp/MenuScreen.cpp, live */
+int g_interlace_half_menu = 0;   /* `interlace half`: menu/main.cpp write it, Vdp2SetInterlaceHalf() below for the core option */
 int InterlaceHalfActive(void) { return g_interlace_half_menu != 0; }   /* also used by ygles.c */
+/* Front end entry point (core option / menu); the drawing code above reads the int. */
+void Vdp2SetInterlaceHalf(int on) { g_interlace_half_menu = (on != 0) ? 1 : 0; }
 
 static void Vdp2DrawMapPerLine(vdp2draw_struct *info, YglTexture *texture) {
   int lineindex = 0;

@@ -135,10 +135,11 @@ extern unsigned Vdp2FieldSeq(void);
 extern void EnableAutoFrameSkip(void);
 extern void DisableAutoFrameSkip(void);
 extern int  g_perline_requested;
-/* Config-driven globals of the standalone (main.cpp:346/364) that the engine
-   reads directly and whose engine defaults differ from the standalone's. */
-extern int  g_scsp_dsp_off;      /* scsp.c:163 defaults to 1 = SCSP DSP off   */
-extern int  g_texcache_persist;  /* yglcache.c:49 defaults to 0               */
+/* Config-driven engine state of the standalone (main.cpp:346/364): the engine
+   owns the values and now exposes setters, so the option strings stay here. */
+extern void ScspSetDspEnabled(int enabled);   /* scsp.c, wraps g_scsp_dsp_off */
+extern void YabSetTexcachePersist(int on);    /* yglcache.c                    */
+extern int  YabGetTexcachePersist(void);      /* yglcache.c                    */
 extern int  g_emulated_bios;   /* port_stubs.c: 0 when a real BIOS is used */
 extern void YabauseSetDecilineMode(int on);
 
@@ -856,7 +857,7 @@ static int  opt_stv_eeprom_save;                /* write <save>/<game>.nv on exi
 static int  opt_stv_service;                  /* Test/Service/Pause keys */
 
 /* Engine-side hooks without a header of their own. */
-extern int  g_interlace_half_menu;      /* vidogl.c:3619, read per draw          */
+extern void Vdp2SetInterlaceHalf(int on);   /* vidogl.c, read via InterlaceHalfActive() */
 extern void ScspSetCddaVolume(int v);   /* scsp.c:1962, read per mix             */
 extern void ScspSetCddaMute(int on_val); /* scsp.c:5707, read per sample          */
 extern void ScspSetSfxVolume(int v);    /* scsp.c:1963, read per mix             */
@@ -1049,17 +1050,17 @@ static void yab_options_apply(void)
 {
    if (opt_texcache_persist != applied_texcache) {
       applied_texcache = opt_texcache_persist;
-      g_texcache_persist = opt_texcache_persist;
+      YabSetTexcachePersist(opt_texcache_persist);
       LOG_INFO("option: texture cache persist %s", opt_texcache_persist ? "on" : "off");
    }
    if (opt_interlace_half != applied_interlace) {
       applied_interlace = opt_interlace_half;
-      g_interlace_half_menu = opt_interlace_half;
+      Vdp2SetInterlaceHalf(opt_interlace_half);
       LOG_INFO("option: interlace backgrounds %s", opt_interlace_half ? "on" : "off");
    }
    if (opt_scsp_dsp != applied_dsp) {
       applied_dsp = opt_scsp_dsp;
-      g_scsp_dsp_off = opt_scsp_dsp ? 0 : 1;
+      ScspSetDspEnabled(opt_scsp_dsp);
       LOG_INFO("option: SCSP DSP %s", opt_scsp_dsp ? "on" : "off");
    }
    if (opt_mute_cdda != applied_mute_cdda) {
@@ -1317,16 +1318,18 @@ void LibretroEngineContextReset(void)
          (2026-11-16: DoA heavy 36.4 -> 55.4 fps, VF2 heavyB 40.1 -> 56.2,
          Sega Rally 56.1 -> 58.9, GA/Daytona equal with ~3 ms less draw).
          YAB_TEXCACHE_PERSIST=0/1 still overrides it for A/B runs. */
-      g_scsp_dsp_off = opt_scsp_dsp ? 0 : 1;   /* core option "SCSP DSP" */
+      ScspSetDspEnabled(opt_scsp_dsp);   /* core option "SCSP DSP" */
+      YabSetTexcachePersist(opt_texcache_persist);
       {
          /* The env override exists for A/B runs only; say so loudly when it
             wins, otherwise an option seems to be ignored. */
          const char *tp = getenv("YAB_TEXCACHE_PERSIST");
-         g_texcache_persist = (tp != NULL) ? atoi(tp) : opt_texcache_persist;
-         if (tp != NULL)
+         if (tp != NULL) {
+            YabSetTexcachePersist(atoi(tp));
             LOG_WARN("option: texture cache persist = %d OVERRIDDEN by "
                      "YAB_TEXCACHE_PERSIST=%s (option wanted %d)",
-                     g_texcache_persist, tp, opt_texcache_persist);
+                     YabGetTexcachePersist(), tp, opt_texcache_persist);
+         }
       }
       if (YabauseInit(&yinit) != 0) {
          yab_osd(LOG_LVL_ERROR, 3, 5000, "YabauseInit failed");
@@ -1344,14 +1347,14 @@ void LibretroEngineContextReset(void)
       }
       /* Options that are plain engine state rather than init-time fields: set
          them once the engine exists (SCSP/SMPC objects are alive now). */
-      g_interlace_half_menu = opt_interlace_half;
+      Vdp2SetInterlaceHalf(opt_interlace_half);
       ScspSetCddaVolume(opt_cd_volume);
       ScspSetSfxVolume(opt_sfx_volume);
       SmpcSetSystemLanguage(opt_system_language);
       yab_options_seed();
       LOG_INFO("option: initial state dsp=%d cd=%d sfx=%d language=%d interlace=%d texcache=%d",
                opt_scsp_dsp, opt_cd_volume, opt_sfx_volume, opt_system_language,
-               opt_interlace_half, g_texcache_persist);
+               opt_interlace_half, YabGetTexcachePersist());
       /* Audio: the SCSP thread produces at its own wall-clock rate.  With env 22
          the front end's audio thread pulls 512-frame periods from the ring and
          submits them from inside its own callback; without it, the consumer
