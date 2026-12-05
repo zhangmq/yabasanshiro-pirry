@@ -79,6 +79,11 @@ extern "C" {
 #include "yui.h"
 #include "frameprofile.h"
 
+  /* The `interlace backgrounds` core option, owned by the GLES renderer
+     (vidogl.c): the same switch, so both backends render the option the same
+     way.  Its state is written by Vdp2SetInterlaceHalf() from the front end. */
+  int InterlaceHalfActive(void);
+
   /* Window_libretro.cpp: submit on the front end's queue and hand the image
      over.  Declared here (not in the function) because a linkage
      specification is only allowed at namespace scope. */
@@ -1153,7 +1158,10 @@ void VIDVulkan::updateBackColor() {
 
   for (int i = 0; i < lineCount; i++) {
     u8 r, g, b, a;
-    dot = T1ReadWord(Vdp2Ram, (scrAddr + 2 * i));
+    /* Double-density interlace: the background colour table has one entry per
+       field line, which the two screen lines of that field share. The address
+       also wraps inside the 512 KB of VDP2 VRAM, as in the GLES path. */
+    dot = T1ReadWord(Vdp2Ram, (scrAddr + 2 * (_vdp2_interlace ? (i >> 1) : i)) & 0x7FFFF);
     r = Y_MAX(((dot & 0x1F) << 3) + info.cor, 0);
     g = Y_MAX((((dot & 0x3E0) >> 5) << 3) + info.cog, 0);
     b = Y_MAX((((dot & 0x7C00) >> 10) << 3) + info.cob, 0);
@@ -1200,10 +1208,12 @@ void VIDVulkan::updateLineColor(void) {
 
   addr = (fixVdp2Regs->LCTA.all & 0x7FFFF) * 0x2;
   for (i = 0; i < line_cnt; i++) {
-    u16 LineColorRamAdress = T1ReadWord(Vdp2Ram, addr);
+    u16 LineColorRamAdress = T1ReadWord(Vdp2Ram, addr & 0x7FFFF);
     *(line_pixel_data) = Vdp2ColorRamGetColor(LineColorRamAdress, alpha);
     line_pixel_data++;
-    addr += inc;
+    /* Double-density interlace: one table entry per field line, shared by the two
+       screen lines of that field; the address wraps inside VDP2 VRAM. */
+    if (!_vdp2_interlace || (i & 1)) addr += inc;
   }
 
 }
@@ -1295,7 +1305,13 @@ void VIDVulkan::Vdp2SetResolution(u16 TVMD)
     break;
   case 2: height = 256;
     break;
-  default: break;
+  default:
+    /* Bits 4-5 have four values but only three are assigned. A fixed 256 is what
+       the GLES path uses: a height of 0 would build a framebuffer with no rows (an
+       incomplete attachment), and reading back vdp2height would be doubled again
+       by the double-density interlace case below. */
+    height = 256;
+    break;
   }
 
   hratio = 1;
@@ -1328,6 +1344,15 @@ void VIDVulkan::Vdp2SetResolution(u16 TVMD)
       Vdp2ModeChanged(width, height);
   }
 #endif
+  /* VDP1 double interlace: FBCR bit 3 enables it and bit 2 selects the field.
+     The bitmap background path (drawBitmapCoordinateInc) then draws every second
+     line of that field.  Read from the same source as the GLES path
+     (Vdp1SetTextureRatio): the render-time snapshot of the registers, so a mid
+     frame write cannot move the geometry. */
+  {
+    const u16 fbcr = Vdp1RenderRegsValid ? Vdp1RenderFBCR : Vdp1Regs->FBCR;
+    vdp1_interlace = (fbcr & 0x8) ? ((fbcr & 0x4) ? 2 : 1) : 0;
+  }
   vdp1->setTextureRatio(wratio, hratio);
 }
 
@@ -1692,9 +1717,10 @@ static u64 VkRsGenHash(const u64 *m) {
 }
 
 /* Inputs of the per-line raster other than the VRAM content.  The field list is
-   the GLES one (vidogl.c, RsSig) minus the values that only the GLES path reads
-   (interlace half, vdp1_interlace, the GL atlas generation); the atlas geometry
-   is included instead so a reallocation forces one fresh raster. */
+   the GLES one (vidogl.c, RsSig) minus the values only the GLES path reads
+   (vdp1_interlace, the GL atlas generation); the atlas geometry is included
+   instead so a reallocation forces one fresh raster, and the interlace half
+   option is now a raster input on this side too. */
 static u64 VkRsSig(const vdp2draw_struct *it, int v2w, int v2h,
                    unsigned int atlas_w, unsigned int atlas_h) {
   u64 f = 1469598103934665603ULL;
@@ -1729,9 +1755,10 @@ static u64 VkRsSig(const vdp2draw_struct *it, int v2w, int v2h,
     f = VkRsFnv(it->lineinfo, (size_t)n * sizeof(vdp2Lineinfo), f);
   }
   {
-    u32 live[4];
+    u32 live[5];
     live[0] = Vdp2Regs->VRSIZE; live[1] = fixVdp2Regs->CCCTL;
     live[2] = (u32)Vdp2Internal.ColorMode; live[3] = v2_flush_seq;
+    live[4] = (u32)InterlaceHalfActive();
     f = VkRsFnv(live, sizeof(live), f);
   }
   f = VkRsFnv(&v2w, sizeof(v2w), f);
@@ -1758,12 +1785,27 @@ static void VkRsAfter(int site, const vdp2draw_struct *info) {
 int VIDVulkan::genSlotPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, CharTexture * texture, uint64_t key, int quad_only) {
   TextureCache c;
   unsigned int sx = 0, sy = 0;
+  /* A slot texture already holds the whole layer as it is displayed: the raster
+     sampled it through the layer's coordinate increment (the vertical and
+     horizontal zoom, and the per-line zoom of a line scroll layer).  The quad
+     therefore covers the layer rectangle 1:1, exactly like the GLES slot path,
+     which emits YglQuad_in()'s raw vertices.  genPolygon() applies the coordinate
+     increment for tiles, where every cell is its own quad; applying it to the
+     full-layer quad as well scales the layer a second time.  A double-density
+     interlaced line scroll background sets the vertical zoom to an increment of 2
+     (ZMYN = 0x8000), and with the double application it was drawn twice as high,
+     its bottom half pushed off the screen. */
+  vdp2draw_struct quad = *input;
+  quad.coordincx = 1.0f;
+  quad.coordincy = 1.0f;
+  quad.cx = 0;
+  quad.cy = 0;
   const int slot = tm->slotLookup(key, (unsigned int)input->cellw, (unsigned int)input->cellh, &sx, &sy,
                                   quad_only ? 0 : 1);
   if (slot == 1) {
     c.x = (float)sx;
     c.y = (float)sy;
-    genPolygon(pipleLine, input, NULL, NULL, &c, 0);
+    genPolygon(pipleLine, &quad, NULL, NULL, &c, 0);
     if (quad_only) {
       /* content unchanged: the quad was emitted from the stored position; no
          raster, no dirty rows, no upload */
@@ -1776,12 +1818,12 @@ int VIDVulkan::genSlotPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input,
     return 1;
   }
   if (slot == 0) {
-    genPolygon(pipleLine, input, texture, NULL, &c, 1);
+    genPolygon(pipleLine, &quad, texture, NULL, &c, 1);
     tm->addSlot(key, (unsigned int)c.x, (unsigned int)c.y);
     return 1;
   }
   /* persistence off: the original call, unchanged */
-  genPolygon(pipleLine, input, texture, NULL, &c, 0);
+  genPolygon(pipleLine, &quad, texture, NULL, &c, 0);
   return 1;
 }
 
@@ -2716,7 +2758,9 @@ void VIDVulkan::drawNBG0() {
         info.vertices[7] = vdp2height;
         vdp2draw_struct infotmp = info;
         infotmp.cellw = vdp2width;
-        infotmp.cellh = vdp2height;
+        /* interlace half: the raster writes every second screen line only, and the
+           quad stretches the half-height slot over the full layer (as GLES does) */
+        infotmp.cellh = (InterlaceHalfActive() && vdp2height >= 448) ? (vdp2height >> 1) : vdp2height;
 
         infotmp.flipfunction = 0;
         genSlotPerLine(&pipleLineNBG0, &infotmp, &info, &texture, SLOT_KEY_NBG0_PERLINE, 3);
@@ -3043,7 +3087,8 @@ void VIDVulkan::drawNBG1() {
       info.vertices[7] = vdp2height;
       vdp2draw_struct infotmp = info;
       infotmp.cellw = vdp2width;
-      infotmp.cellh = vdp2height;
+      /* interlace half: see the NBG0 site */
+      infotmp.cellh = (InterlaceHalfActive() && vdp2height >= 448) ? (vdp2height >> 1) : vdp2height;
       infotmp.flipfunction = 0;
       genSlotPerLine(&pipleLineNBG1, &infotmp, &info, &texture, SLOT_KEY_NBG1_PERLINE, 6);
     }
@@ -5607,7 +5652,9 @@ void VIDVulkan::drawMapPerLine(vdp2draw_struct *info, CharTexture *texture) {
   }
 
 
-  for (v = 0; v < vdp2height; v += 1) {  // ToDo: info->coordincy
+  const int ih_ = InterlaceHalfActive() && vdp2height >= 448;
+  for (v = 0; v < vdp2height; v += (ih_ ? 2 : 1)) {  // ToDo: info->coordincy
+    if (ih_) lineindex = v / (linemask + 1);   /* line group as with the full step size */
 
     int targetv = 0;
 
