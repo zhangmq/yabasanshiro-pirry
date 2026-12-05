@@ -1024,6 +1024,10 @@ static INLINE void Vdp1ProcessSpritePixel(int type, u16 *pixel, int *shadow, int
 int Vdp2GetBank(Vdp2* regs, u32 addr);
 int PixelIsSpecialPriority(int specialcode, int dot);
 
+/* Line scroll table identity test (vidogl.c).  Shared with the Vulkan renderer so
+   both backends redirect the same layers to the tiled path. */
+int PerLineIsIdentity(vdp2draw_struct *info, int height_val, int *h0, int *v0);
+
 void VDP2genVRamCyclePattern();
 
 #if defined (__cplusplus)

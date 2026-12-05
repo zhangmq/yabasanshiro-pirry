@@ -2743,7 +2743,14 @@ void VIDVulkan::drawNBG0() {
     }
     else
     {
-      if (info.islinescroll) {
+      /* If the line scroll table is an identity ramp (constant H, unit line zoom,
+         V[i] - V[0] == i) the tiled path computes the same picture; redirect there
+         like the GLES path does.  On redirection the constant offset of the ramp,
+         which the pixel path would fold into sh/sv, belongs to x/y. */
+      int pli_h0 = 0, pli_v0 = 0;
+      const int pli_um = (info.islinescroll &&
+                          PerLineIsIdentity(&info, vdp2height, &pli_h0, &pli_v0));
+      if (info.islinescroll && !pli_um) {
         info.sh = (fixVdp2Regs->SCXIN0 & 0x7FF);
         info.sv = (fixVdp2Regs->SCYIN0 & 0x7FF);
         info.x = 0;
@@ -2766,8 +2773,8 @@ void VIDVulkan::drawNBG0() {
         genSlotPerLine(&pipleLineNBG0, &infotmp, &info, &texture, SLOT_KEY_NBG0_PERLINE, 3);
       }
       else {
-        info.x = fixVdp2Regs->SCXIN0 & 0x7FF;
-        info.y = fixVdp2Regs->SCYIN0 & 0x7FF;
+        info.x = (fixVdp2Regs->SCXIN0 & 0x7FF) + pli_h0;
+        info.y = (fixVdp2Regs->SCYIN0 & 0x7FF) + pli_v0;
         drawMap(&info, &texture);
       }
     }
@@ -3072,7 +3079,11 @@ void VIDVulkan::drawNBG1() {
     }
   }
   else {
-    if (info.islinescroll) {
+    /* identity line scroll ramp: see the NBG0 site */
+    int pli_h0 = 0, pli_v0 = 0;
+    const int pli_um = (info.islinescroll &&
+                        PerLineIsIdentity(&info, vdp2height, &pli_h0, &pli_v0));
+    if (info.islinescroll && !pli_um) {
       info.sh = (fixVdp2Regs->SCXIN1 & 0x7FF);
       info.sv = (fixVdp2Regs->SCYIN1 & 0x7FF);
       info.x = 0;
@@ -3093,9 +3104,8 @@ void VIDVulkan::drawNBG1() {
       genSlotPerLine(&pipleLineNBG1, &infotmp, &info, &texture, SLOT_KEY_NBG1_PERLINE, 6);
     }
     else {
-      //Vdp2DrawMap(&info, &texture);
-      info.x = fixVdp2Regs->SCXIN1 & 0x7FF;
-      info.y = fixVdp2Regs->SCYIN1 & 0x7FF;
+      info.x = (fixVdp2Regs->SCXIN1 & 0x7FF) + pli_h0;
+      info.y = (fixVdp2Regs->SCYIN1 & 0x7FF) + pli_v0;
       drawMap(&info, &texture);
     }
   }

@@ -84,7 +84,7 @@ static INLINE int BankInvalid(const u16 *bank, u32 addr)
 /* Returns 1 if the line table is an identity ramp and stores the constant offset in *h0/*v0. */
 /* `hoehe` is passed in instead of reading vdp2height, which is declared after this function. */
 #include <time.h>   /* time() */
-static int PerLineIsIdentity(vdp2draw_struct *info, int height_val, int *h0, int *v0) {
+int PerLineIsIdentity(vdp2draw_struct *info, int height_val, int *h0, int *v0) {
   int i;
   const int H0 = info->lineinfo[0].LineScrollValH;
   const int V0 = info->lineinfo[0].LineScrollValV;
