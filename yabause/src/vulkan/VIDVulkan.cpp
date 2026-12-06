@@ -84,6 +84,14 @@ extern "C" {
      way.  Its state is written by Vdp2SetInterlaceHalf() from the front end. */
   int InterlaceHalfActive(void);
 
+  /* vdp2.cpp: TVMD as of VBlank-IN, before the game's VBlank routine.  With the
+     decoupled VBlank-IN the renderer runs after ScuSendVBlankIN, so the live
+     TVMD can already be the next scene's.  The GLES path (ygles.c YglRender)
+     takes its display on/off decision from this latch; the Vulkan path used the
+     live register and therefore rendered one field the GL path blanks (a
+     stale layer list composited with the next scene's palette). */
+  u16 Vdp2TvmdForRender(void);
+
   /* Window_libretro.cpp: submit on the front end's queue and hand the image
      over.  Declared here (not in the function) because a linkage
      specification is only allowed at namespace scope. */
@@ -627,7 +635,13 @@ void VIDVulkan::Vdp2DrawEnd(void)
 #endif
   vkBeginCommandBuffer(_command_buffers[fi], &command_buffer_begin_info);
 
-  if ((Vdp2Regs->TVMD & 0x8000) == 0) {
+  /* Display on/off for this field comes from the VBlank-IN latch, not the live
+     register: with the decoupled VBlank-IN the game's own VBlank routine runs
+     before the renderer, so the live TVMD can already be the next scene's.
+     Reading it live rendered one field with the previous scene's layer list and
+     the new scene's palette (a one-frame flash at scene changes); the GLES path
+     takes the same decision from Vdp2TvmdForRender() in YglRender. */
+  if ((Vdp2TvmdForRender() & 0x8000) == 0) {
 
     VkRenderPassBeginInfo render_pass_begin_info{};
     render_pass_begin_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
