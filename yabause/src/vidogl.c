@@ -2032,7 +2032,12 @@ INLINE u32 Vdp2GetAlpha(vdp2draw_struct *info, u8 dot, u32 cramindex) {
       else { if ((info->specialcode & (1 << ((dot & 0xF) >> 1))) == 0) { alpha = 0xFF; } }
       break;
     case 3:
-      if (((Vdp2ColorRamGetColorRaw(cramindex) & 0x8000) == 0)) { alpha = 0xFF; }
+      /* No color calculation on this layer: the alpha only travels into the next
+         layer's destination-alpha blend, so keep the layer's own ratio instead of
+         the "no calculation" sentinel (the Decathlete title logo band). */
+      if (((Vdp2ColorRamGetColorRaw(cramindex) & 0x8000) == 0)) {
+        alpha = ((info->blendmode & 0x03) == VDP2_CC_NONE) ? info->alpha : 0xFF;
+      }
       break;
     }
   }
@@ -2048,7 +2053,9 @@ INLINE u32 Vdp2GetAlpha(vdp2draw_struct *info, u8 dot, u32 cramindex) {
       else { if ((info->specialcode & (1 << ((dot & 0xF) >> 1))) == 0) { alpha = 0x40; } }
       break;
     case 3:
-      if (((Vdp2ColorRamGetColorRaw(cramindex) & 0x8000) == 0)) { alpha = 0x40; }
+      if (((Vdp2ColorRamGetColorRaw(cramindex) & 0x8000) == 0)) {
+        alpha = ((info->blendmode & 0x03) == VDP2_CC_NONE) ? info->alpha : 0x40;
+      }
       break;
     }
   }

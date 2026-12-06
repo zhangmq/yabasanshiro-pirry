@@ -6423,7 +6423,13 @@ u32 VIDVulkan::getAlpha(vdp2draw_struct *info, u8 dot, u32 cramindex) {
       else { if ((info->specialcode & (1 << ((dot & 0xF) >> 1))) == 0) { alpha = 0xFF; } }
       break;
     case 3:
-      if (((getRawColor(cramindex) & 0x8000) == 0)) { alpha = 0xFF; }
+      /* With no color calculation on this layer the alpha is only the value the
+         framebuffer carries into the next layer's destination-alpha blend; the
+         "no calculation" 0xFF of mode 3 would make that next layer fully opaque
+         (the Decathlete title logo band), so keep the layer's own ratio. */
+      if (((getRawColor(cramindex) & 0x8000) == 0)) {
+        alpha = ((info->blendmode & 0x03) == VDP2_CC_NONE) ? info->alpha : 0xFF;
+      }
       break;
     }
   }
@@ -6439,7 +6445,9 @@ u32 VIDVulkan::getAlpha(vdp2draw_struct *info, u8 dot, u32 cramindex) {
       else { if ((info->specialcode & (1 << ((dot & 0xF) >> 1))) == 0) { alpha = 0x40; } }
       break;
     case 3:
-      if (((getRawColor(cramindex) & 0x8000) == 0)) { alpha = 0x40; }
+      if (((getRawColor(cramindex) & 0x8000) == 0)) {
+        alpha = ((info->blendmode & 0x03) == VDP2_CC_NONE) ? info->alpha : 0x40;
+      }
       break;
     }
   }

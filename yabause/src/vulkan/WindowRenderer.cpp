@@ -19,6 +19,14 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 */
 
 #include "WindowRenderer.h"
+
+/* The per-line window generator can emit up to three vertices per scanline
+   (a start or a finish per line, plus terminators); at 480 lines that is more
+   than the 512 vertices this buffer used to hold, and the old clamp let it go
+   to 1023 while the mapping was 512 -- a heap overflow that crashed the
+   renderer when a line-table window appeared.  Size the buffers for the worst
+   case and stop generating once the margin is gone. */
+static const int WINDOW_VERTEX_CAP = 2048;
 #include "VIDVulkan.h"
 #include "VulkanInitializers.hpp"
 #include "VulkanTools.h"
@@ -79,7 +87,7 @@ Vdp2Window::Vdp2Window() {
 int Vdp2Window::init(int id, VIDVulkan * vulkan, VkRenderPass offscreenPass) {
 
   this->id = id;
-  VkDeviceSize bufferSize = sizeof(Vertex) * 512;
+  VkDeviceSize bufferSize = sizeof(Vertex) * WINDOW_VERTEX_CAP;
   const VkDevice device = vulkan->getDevice();
 
   this->vulkan = vulkan;
@@ -121,7 +129,7 @@ int Vdp2Window::flush(VkCommandBuffer commandBuffer) {
   copyRegion.size = vertexcnt * sizeof(Vertex);
   vkCmdCopyBuffer(commandBuffer, stagingBuffer, vertexBuffer, 1, &copyRegion);
 
-  VkDeviceSize bufferSize = sizeof(Vertex) * 512;
+  VkDeviceSize bufferSize = sizeof(Vertex) * WINDOW_VERTEX_CAP;
   vkMapMemory(device, stagingBufferMemory, 0, bufferSize, 0, (void**)&vertex);
 
   return 0;
@@ -372,6 +380,7 @@ void WindowRenderer::generateWindowInfo(Vdp2 * fixVdp2Regs, int which) {
 
       for (v = 0; v < vdp2height; v++)
       {
+        if (w->vertexcnt > WINDOW_VERTEX_CAP - 8) break;
         if (v < WPSY || v > WPEY)
         {
           if (w->info[v].WinShowLine) w->isUpdated = 1;
@@ -478,8 +487,9 @@ void WindowRenderer::generateWindowInfo(Vdp2 * fixVdp2Regs, int which) {
             }
           }
 
-          if (w->vertexcnt >= 1024) {
-            w->vertexcnt = 1023;
+          if (w->vertexcnt > WINDOW_VERTEX_CAP - 8) {
+            w->vertexcnt = WINDOW_VERTEX_CAP - 8;
+            break;
           }
 
           preHStart = HStart;
