@@ -149,8 +149,14 @@ protected:
   VertexManager  * vm;
   VdpPipelineFactory * pipleLineFactory;
 
-  int readframe = 0;
-  int drawframe = 1;
+  /* Same convention as YglInit(): drawframe is the VDP1 frame being drawn and
+     tracks Vdp1External.current_frame (both start at 0 and toggle on every
+     Vdp1FrameChange); readframe is the frame VDP2 displays.  Starting the pair
+     the other way round made the displayed slot the one the game keeps drawing
+     into (and, with a frozen frame-buffer swap, one field of the loading
+     sequence showed the buffer being redrawn: a one-frame flash). */
+  int readframe = 1;
+  int drawframe = 0;
 
   VdpPipeline *currentPipeLine = nullptr;
 
