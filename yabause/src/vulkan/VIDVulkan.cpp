@@ -98,8 +98,6 @@ extern "C" {
   /* The frame is recorded here and handed over in YuiSwapBuffers(). */
   void yabLibretroVkFrameRecorded(VkCommandBuffer cmd, unsigned slot);
   extern "C" VkSemaphore yabLibretroVkSlotSemaphore(unsigned slot);
-  /* Optional YAB_VK_DUMP readback, recorded into the frame before it ends. */
-  void yabLibretroVkRecordFrameDump(VkCommandBuffer cmd, unsigned slot);
 
   int VIDVulkanInit(void) { return VIDVulkan::getInstance()->init(); }
   void VIDVulkanDeInit(void) { VIDVulkan::getInstance()->deInit(); }
@@ -968,12 +966,6 @@ void VIDVulkan::Vdp2DrawEnd(void)
     }
   }
 
-
-#ifdef __LIBRETRO__
-  /* Optional readback (YAB_VK_DUMP): recorded into the frame so it is ordered
-     with it whichever model submits the buffer. */
-  yabLibretroVkRecordFrameDump(_command_buffers[fi], (unsigned)fi);
-#endif
   vkEndCommandBuffer(_command_buffers[fi]);
 
 #ifdef __LIBRETRO__
