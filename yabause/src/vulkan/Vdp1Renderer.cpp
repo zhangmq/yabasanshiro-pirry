@@ -4435,11 +4435,16 @@ void Vdp1Renderer::blitCpuWrittenFramebuffer(int target) {
   // Map image memory so we can start copying from it
   uint32_t* data;
   vkMapMemory(device, writeImageMemory, 0, VK_WHOLE_SIZE, 0, (void**)&data);
-  data += subResourceLayout.offset;
+  data += subResourceLayout.offset / 4;
 
+  /* A linear-tiled image does not necessarily have rowPitch == width * 4: the
+     driver pads every row.  Writing with the width as the row stride shifts
+     each row sideways by the padding and shears the whole image (the NFS
+     loading screen showed exactly that). */
+  const uint32_t dstPitch = (uint32_t)(subResourceLayout.rowPitch / 4);
   for (int v = 0; v < writeHeight; v++) {
     for (int u = 0; u < writeWidth; u++) {
-      data[writeWidth* (writeHeight - 1 - v) + u] = cpuWriteBuffer[cpuWidth*(cpuHeight - 1 - v) + u];
+      data[dstPitch * (writeHeight - 1 - v) + u] = cpuWriteBuffer[cpuWidth*(cpuHeight - 1 - v) + u];
     }
   }
 
@@ -4482,7 +4487,17 @@ void Vdp1Renderer::blitCpuWrittenFramebuffer(int target) {
   imageBlitRegion.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
   imageBlitRegion.srcSubresource.layerCount = 1;
   imageBlitRegion.srcOffsets[1].x = writeWidth * ((float)vdp2Width / (float)writeWidth);
-  imageBlitRegion.srcOffsets[1].y = writeHeight * ((float)vdp2Height / (float)writeHeight);
+  /* The CPU-written rows are copied bottom-up (framebuffer y = 0 is the last
+     row of the image), so if the system clip is taller than the VDP2 screen
+     the rows outside the screen sit at the low end of the image and the source
+     rect has to start there: row 0 is framebuffer y = writeHeight - 1. */
+  if ((int32_t)writeHeight > (int32_t)vdp2Height) {
+    imageBlitRegion.srcOffsets[0].y = (int32_t)writeHeight - (int32_t)vdp2Height;
+    imageBlitRegion.srcOffsets[1].y = (int32_t)writeHeight;
+  }
+  else {
+    imageBlitRegion.srcOffsets[1].y = writeHeight * ((float)vdp2Height / (float)writeHeight);
+  }
   imageBlitRegion.srcOffsets[1].z = 1;
   imageBlitRegion.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
   imageBlitRegion.dstSubresource.layerCount = 1;
