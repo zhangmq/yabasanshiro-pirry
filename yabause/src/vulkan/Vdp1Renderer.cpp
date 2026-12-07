@@ -117,6 +117,17 @@ Vdp1Renderer::Vdp1Renderer(int width, int height, VIDVulkan * vulkan) {
   cpuWidth = -1;
   cpuHeight = -1;
 
+  /* Take the starting slot from the engine instead of assuming 0.  The engine
+     toggles Vdp1External.current_frame and this pair together, so drawframe has
+     to equal the engine's current frame at every point in time, including the
+     first one; but current_frame outlives this object: Vdp1Init()/Vdp1DeInit()
+     leave it alone while the renderer is rebuilt on every content load
+     (YabauseInit -> VideoInit).  A hard-coded pair therefore started one slot
+     off whenever the previous session ended on slot 1, and because both sides
+     toggle together that offset lasted the whole session. */
+  drawframe = Vdp1External.current_frame & 1;
+  readframe = drawframe ? 0 : 1;
+
 
   pipleLineFactory = new VdpPipelineFactory();
 
@@ -477,6 +488,18 @@ void Vdp1Renderer::drawStart(void) {
   int maxpri;
   int minpri;
   int line = 0;
+
+  /* Invariant: drawframe tracks Vdp1External.current_frame (see the
+     constructor).  Nothing should ever break it; if something does, say so once
+     per session instead of letting the whole session render one slot off. */
+  if (drawframe != (Vdp1External.current_frame & 1)) {
+    static int warned = 0;
+    if (warned < 4) {
+      LOG_WARN("vkr: VDP1 slot out of step: drawframe=%d current_frame=%d",
+               drawframe, (int)(Vdp1External.current_frame & 1));
+      warned++;
+    }
+  }
 
   for (int i = 0; i < piplelines.size(); i++) {
     pipleLineFactory->garbage(piplelines[i]);
