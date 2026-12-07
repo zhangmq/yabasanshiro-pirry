@@ -264,6 +264,11 @@ protected:
   VkDeviceMemory writeDeviceImageMemory = VK_NULL_HANDLE;
   VkImage writeImage = VK_NULL_HANDLE;
   VkDeviceMemory writeImageMemory = VK_NULL_HANDLE;
+  /* The host writes writeImage through mapped memory and the copy that follows
+     uses it as a transfer source; the layout it is actually in has to be
+     tracked so the barrier on it does not lie (UNDEFINED while it still has
+     never been submitted, TRANSFER_SRC_OPTIMAL afterwards). */
+  VkImageLayout writeImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   int writeWidth = -1;
   int writeHeight = -1;
 

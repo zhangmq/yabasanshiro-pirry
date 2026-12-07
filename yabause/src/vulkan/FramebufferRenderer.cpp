@@ -166,6 +166,11 @@ FramebufferRenderer::FramebufferRenderer(VIDVulkan * vulkan) {
 
   memset(&ubo, 0, sizeof(ubo));
 
+  /* The fragment shaders this module is paired with (the VDP2 CRAM prelude and
+     the shadow shader) take a vec2 texture coordinate, and every full-screen
+     quad only carries a 2D address, so the varying is a vec2 here as well.
+     Sending a vec4 to a vec2 input needs the maintenance4 feature and fails
+     pipeline creation on a device that does not enable it. */
   vertexShaderName = R"S(
     layout(binding = 0) uniform vdp2regs { 
      mat4 u_mvpMatrix;   
@@ -186,10 +191,10 @@ FramebufferRenderer::FramebufferRenderer(VIDVulkan * vulkan) {
     layout(location = 1) in vec4 inColor;
     layout(location = 2) in vec4 a_texcoord;
 
-    layout (location = 0) out vec4 v_texcoord;
+    layout (location = 0) out vec2 v_texcoord;
 
     void main() {
-        v_texcoord  = a_texcoord;
+        v_texcoord  = a_texcoord.xy;
         gl_Position = ubo.u_mvpMatrix * a_position;
 
     }

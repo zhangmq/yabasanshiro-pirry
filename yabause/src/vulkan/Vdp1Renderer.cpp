@@ -293,6 +293,44 @@ void Vdp1Renderer::prepareOffscreen() {
   VK_CHECK_RESULT(vkCreateImageView(device, &colorImageView, nullptr, &offscreenPass.color[1].view));
 
 
+  /* Put both colour attachments into the layout the pass expects to find them
+     in (see the attachment descriptions below).  Every later user of the image
+     either runs inside the pass or borrows it for a blit and returns it to
+     SHADER_READ_ONLY_OPTIMAL before its submission ends, so this is the only
+     one-time transition needed. */
+  {
+    VkCommandBufferAllocateInfo allocInfo = vks::initializers::commandBufferAllocateInfo(
+      _command_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1);
+    VkCommandBuffer cmd;
+    VK_CHECK_RESULT(vkAllocateCommandBuffers(device, &allocInfo, &cmd));
+    VkCommandBufferBeginInfo beginInfo = vks::initializers::commandBufferBeginInfo();
+    VK_CHECK_RESULT(vkBeginCommandBuffer(cmd, &beginInfo));
+    for (int i = 0; i < 2; i++) {
+      vks::tools::insertImageMemoryBarrier(
+        cmd,
+        offscreenPass.color[i].image,
+        0,
+        VK_ACCESS_SHADER_READ_BIT,
+        VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
+    }
+    VK_CHECK_RESULT(vkEndCommandBuffer(cmd));
+    VkSubmitInfo submitInfo = vks::initializers::submitInfo();
+    submitInfo.commandBufferCount = 1;
+    submitInfo.pCommandBuffers = &cmd;
+    VkFenceCreateInfo fenceInfo = vks::initializers::fenceCreateInfo(VK_FLAGS_NONE);
+    VkFence fence;
+    VK_CHECK_RESULT(vkCreateFence(device, &fenceInfo, nullptr, &fence));
+    VK_CHECK_RESULT(yabLibretroVkQueueSubmit(vulkan->getVulkanQueue(), 1, &submitInfo, fence));
+    VK_CHECK_RESULT(vkWaitForFences(device, 1, &fence, VK_TRUE, DEFAULT_FENCE_TIMEOUT));
+    vkDestroyFence(device, fence, nullptr);
+    vkFreeCommandBuffers(device, _command_pool, 1, &cmd);
+  }
+
+
   // Create sampler to sample from the attachment in the fragment shader
   VkSamplerCreateInfo samplerInfo = vks::initializers::samplerCreateInfo();
   samplerInfo.magFilter = VK_FILTER_NEAREST;
@@ -342,20 +380,34 @@ void Vdp1Renderer::prepareOffscreen() {
 
     std::array<VkAttachmentDescription, 2> attchmentDescriptions = {};
     // Color attachment
+    /* loadOp=LOAD is what carries VDP1's colour across fields, so the layout
+       this pass starts in has to be the one it leaves behind: the previous
+       instance ends in finalLayout=SHADER_READ_ONLY_OPTIMAL.  Declaring
+       UNDEFINED here (the old code) said "contents are undefined", which is a
+       validation error together with LOAD and, on a tiled driver, an
+       invitation to discard the previous field.  The images are put into that
+       layout once, right after they are created. */
     attchmentDescriptions[0].format = FB_COLOR_FORMAT;
     attchmentDescriptions[0].samples = VK_SAMPLE_COUNT_1_BIT;
     attchmentDescriptions[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     attchmentDescriptions[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     attchmentDescriptions[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     attchmentDescriptions[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    attchmentDescriptions[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attchmentDescriptions[0].initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     attchmentDescriptions[0].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     // Depth attachment
+    /* The stencil buffer holds VDP1's clip mask: 0 outside the system clip, 1
+       inside it and 2 inside the user clip.  The two clip quads only rewrite
+       their own rectangles, so anything else has to start at 0 every field --
+       the GL renderer clears stencil every frame for the same reason.  LOAD
+       from UNDEFINED was both a validation error and driver-dependent (some
+       drivers zero the attachment, some keep the previous field's mask).  The
+       clear value is {1.0f, 0} in both places that begin this pass. */
     attchmentDescriptions[1].format = fbDepthFormat;
     attchmentDescriptions[1].samples = VK_SAMPLE_COUNT_1_BIT;
     attchmentDescriptions[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     attchmentDescriptions[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    attchmentDescriptions[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    attchmentDescriptions[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     attchmentDescriptions[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
     attchmentDescriptions[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     attchmentDescriptions[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -778,8 +830,14 @@ void Vdp1Renderer::drawEnd(void) {
 
   VkCommandBuffer cb = getNextCommandBuffer();
 
-  //if(piplelines.size() != 0)
-  //  blitCpuWrittenFramebuffer(fi);
+  /* The CPU-written frame buffer is uploaded with its own submission, so it has
+     to run before this record starts using the colour attachment as a render
+     target: the old call sat inside the render pass and had that submission
+     move the attachment to TRANSFER_DST_OPTIMAL while the pass was drawing into
+     it (the pass assumes GENERAL).  The blit only writes colour, which the
+     system/user clip pipelines never touch, so doing it before them is the same
+     order the old loop produced. */
+  blitCpuWrittenFramebuffer(drawframe);
 
   VkCommandBufferBeginInfo cmdBufInfo = vks::initializers::commandBufferBeginInfo();
   vkBeginCommandBuffer(cb, &cmdBufInfo);
@@ -803,11 +861,6 @@ void Vdp1Renderer::drawEnd(void) {
   for (uint32_t i = 0; i < piplelines.size(); i++) {
 
     if (piplelines[i]->vertexSize > 0) {
-
-      if (piplelines[i]->prgid != PG_VDP1_SYSTEM_CLIP && piplelines[i]->prgid != PG_VDP1_USER_CLIP) {
-        blitCpuWrittenFramebuffer(drawframe);
-      }
-
 
       piplelines[i]->updateDescriptorSets();
 
@@ -4191,15 +4244,18 @@ void Vdp1Renderer::readFrameBuffer(u32 type, u32 addr, void * out) {
       VK_PIPELINE_STAGE_TRANSFER_BIT,
       VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
 
-    // Transition swapchain image from present to transfer source layout
+    /* The colour attachment rests in SHADER_READ_ONLY_OPTIMAL (that is the
+       offscreen pass's finalLayout).  Take it for a transfer read and give it
+       back further down: the next render pass declares that same layout as its
+       initialLayout. */
     vks::tools::insertImageMemoryBarrier(
       cmdBuffer,
       srcImage,
-      VK_ACCESS_MEMORY_READ_BIT,
+      VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
       VK_ACCESS_TRANSFER_READ_BIT,
-      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-      VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
       VK_PIPELINE_STAGE_TRANSFER_BIT,
       VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
 
@@ -4237,13 +4293,13 @@ void Vdp1Renderer::readFrameBuffer(u32 type, u32 addr, void * out) {
       VK_PIPELINE_STAGE_TRANSFER_BIT,
       VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
 
-    // Transition swapchain image from present to transfer source layout
+    // The blit left dstDeviceImage in TRANSFER_DST_OPTIMAL; the copy below reads it.
     vks::tools::insertImageMemoryBarrier(
       cmdBuffer,
       dstDeviceImage,
-      VK_ACCESS_MEMORY_READ_BIT,
+      VK_ACCESS_TRANSFER_WRITE_BIT,
       VK_ACCESS_TRANSFER_READ_BIT,
-      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
       VK_PIPELINE_STAGE_TRANSFER_BIT,
       VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -4266,6 +4322,18 @@ void Vdp1Renderer::readFrameBuffer(u32 type, u32 addr, void * out) {
       dstImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
       1,
       &imageCopyRegion);
+
+    // Give the colour attachment back in the layout the offscreen pass begins in.
+    vks::tools::insertImageMemoryBarrier(
+      cmdBuffer,
+      srcImage,
+      VK_ACCESS_TRANSFER_READ_BIT,
+      VK_ACCESS_SHADER_READ_BIT,
+      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+      VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
 
     VK_CHECK_RESULT(vkEndCommandBuffer(cmdBuffer));
 
@@ -4446,6 +4514,7 @@ void Vdp1Renderer::blitCpuWrittenFramebuffer(int target) {
       memAllocInfo.memoryTypeIndex = vulkan->findMemoryType(memRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
       VK_CHECK_RESULT(vkAllocateMemory(device, &memAllocInfo, nullptr, &writeImageMemory));
       VK_CHECK_RESULT(vkBindImageMemory(device, writeImage, writeImageMemory, 0));
+      writeImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
   }
 
@@ -4480,28 +4549,32 @@ void Vdp1Renderer::blitCpuWrittenFramebuffer(int target) {
   VkCommandBufferBeginInfo cmdBufInfo = vks::initializers::commandBufferBeginInfo();
   VK_CHECK_RESULT(vkBeginCommandBuffer(cmdBuffer, &cmdBufInfo));
 
-  // Transition destination image to transfer destination layout
+  /* The colour attachment rests in SHADER_READ_ONLY_OPTIMAL (the offscreen
+     pass's finalLayout); the blit writes it and the barrier further down puts
+     it back, because the next render pass begins in that layout. */
   vks::tools::insertImageMemoryBarrier(
     cmdBuffer,
     dstImage,
-    0,
+    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
     VK_ACCESS_TRANSFER_WRITE_BIT,
-    VK_IMAGE_LAYOUT_UNDEFINED,
+    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-    VK_PIPELINE_STAGE_TRANSFER_BIT,
+    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
     VK_PIPELINE_STAGE_TRANSFER_BIT,
     VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
 
 
-  // Transition swapchain image from present to transfer source layout
+  /* writeImage is host-written; the host write has to be made visible to the
+     transfer read, and the layout used here is whatever the previous
+     submission left it in. */
   vks::tools::insertImageMemoryBarrier(
     cmdBuffer,
     writeImage,
-    VK_ACCESS_MEMORY_READ_BIT,
+    VK_ACCESS_HOST_WRITE_BIT,
     VK_ACCESS_TRANSFER_READ_BIT,
-    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+    writeImageLayout,
     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-    VK_PIPELINE_STAGE_TRANSFER_BIT,
+    VK_PIPELINE_STAGE_HOST_BIT,
     VK_PIPELINE_STAGE_TRANSFER_BIT,
     VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
 
@@ -4537,6 +4610,18 @@ void Vdp1Renderer::blitCpuWrittenFramebuffer(int target) {
     &imageBlitRegion,
     VK_FILTER_NEAREST);
 
+  // Give the colour attachment back in the layout the offscreen pass begins in.
+  vks::tools::insertImageMemoryBarrier(
+    cmdBuffer,
+    dstImage,
+    VK_ACCESS_TRANSFER_WRITE_BIT,
+    VK_ACCESS_SHADER_READ_BIT,
+    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    VK_PIPELINE_STAGE_TRANSFER_BIT,
+    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+    VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
+
   VK_CHECK_RESULT(vkEndCommandBuffer(cmdBuffer));
 
   VkSubmitInfo submitInfo = vks::initializers::submitInfo();
@@ -4552,6 +4637,8 @@ void Vdp1Renderer::blitCpuWrittenFramebuffer(int target) {
   VK_CHECK_RESULT(vkWaitForFences(device, 1, &fence, VK_TRUE, DEFAULT_FENCE_TIMEOUT));
   vkDestroyFence(device, fence, nullptr);
   vkFreeCommandBuffers(device, _command_pool, 1, &cmdBuffer);
+
+  writeImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 
 }
 
