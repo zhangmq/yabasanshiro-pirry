@@ -26,6 +26,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 extern "C" {
 #include "vidshared.h"
 #include "debug.h"
+#include "vdp1.h"
 #include "vdp2.h"
 #include "yabause.h"
 #include "ygl.h"
@@ -229,6 +230,26 @@ void FramebufferRenderer::setup() {
 }
 
 void FramebufferRenderer::onStartFrame(Vdp2 * fixVdp2Regs, VkCommandBuffer commandBuffer) {
+  /* Per-field register dump for the interlace work: BKTAU bit15 is the per-line
+     background colour table, LNCLEN the line colour table, TVMD bits 4-5 the
+     vertical resolution mode (3 = the case the height switch clamps to 256) and
+     bits 6-7 the interlace mode; VDP1's FBCR bit3 selects the double-interlace
+     field.  Off unless YAB_VK_REGS=1. */
+  {
+    static int regs_probe = -1;
+    if (regs_probe < 0) {
+      const char *e = getenv("YAB_VK_REGS");
+      regs_probe = (e != NULL && e[0] == '1') ? 1 : 0;
+    }
+    if (regs_probe) {
+      static unsigned long long n = 0;
+      u16 tvmd = fixVdp2Regs->TVMD;
+      LOGI("vkr: regs n=%llu TVMD=%04x vres=%u il=%u BKTAU=%04x BKTAL=%04x LNCLEN=%04x FBCR=%04x",
+           ++n, tvmd, (unsigned)((tvmd >> 4) & 3), (unsigned)((tvmd >> 6) & 3),
+           fixVdp2Regs->BKTAU, fixVdp2Regs->BKTAL, fixVdp2Regs->LNCLEN,
+           (unsigned)Vdp1Regs->FBCR);
+    }
+  }
   renderCount = 0;
   updateVdp2Reg(fixVdp2Regs);
   if (lineTexture != VK_NULL_HANDLE) {

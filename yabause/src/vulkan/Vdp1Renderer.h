@@ -55,9 +55,21 @@ class Vdp1Renderer {
   };
   struct OffscreenPass {
     int32_t width, height;
+    /* Two variants of the same pass, differing only in the colour load op:
+       renderPass loads what the slot holds (used for the field whose CPU-written
+       frame buffer was blitted into it), renderPassClear starts every other
+       field from transparent black.  Letting the slot carry over from one field
+       to the next left VDP1 trails on screen (a Sonic Jam demo kept its
+       "ZONE 1 / ACT 1" card and a trail behind every moving sprite); the GL
+       output, which is what the front end and the other backends are compared
+       against, shows neither.  The attachments, their formats, the subpass
+       layouts and the clear values are identical, so one set of pipelines
+       serves both. */
     VkFramebuffer frameBuffer[2];
+    VkFramebuffer frameBufferClear[2];
     FrameBufferAttachment color[2], depth;
     VkRenderPass renderPass;
+    VkRenderPass renderPassClear;
     VkSampler sampler;
     VkDescriptorImageInfo descriptor;
   } offscreenPass;
@@ -164,6 +176,14 @@ protected:
   VkDeviceMemory _uniformBufferMemory;
 
   vector<VdpPipeline*> piplelines;
+
+  /* Set by erase() during the field's command list and consumed by drawEnd(),
+     which draws the erase quad inside the sprite pass (see erase()). */
+  bool erasePending = false;
+
+  /* Slot the CPU-written frame buffer was blitted into during this field, or -1.
+     drawEnd() skips the per-field clear when it is the slot being drawn. */
+  int cpuBlitTarget = -1;
 
   void createCommandPool();
   VkCommandPool _command_pool = VK_NULL_HANDLE;

@@ -149,6 +149,10 @@ Vdp1Renderer::~Vdp1Renderer() {
   vkDestroyImageView(device, offscreenPass.depth.view, nullptr);
   vkDestroyFramebuffer(device, offscreenPass.frameBuffer[0], nullptr);
   vkDestroyFramebuffer(device, offscreenPass.frameBuffer[1], nullptr);
+  vkDestroyFramebuffer(device, offscreenPass.frameBufferClear[0], nullptr);
+  vkDestroyFramebuffer(device, offscreenPass.frameBufferClear[1], nullptr);
+  vkDestroyRenderPass(device, offscreenPass.renderPass, nullptr);
+  vkDestroyRenderPass(device, offscreenPass.renderPassClear, nullptr);
 
   if (dstImage != VK_NULL_HANDLE) { vkDestroyImage(device, dstImage, nullptr); }
   if (dstImageMemory != VK_NULL_HANDLE) { vkFreeMemory(device, dstImageMemory, nullptr); }
@@ -215,6 +219,8 @@ void Vdp1Renderer::changeResolution(int width, int height) {
   vkDestroyImageView(device, offscreenPass.depth.view, nullptr);
   vkDestroyFramebuffer(device, offscreenPass.frameBuffer[0], nullptr);
   vkDestroyFramebuffer(device, offscreenPass.frameBuffer[1], nullptr);
+  vkDestroyFramebuffer(device, offscreenPass.frameBufferClear[0], nullptr);
+  vkDestroyFramebuffer(device, offscreenPass.frameBufferClear[1], nullptr);
 
   prepareOffscreen();
 }
@@ -244,7 +250,8 @@ void Vdp1Renderer::prepareOffscreen() {
   image.samples = VK_SAMPLE_COUNT_1_BIT;
   image.tiling = VK_IMAGE_TILING_OPTIMAL;
   // We will sample directly from the color attachment
-  image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
   VkMemoryAllocateInfo memAlloc = vks::initializers::memoryAllocateInfo();
   VkMemoryRequirements memReqs;
@@ -380,13 +387,16 @@ void Vdp1Renderer::prepareOffscreen() {
 
     std::array<VkAttachmentDescription, 2> attchmentDescriptions = {};
     // Color attachment
-    /* loadOp=LOAD is what carries VDP1's colour across fields, so the layout
-       this pass starts in has to be the one it leaves behind: the previous
-       instance ends in finalLayout=SHADER_READ_ONLY_OPTIMAL.  Declaring
-       UNDEFINED here (the old code) said "contents are undefined", which is a
-       validation error together with LOAD and, on a tiled driver, an
-       invitation to discard the previous field.  The images are put into that
-       layout once, right after they are created. */
+    /* renderPass loads the colour the slot already holds, which is what the
+       CPU-written frame buffer path needs: blitCpuWrittenFramebuffer() copies
+       this field's image into the slot before the pass starts.  Every other
+       field uses renderPassClear below, so the two passes have to agree on the
+       layout this pass starts and ends in: the previous instance leaves the
+       image in finalLayout=SHADER_READ_ONLY_OPTIMAL, and that is also where the
+       blit returns it.  Declaring UNDEFINED (the old code) said "contents are
+       undefined", which is a validation error together with LOAD and, on a
+       tiled driver, an invitation to discard the previous field.  The images
+       are put into that layout once, right after they are created. */
     attchmentDescriptions[0].format = FB_COLOR_FORMAT;
     attchmentDescriptions[0].samples = VK_SAMPLE_COUNT_1_BIT;
     attchmentDescriptions[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -466,6 +476,17 @@ void Vdp1Renderer::prepareOffscreen() {
     renderPassInfo.pDependencies = dependencies.data();
 
     VK_CHECK_RESULT(vkCreateRenderPass(device, &renderPassInfo, nullptr, &offscreenPass.renderPass));
+
+    /* Same pass with the colour cleared instead of loaded.  The clear is left to
+       the pass, not to a vkCmdClearColorImage recorded before it: a clear outside
+       the pass is only ordered by its own barrier, and one that waits at
+       TOP_OF_PIPE does not wait for the previous field's fragment shader reads
+       of the same image (VDP2 samples one slot while VDP1 redraws the other), so
+       the clear and the sampling could overlap -- visible as a torn scene change.
+       As a load op the clear runs in COLOR_ATTACHMENT_OUTPUT and is covered by
+       the pass's external dependency below. */
+    attchmentDescriptions[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    VK_CHECK_RESULT(vkCreateRenderPass(device, &renderPassInfo, nullptr, &offscreenPass.renderPassClear));
     LOG_INFO("vkr: VDP1 offscreen render pass created (%ux%u)", offscreenPass.width, offscreenPass.height);
   }
 
@@ -495,6 +516,17 @@ void Vdp1Renderer::prepareOffscreen() {
   fbufCreateInfo.height = offscreenPass.height;
   fbufCreateInfo.layers = 1;
   VK_CHECK_RESULT(vkCreateFramebuffer(device, &fbufCreateInfo, nullptr, &offscreenPass.frameBuffer[1]));
+
+  /* A framebuffer is bound to one render pass, so the clear variant needs its
+     own pair over the same two colour images and the same stencil image. */
+  attachments[0] = offscreenPass.color[0].view;
+  attachments[1] = offscreenPass.depth.view;
+  fbufCreateInfo.renderPass = offscreenPass.renderPassClear;
+  VK_CHECK_RESULT(vkCreateFramebuffer(device, &fbufCreateInfo, nullptr, &offscreenPass.frameBufferClear[0]));
+
+  attachments[0] = offscreenPass.color[1].view;
+  attachments[1] = offscreenPass.depth.view;
+  VK_CHECK_RESULT(vkCreateFramebuffer(device, &fbufCreateInfo, nullptr, &offscreenPass.frameBufferClear[1]));
 
   VkSemaphoreCreateInfo semaphore_create_info{};
   semaphore_create_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
@@ -594,6 +626,9 @@ void Vdp1Renderer::drawStart(void) {
   }
 
   msbShadowCount[drawframe] = 0;
+
+  erasePending = false;
+  cpuBlitTarget = -1;
 
   YglSprite sprite;
   piplelines.clear();
@@ -713,62 +748,11 @@ void Vdp1Renderer::erase() {
     vkUpdateDescriptorSets(device, static_cast<uint32_t>(descriptorWrites.size()), descriptorWrites.data(), 0, nullptr);
   */
 
-  VkClearValue clearValues[2];
-  clearValues[0].color = { { 0.0f, 0.0f, 0.0f, 0.0f } };
-  clearValues[1].depthStencil = { 1.0f, 0 };
-
-  VkRenderPassBeginInfo renderPassBeginInfo = vks::initializers::renderPassBeginInfo();
-  renderPassBeginInfo.renderPass = offscreenPass.renderPass;
-  renderPassBeginInfo.framebuffer = offscreenPass.frameBuffer[readframe];
-  renderPassBeginInfo.renderArea.extent.width = offscreenPass.width;
-  renderPassBeginInfo.renderArea.extent.height = offscreenPass.height;
-  renderPassBeginInfo.clearValueCount = 2;
-  renderPassBeginInfo.pClearValues = clearValues;
-
-  VkCommandBuffer cb = getNextCommandBuffer();
-
-  VkCommandBufferBeginInfo cmdBufInfo = vks::initializers::commandBufferBeginInfo();
-  //vkQueueWaitIdle(vulkan->getVulkanQueue());
-  vkBeginCommandBuffer(cb, &cmdBufInfo);
-  vkCmdBeginRenderPass(cb, &renderPassBeginInfo, VK_SUBPASS_CONTENTS_INLINE);
-
-  VkViewport viewport = vks::initializers::viewport((float)offscreenPass.width, (float)offscreenPass.height, 0.0f, 1.0f);
-  vkCmdSetViewport(cb, 0, 1, &viewport);
-
-  VkRect2D scissor = vks::initializers::rect2D(offscreenPass.width, offscreenPass.height, 0, 0);
-  vkCmdSetScissor(cb, 0, 1, &scissor);
-
-  vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
-    _pipelineLayout, 0, 1, &_descriptorSet, 0, nullptr);
-
-  vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, _graphicsPipeline);
-
-  VkBuffer vertexBuffers[] = { _vertexBuffer };
-  VkDeviceSize offsets[] = { 0 };
-
-  vkCmdBindVertexBuffers(cb,
-    0, 1, vertexBuffers, offsets);
-
-  vkCmdBindIndexBuffer(cb,
-    _indexBuffer,
-    0, VK_INDEX_TYPE_UINT16);
-
-  vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
-
-  vkCmdEndRenderPass(cb);
-  vkEndCommandBuffer(cb);
-
-  VkSubmitInfo submit_info{};
-  submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-  submit_info.waitSemaphoreCount = 0;
-  submit_info.pWaitSemaphores = nullptr;
-  submit_info.pWaitDstStageMask = nullptr;
-  submit_info.pWaitDstStageMask = nullptr;
-  submit_info.commandBufferCount = 1;
-  submit_info.pCommandBuffers = &cb;
-  yabLibretroVkQueueSubmit(vulkan->getVulkanQueue(), 1, &submit_info, VK_NULL_HANDLE);
-  //vkQueueWaitIdle(vulkan->getVulkanQueue());
-  //vkDeviceWaitIdle(device);
+  /* The command is drawn as the first thing in drawEnd()'s pass instead of
+     getting a pass of its own: the offscreen pass is shared with the sprites,
+     so a separate submission would have to run on a different frame slot and
+     could not compose with them.  See the erase draw in drawEnd(). */
+  erasePending = true;
 }
 
 void Vdp1Renderer::change() {
@@ -786,7 +770,9 @@ void Vdp1Renderer::drawEnd(void) {
 
   if (currentPipeLine == nullptr) {
     int fi = drawframe;
-    return;
+    if (!erasePending) {
+      return;
+    }
   }
 
   vdp1Ubo ubo = {};
@@ -804,7 +790,9 @@ void Vdp1Renderer::drawEnd(void) {
   memcpy(data, &ubo, sizeof(vdp1Ubo));
   vkUnmapMemory(device, _uniformBufferMemory);
 
-  piplelines.push_back(currentPipeLine);
+  if (currentPipeLine != nullptr) {
+    piplelines.push_back(currentPipeLine);
+  }
   for (int i = 0; i < piplelines.size(); i++) {
     piplelines[i]->moveToVertexBuffer(piplelines[i]->vertices, piplelines[i]->indices);
     piplelines[i]->setUBO(&ubo, sizeof(vdp1Ubo));
@@ -816,13 +804,32 @@ void Vdp1Renderer::drawEnd(void) {
     vm->flush(commandBuffer);
   });
 
+  /* The CPU-written frame buffer is uploaded with its own submission, so it has
+     to run before this record starts using the colour attachment as a render
+     target: the old call sat inside the render pass and had that submission
+     move the attachment to TRANSFER_DST_OPTIMAL while the pass was drawing into
+     it (the pass assumes GENERAL).  The blit only writes colour, which the
+     system/user clip pipelines never touch, so doing it before them is the same
+     order the old loop produced.  It also has to run before the pass variant is
+     chosen below, because it is what decides whether this field starts from the
+     slot's content or from a cleared one. */
+  blitCpuWrittenFramebuffer(drawframe);
+
   VkClearValue clearValues[2];
   clearValues[0].color = { { 0.0f, 0.0f, 0.0f, 0.0f } };
   clearValues[1].depthStencil = { 1.0f, 0 };
 
   VkRenderPassBeginInfo renderPassBeginInfo = vks::initializers::renderPassBeginInfo();
-  renderPassBeginInfo.renderPass = offscreenPass.renderPass;
-  renderPassBeginInfo.framebuffer = offscreenPass.frameBuffer[drawframe];
+  /* VDP1's frame buffer does not carry over from one field to the next here.
+     renderPassClear does that as its colour load op; see the pass comment in
+     prepareOffscreen().  The one exception is the game's own CPU-written frame
+     buffer, which blitCpuWrittenFramebuffer() just copied into this slot -- that
+     is this field's content already, so the slot is loaded instead. */
+  const bool keepColor = (cpuBlitTarget == drawframe);
+  renderPassBeginInfo.renderPass =
+    keepColor ? offscreenPass.renderPass : offscreenPass.renderPassClear;
+  renderPassBeginInfo.framebuffer =
+    keepColor ? offscreenPass.frameBuffer[drawframe] : offscreenPass.frameBufferClear[drawframe];
   renderPassBeginInfo.renderArea.extent.width = offscreenPass.width;
   renderPassBeginInfo.renderArea.extent.height = offscreenPass.height;
   renderPassBeginInfo.clearValueCount = 2;
@@ -830,14 +837,14 @@ void Vdp1Renderer::drawEnd(void) {
 
   VkCommandBuffer cb = getNextCommandBuffer();
 
-  /* The CPU-written frame buffer is uploaded with its own submission, so it has
-     to run before this record starts using the colour attachment as a render
-     target: the old call sat inside the render pass and had that submission
-     move the attachment to TRANSFER_DST_OPTIMAL while the pass was drawing into
-     it (the pass assumes GENERAL).  The blit only writes colour, which the
-     system/user clip pipelines never touch, so doing it before them is the same
-     order the old loop produced. */
-  blitCpuWrittenFramebuffer(drawframe);
+  {
+    const char *e = getenv("YAB_VK_SLOTS");
+    if (e != NULL && e[0] == '1') {
+      static unsigned long long n = 0;
+      LOGI("vkr: draw n=%llu draw=%d read=%d pipes=%d blit=%d",
+           ++n, drawframe, readframe, (int)piplelines.size(), cpuBlitTarget);
+    }
+  }
 
   VkCommandBufferBeginInfo cmdBufInfo = vks::initializers::commandBufferBeginInfo();
   vkBeginCommandBuffer(cb, &cmdBufInfo);
@@ -851,6 +858,22 @@ void Vdp1Renderer::drawEnd(void) {
 
   VkRect2D scissor = vks::initializers::rect2D(offscreenPass.width, offscreenPass.height, 0, 0);
   vkCmdSetScissor(cb, 0, 1, &scissor);
+
+  /* VDP1 erase command: a full-screen quad in the erase colour, drawn before the
+     sprites of this field (it comes first in the command list in practice).  The
+     pass starts from a cleared attachment, so the erase colour has to be put down
+     here instead of relying on content from the previous field. */
+  if (erasePending) {
+    VkBuffer eraseBuffers[] = { _vertexBuffer };
+    VkDeviceSize eraseOffset = 0;
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+      _pipelineLayout, 0, 1, &_descriptorSet, 0, nullptr);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, _graphicsPipeline);
+    vkCmdBindVertexBuffers(cb, 0, 1, eraseBuffers, &eraseOffset);
+    vkCmdBindIndexBuffer(cb, _indexBuffer, 0, VK_INDEX_TYPE_UINT16);
+    vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+    erasePending = false;
+  }
 
   VkDeviceSize offsets[1] = { 0 };
 
@@ -4431,6 +4454,7 @@ void Vdp1Renderer::blitCpuWrittenFramebuffer(int target) {
   if (cpuFramebufferWriteCount[target] == 0) return;
 
   cpuFramebufferWriteCount[target] = 0;
+  cpuBlitTarget = target;
   //cpuFramebufferWriteCount[1] = 0;
 
 
