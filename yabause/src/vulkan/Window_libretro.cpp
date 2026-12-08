@@ -315,6 +315,52 @@ bool create_slot(uint32_t i, VkRenderPass pass)
 
 } /* namespace */
 
+/* What this core needs from the front end's instance.
+
+   libretro_vulkan.h: "a core version of 1.1 should be requested. Features beyond
+   that can be requested with extensions. Vulkan 1.0 is only appropriate for
+   legacy cores".  The shaders are built for Vulkan 1.1 / SPIR-V 1.3 (see
+   VkShaderCompileShaderc.cpp), and a module whose SPIR-V version is newer than
+   the instance makes vkCreateShaderModule invalid
+   (VUID-VkShaderModuleCreateInfo-pCode-08737), so the core has to say what it
+   needs instead of relying on the front end's default.  RetroArch upgrades its
+   default to 1.1 on its own; a front end that honours this callback will do the
+   same, and one that clamps us to 1.0 is a front end this renderer cannot run
+   on.
+
+   Registered through RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE
+   before SET_HW_RENDER: the front end creates the instance at SET_HW_RENDER
+   time, so the application info has to be there first.  interface_version is 1
+   on purpose -- v2 would also require create_device, and this core takes the
+   front end's device (see yabLibretroVkSetInterface). */
+namespace {
+const VkApplicationInfo * negotiationApplicationInfo()
+{
+   static const VkApplicationInfo info = {
+      VK_STRUCTURE_TYPE_APPLICATION_INFO,   /* sType */
+      nullptr,                              /* pNext */
+      "YabaSanshiro",                       /* pApplicationName */
+      1,                                    /* applicationVersion */
+      "YabaSanshiro libretro Vulkan",       /* pEngineName */
+      1,                                    /* engineVersion */
+      VK_API_VERSION_1_1                    /* apiVersion */
+   };
+   return &info;
+}
+
+static const retro_hw_render_context_negotiation_interface_vulkan g_negotiation = {
+   RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN,
+   1,                          /* interface_version: v1, get_application_info only */
+   negotiationApplicationInfo, /* get_application_info */
+   nullptr                     /* create_device (front end's) */
+};
+} /* namespace */
+
+extern "C" const void * yabLibretroVkNegotiationInterface(void)
+{
+   return &g_negotiation;
+}
+
 /* Called by libretro.c once RETRO_HW_RENDER has been negotiated.
    The front end owns the instance and the device, and libretro_vulkan.h hands
    out the two callbacks that resolve entry points ("Allows a core to fetch all

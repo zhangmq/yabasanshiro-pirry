@@ -129,7 +129,8 @@ int main(int argc, char ** argv) {
     shaderc::CompileOptions options;
     options.SetOptimizationLevel(shaderc_optimization_level_performance);
     options.SetTargetEnvironment(shaderc_target_env_vulkan,
-                                 shaderc_env_version_vulkan_1_0);
+                                 shaderc_env_version_vulkan_1_1);
+    options.SetTargetSpirv(shaderc_spirv_version_1_3);
 
     shaderc::SpvCompilationResult result = compiler.CompileGlslToSpv(
         text.data(), text.size(), (shaderc_shader_kind)stage, path.c_str(),

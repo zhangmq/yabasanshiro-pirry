@@ -3057,6 +3057,20 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
       if (environ_cb != NULL)
          environ_cb(RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, &pref);
       if (pref == RETRO_HW_CONTEXT_VULKAN) {
+         /* Tell the front end which instance version the shaders need before it
+            creates the instance, and before SET_HW_RENDER asks for the context.
+            The callbacks live in the Vulkan window TU because they need Vulkan
+            types; this file only passes the block through. */
+         {
+            extern const void * yabLibretroVkNegotiationInterface(void);
+            const void *neg = yabLibretroVkNegotiationInterface();
+            if (environ_cb != NULL && neg != NULL) {
+               if (!environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE,
+                               (void *)neg))
+                  LOG_INFO("engine: front end has no Vulkan context negotiation; "
+                           "asking for Vulkan 1.1 through SET_HW_RENDER anyway");
+            }
+         }
          memset(&hw, 0, sizeof(hw));
          hw.context_type    = RETRO_HW_CONTEXT_VULKAN;
          hw.version_major   = 1;

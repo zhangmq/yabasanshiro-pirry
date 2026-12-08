@@ -34,9 +34,15 @@ int VkShaderCompileToSpirv(int stage, const std::string & text, const char * nam
 #ifdef HAVE_VULKAN
 /* SPIR-V for Vulkan from sources that say "#version 310 es": without a target
    environment glslang parses them with profile "none" and rejects the ES
-   built-ins ("'double' : not supported with this profile: none"). */
+   built-ins ("'double' : not supported with this profile: none").
+   Vulkan 1.1 / SPIR-V 1.3 is what libretro_vulkan.h asks a core to request
+   ("a core version of 1.1 should be requested"; 1.0 is for legacy cores), and
+   the core registers that request in the context negotiation interface
+   (Window_libretro.cpp).  The prebuilt table is generated with the same
+   targets, so a module from the table and one compiled here stay identical. */
 options.SetTargetEnvironment(shaderc_target_env_vulkan,
-                               shaderc_env_version_vulkan_1_0);
+                               shaderc_env_version_vulkan_1_1);
+options.SetTargetSpirv(shaderc_spirv_version_1_3);
 #endif
 
   SpvCompilationResult result = compiler.CompileGlslToSpv(
