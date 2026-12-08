@@ -288,6 +288,12 @@ void Ygl_DetectFbFetch(void)
        u_fbo and therefore see the state at batch start, so overlapping polygons
        of one batch read a stale background. With framebuffer fetch each fragment
        reads its own destination, which makes batching safe for these shaders. */
+#if defined(_OGLES3_)
+  /* The framebuffer-fetch fragment shaders exist only in their GLSL ES form.
+     A desktop GL context may advertise GL_EXT_shader_framebuffer_fetch too
+     (Mesa does), and selecting them there pairs a #version 300 es fragment with
+     the desktop #version 330 vertex shader: the program then fails to link.
+     Desktop builds keep the u_fbo fallback. */
   {
     /* Use ARM fetch when the GPU reports GL_ARM_shader_framebuffer_fetch,
            otherwise the u_fbo path is used. Saves a glMemoryBarrier + glFlush per
@@ -298,6 +304,7 @@ void Ygl_DetectFbFetch(void)
     else if (Ygl_HasExtension(ext, "GL_EXT_shader_framebuffer_fetch"))
       g_yglFbFetchMode = YGL_FBFETCH_EXT;
   }
+#endif
 }
 
 
@@ -3443,6 +3450,8 @@ int YglInitShader(int id, const GLchar * vertex[], const GLchar * frag[], int fc
     glGetProgramiv(_prgid[id], GL_LINK_STATUS, &linked);
     if (linked == GL_FALSE) {
        YGLLOG("Link error..\n");
+       YGLLOG("link failed id=%d v='%s' f='%s'\n", id,
+              vertex[0] ? vertex[0] : "", frag[0] ? frag[0] : "");
        Ygl_printProgramError(id,_prgid[id]);
        _prgid[id] = 0;
        return -1;
