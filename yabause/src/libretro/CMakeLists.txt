@@ -194,6 +194,7 @@ if(YAB_LIBRETRO_VULKAN)
       ${ENGINE_DIR}/vulkan/VdpPipeline.cpp
       ${ENGINE_DIR}/vulkan/VdpPipelineFactory.cpp
       ${ENGINE_DIR}/vulkan/VertexManager.cpp
+      ${ENGINE_DIR}/vulkan/VkShaderAot.cpp
       ${ENGINE_DIR}/vulkan/VIDVulkan.cpp
       ${ENGINE_DIR}/vulkan/VulkanScene.cpp
       ${ENGINE_DIR}/vulkan/VulkanTools.cpp

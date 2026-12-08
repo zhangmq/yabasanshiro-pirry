@@ -23,6 +23,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "TextureManager.h"
 #include "VertexManager.h"
 #include "VulkanTools.h"
+#include "VkShaderAot.h"
 #include "../libretro/log.h"
 
 #include "shaderc/shaderc.hpp"
@@ -44,6 +45,7 @@ const int VdpPipeline::bindIdWindow = 4;
 
 
 ShaderManager::~ShaderManager() {
+  VkShaderAotReport();
   const VkDevice device = vulkan->getDevice();
   for (auto &entry : shaders) {
     vkDestroyShaderModule(device, entry.second, nullptr);
@@ -70,10 +72,17 @@ VkShaderModule ShaderManager::getOrCompileShader(const string & code, int type) 
     if (it != shaders.end())
       return it->second;
 
-    const auto compile_started = std::chrono::steady_clock::now();
-    Compiler compiler;
-    CompileOptions options;
-    options.SetOptimizationLevel(shaderc_optimization_level_performance);
+    /* A prebuilt module for exactly this text and stage: shaderc is only a
+       fallback for shaders the table does not cover. */
+    const uint32_t * spirv = NULL;
+    uint32_t spirv_words = 0;
+    std::vector<uint32_t> data;
+
+    if (VkShaderAotFind(type, target.c_str(), target.size(), &spirv, &spirv_words) == 0) {
+      const auto compile_started = std::chrono::steady_clock::now();
+      Compiler compiler;
+      CompileOptions options;
+      options.SetOptimizationLevel(shaderc_optimization_level_performance);
 #ifdef HAVE_VULKAN
 /* SPIR-V for Vulkan from sources that say "#version 310 es": without a target
    environment glslang parses them with profile "none" and rejects the ES
@@ -82,29 +91,32 @@ options.SetTargetEnvironment(shaderc_target_env_vulkan,
                                shaderc_env_version_vulkan_1_0);
 #endif
 
-    //options.SetOptimizationLevel(shaderc_optimization_level_zero);
-    SpvCompilationResult result = compiler.CompileGlslToSpv(
-      target,
-      (shaderc_shader_kind)type,
-      "VdpPipeline",
-      options);
+      //options.SetOptimizationLevel(shaderc_optimization_level_zero);
+      SpvCompilationResult result = compiler.CompileGlslToSpv(
+        target,
+        (shaderc_shader_kind)type,
+        "VdpPipeline",
+        options);
 
-    LOGI("shader module #%d (stage %d, %u bytes, %lld ms)", ++compile_count, type,
-         (unsigned)target.size(),
-         (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
-             std::chrono::steady_clock::now() - compile_started).count());
-    LOGI("%s%d", "erros: ", (int)result.GetNumErrors());
-    if (result.GetNumErrors() != 0) {
-      LOGI("%s%s", "messages: ", result.GetErrorMessage().c_str());
-      cout << target;
-      throw std::runtime_error("failed to create shader module!");
+      LOGI("shader module #%d (stage %d, %u bytes, %lld ms)", ++compile_count, type,
+           (unsigned)target.size(),
+           (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - compile_started).count());
+      LOGI("%s%d", "erros: ", (int)result.GetNumErrors());
+      if (result.GetNumErrors() != 0) {
+        LOGI("%s%s", "messages: ", result.GetErrorMessage().c_str());
+        cout << target;
+        throw std::runtime_error("failed to create shader module!");
+      }
+      data.assign(result.cbegin(), result.cend());
+      spirv = data.data();
+      spirv_words = (uint32_t)data.size();
     }
-    std::vector<uint32_t> data = { result.cbegin(), result.cend() };
 
     VkShaderModuleCreateInfo createInfo = {};
     createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    createInfo.codeSize = data.size() * sizeof(uint32_t);
-    createInfo.pCode = data.data();
+    createInfo.codeSize = spirv_words * sizeof(uint32_t);
+    createInfo.pCode = spirv;
     VkShaderModule shaderModule;
     if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
       throw std::runtime_error("failed to create shader module!");

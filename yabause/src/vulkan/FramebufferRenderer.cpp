@@ -22,6 +22,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "FramebufferRenderer.h"
 #include "VIDVulkan.h"
 #include "VulkanTools.h"
+#include "VkShaderAot.h"
 
 extern "C" {
 #include "vidshared.h"
@@ -942,11 +943,21 @@ VkPipeline FramebufferRenderer::compileShader(const char * code, const char * na
   }
 
 
-  LOGI("%s%s", "compiling: ", name);
+  /* Prebuilt module for this exact text: the twelve line-blend variants below
+     are assembled and compiled on every start, which alone is ~2.5 s on a
+     low-end CPU.  The fallback keeps a shader that is not in the table
+     working, one compile, exactly as before. */
+  const uint32_t * spirv = NULL;
+  uint32_t spirv_words = 0;
+  std::vector<uint32_t> data;
 
-  Compiler compiler;
-  CompileOptions options;
-  options.SetOptimizationLevel(shaderc_optimization_level_performance);
+  if (VkShaderAotFind(shaderc_fragment_shader, target.c_str(), target.size(),
+                      &spirv, &spirv_words) == 0) {
+    LOGI("%s%s", "compiling: ", name);
+
+    Compiler compiler;
+    CompileOptions options;
+    options.SetOptimizationLevel(shaderc_optimization_level_performance);
 #ifdef HAVE_VULKAN
 /* SPIR-V for Vulkan from sources that say "#version 310 es": without a target
    environment glslang parses them with profile "none" and rejects the ES
@@ -955,24 +966,27 @@ options.SetTargetEnvironment(shaderc_target_env_vulkan,
                                shaderc_env_version_vulkan_1_0);
 #endif
 
-  //options.SetOptimizationLevel(shaderc_optimization_level_zero);
-  SpvCompilationResult result = compiler.CompileGlslToSpv(
-    target,
-    shaderc_fragment_shader,
-    name,
-    options);
+    //options.SetOptimizationLevel(shaderc_optimization_level_zero);
+    SpvCompilationResult result = compiler.CompileGlslToSpv(
+      target,
+      shaderc_fragment_shader,
+      name,
+      options);
 
-  LOGI("%s%d\n", " erros: ", (int)result.GetNumErrors());
-  if (result.GetNumErrors() != 0) {
-    LOGI("%s%s\n", "messages", result.GetErrorMessage().c_str());
-    throw std::runtime_error("failed to create shader module!");
+    LOGI("%s%d\n", " erros: ", (int)result.GetNumErrors());
+    if (result.GetNumErrors() != 0) {
+      LOGI("%s%s\n", "messages", result.GetErrorMessage().c_str());
+      throw std::runtime_error("failed to create shader module!");
+    }
+    data.assign(result.cbegin(), result.cend());
+    spirv = data.data();
+    spirv_words = (uint32_t)data.size();
   }
-  std::vector<uint32_t> data = { result.cbegin(), result.cend() };
 
   VkShaderModuleCreateInfo createInfo = {};
   createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-  createInfo.codeSize = data.size() * sizeof(uint32_t);
-  createInfo.pCode = data.data();
+  createInfo.codeSize = spirv_words * sizeof(uint32_t);
+  createInfo.pCode = spirv;
   VkShaderModule shaderModule;
   if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
     throw std::runtime_error("failed to create shader module!");
@@ -1189,24 +1203,35 @@ options.SetTargetEnvironment(shaderc_target_env_vulkan,
                                shaderc_env_version_vulkan_1_0);
 #endif
 
-  //options.SetOptimizationLevel(shaderc_optimization_level_zero);
-  SpvCompilationResult result = compiler.CompileGlslToSpv(
-    get_shader_header() + vertexShaderName,
-    shaderc_vertex_shader,
-    "framebuffer",
-    options);
+  /* Same treatment as the fragment shaders: the full-screen quad's vertex
+     shader is static text too. */
+  string vtarget = get_shader_header() + vertexShaderName;
+  const uint32_t * vspirv = NULL;
+  uint32_t vspirv_words = 0;
+  std::vector<uint32_t> vdata;
+  if (VkShaderAotFind(shaderc_vertex_shader, vtarget.c_str(), vtarget.size(),
+                      &vspirv, &vspirv_words) == 0) {
+    //options.SetOptimizationLevel(shaderc_optimization_level_zero);
+    SpvCompilationResult result = compiler.CompileGlslToSpv(
+      vtarget,
+      shaderc_vertex_shader,
+      "framebuffer",
+      options);
 
-  std::cout << " erros: " << result.GetNumErrors() << std::endl;
-  if (result.GetNumErrors() != 0) {
-    std::cout << "messages: " << result.GetErrorMessage() << std::endl;
-    throw std::runtime_error("failed to create shader module!");
+    std::cout << " erros: " << result.GetNumErrors() << std::endl;
+    if (result.GetNumErrors() != 0) {
+      std::cout << "messages: " << result.GetErrorMessage() << std::endl;
+      throw std::runtime_error("failed to create shader module!");
+    }
+    vdata.assign(result.cbegin(), result.cend());
+    vspirv = vdata.data();
+    vspirv_words = (uint32_t)vdata.size();
   }
-  std::vector<uint32_t> data = { result.cbegin(), result.cend() };
 
   VkShaderModuleCreateInfo createInfo = {};
   createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-  createInfo.codeSize = data.size() * sizeof(uint32_t);
-  createInfo.pCode = data.data();
+  createInfo.codeSize = vspirv_words * sizeof(uint32_t);
+  createInfo.pCode = vspirv;
   if (vkCreateShaderModule(device, &createInfo, nullptr, &_vertShaderModule) != VK_SUCCESS) {
     throw std::runtime_error("failed to create shader module!");
   }

@@ -28,6 +28,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "VertexManager.h"
 #include "VdpPipelineFactory.h"
 #include "VdpPipeline.h"
+#include "VkShaderAot.h"
 #include "../vdp1_tess.h"
 
 #include "shaderc/shaderc.hpp"
@@ -2157,44 +2158,66 @@ options.SetTargetEnvironment(shaderc_target_env_vulkan,
 #endif
 
 
-  SpvCompilationResult result = compiler.CompileGlslToSpv(
-    get_shader_header() + vertexShaderName,
-    shaderc_vertex_shader,
-    "clear vertex",
-    options);
+  /* The clear pass runs before everything else, so its two static shaders are
+     on the first-frame path: take them from the prebuilt table when possible,
+     like the pipeline and framebuffer shaders. */
+  const string clearVert = get_shader_header() + vertexShaderName;
+  const string clearFrag = get_shader_header() + fragmentShaderName;
 
-  std::cout << " erros: " << result.GetNumErrors() << std::endl;
-  if (result.GetNumErrors() != 0) {
-    std::cout << "messages: " << result.GetErrorMessage() << std::endl;
-    throw std::runtime_error(result.GetErrorMessage());
+  const uint32_t * vertSpirv = NULL;
+  uint32_t vertWords = 0;
+  std::vector<uint32_t> vertData;
+  if (VkShaderAotFind(shaderc_vertex_shader, clearVert.c_str(), clearVert.size(),
+                      &vertSpirv, &vertWords) == 0) {
+    SpvCompilationResult result = compiler.CompileGlslToSpv(
+      clearVert,
+      shaderc_vertex_shader,
+      "clear vertex",
+      options);
+
+    std::cout << " erros: " << result.GetNumErrors() << std::endl;
+    if (result.GetNumErrors() != 0) {
+      std::cout << "messages: " << result.GetErrorMessage() << std::endl;
+      throw std::runtime_error(result.GetErrorMessage());
+    }
+    vertData.assign(result.cbegin(), result.cend());
+    vertSpirv = vertData.data();
+    vertWords = (uint32_t)vertData.size();
   }
-  std::vector<uint32_t> shaderData = { result.cbegin(), result.cend() };
 
   VkShaderModuleCreateInfo createInfo = {};
   createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-  createInfo.codeSize = shaderData.size() * sizeof(uint32_t);
-  createInfo.pCode = shaderData.data();
+  createInfo.codeSize = vertWords * sizeof(uint32_t);
+  createInfo.pCode = vertSpirv;
   if (vkCreateShaderModule(device, &createInfo, nullptr, &_vertShaderModule) != VK_SUCCESS) {
     throw std::runtime_error("failed to create shader module!");
   }
 
-  result = compiler.CompileGlslToSpv(
-    get_shader_header() + fragmentShaderName,
-    shaderc_fragment_shader,
-    "clear fragment",
-    options);
+  const uint32_t * fragSpirv = NULL;
+  uint32_t fragWords = 0;
+  std::vector<uint32_t> fshaderData;
+  if (VkShaderAotFind(shaderc_fragment_shader, clearFrag.c_str(), clearFrag.size(),
+                      &fragSpirv, &fragWords) == 0) {
+    SpvCompilationResult result = compiler.CompileGlslToSpv(
+      clearFrag,
+      shaderc_fragment_shader,
+      "clear fragment",
+      options);
 
-  std::cout << " erros: " << result.GetNumErrors() << std::endl;
-  if (result.GetNumErrors() != 0) {
-    std::cout << "messages: " << result.GetErrorMessage() << std::endl;
-    throw std::runtime_error(result.GetErrorMessage());
+    std::cout << " erros: " << result.GetNumErrors() << std::endl;
+    if (result.GetNumErrors() != 0) {
+      std::cout << "messages: " << result.GetErrorMessage() << std::endl;
+      throw std::runtime_error(result.GetErrorMessage());
+    }
+    fshaderData.assign(result.cbegin(), result.cend());
+    fragSpirv = fshaderData.data();
+    fragWords = (uint32_t)fshaderData.size();
   }
 
-  std::vector<uint32_t> fshaderData = { result.cbegin(), result.cend() };
   VkShaderModuleCreateInfo fcreateInfo = {};
   fcreateInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-  fcreateInfo.codeSize = fshaderData.size() * sizeof(uint32_t);
-  fcreateInfo.pCode = fshaderData.data();
+  fcreateInfo.codeSize = fragWords * sizeof(uint32_t);
+  fcreateInfo.pCode = fragSpirv;
   if (vkCreateShaderModule(device, &fcreateInfo, nullptr, &_fragShaderModule) != VK_SUCCESS) {
     throw std::runtime_error("failed to create shader module!");
   }
