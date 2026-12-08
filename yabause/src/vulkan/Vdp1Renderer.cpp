@@ -28,6 +28,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "VertexManager.h"
 #include "VdpPipelineFactory.h"
 #include "VdpPipeline.h"
+#include "../vdp1_tess.h"
 
 #include "shaderc/shaderc.hpp"
 using shaderc::Compiler;
@@ -3734,132 +3735,6 @@ u32 Vdp1Renderer::readPolygonColor(vdp1cmd_struct *cmd)
   return color;
 }
 
-/* ---- Degenerate (zero-area-corner) quads -------------------------------------
-   Split into two triangles a quad whose two neighbouring corners coincide loses
-   the texture half carried by that corner -- one of the two triangles has no
-   area -- and the other triangle is stretched over the whole area, so the
-   texture comes out wrong (not merely imprecise).  The GLES renderer handles
-   this in YglTriangleGrowShading_in (ygles.c): it draws such a quad as a
-   tess x tess grid with positions interpolated between the two opposite edges
-   and texture coordinates linear along u and v, which is what VDP1 hardware
-   interpolation looks like.  The helpers below are a copy of the GLES ones
-   (YglCheckTriangle, YglGetOptimalTessCount, TessFormNeeded and the nmin
-   floor in YglTriangleGrowShading_in) so both renderers pick the same
-   subdivision; keep them in step with ygles.c. */
-static int Vdp1QuadIsDegenerate(const float * p)
-{
-  if ((p[0] == p[2]) && (p[1] == p[3])) return 1;
-  if ((p[2] == p[4]) && (p[3] == p[5])) return 1;
-  if ((p[4] == p[6]) && (p[5] == p[7])) return 1;
-  if ((p[6] == p[0]) && (p[7] == p[1])) return 1;
-  return 0;
-}
-
-/* area of the quad, Gauss trapezoid formula (ygles.c YglCalculatePolygonArea) */
-static float Vdp1QuadArea(const float * vertices)
-{
-  float area = 0.0f;
-  int j = 3;
-  for (int i = 0; i < 4; i++) {
-    area += (vertices[j * 2] + vertices[i * 2]) * (vertices[j * 2 + 1] - vertices[i * 2 + 1]);
-    j = i;
-  }
-  return fabsf(area) * 0.5f;
-}
-
-/* longest edge of the quad (ygles.c YglCalculateMaxEdgeLength) */
-static float Vdp1QuadMaxEdge(const float * vertices)
-{
-  float maxLength = 0.0f;
-  for (int i = 0; i < 4; i++) {
-    int next = (i + 1) % 4;
-    float dx = vertices[next * 2] - vertices[i * 2];
-    float dy = vertices[next * 2 + 1] - vertices[i * 2 + 1];
-    float length = sqrtf(dx * dx + dy * dy);
-    if (length > maxLength) maxLength = length;
-  }
-  return maxLength;
-}
-
-/* 1 / 2 / 4 / 8 subdivisions depending on size (ygles.c YglGetOptimalTessCount) */
-static int Vdp1QuadOptimalTess(const float * vertices)
-{
-  const float area    = Vdp1QuadArea(vertices);
-  const float maxEdge = Vdp1QuadMaxEdge(vertices);
-  int tessCount;
-
-  if (area > 10000.0f || maxEdge > 256.0f)      tessCount = 8;
-  else if (area > 1000.0f || maxEdge > 64.0f)   tessCount = 4;
-  else if (area > 100.0f || maxEdge > 16.0f)    tessCount = 2;
-  else                                          tessCount = 1;
-  if (tessCount < 1) tessCount = 1;
-  return tessCount;
-}
-
-/* Distortion of a quad from a parallelogram: A - B + C - D.  VDP1 interpolates
-   bilinearly between the two opposite edges (A-D and B-C), a quad split into
-   two triangles follows the diagonal, so a skewed flat-shaded quad shows the
-   difference as stripes on long surfaces (the Need for Speed road/wall case).
-   ygles.c subdivides only when the distortion exceeds two pixels, only for a
-   flat-shaded textured sprite, and never for a 1x1 tile. */
-#define VDP1_TESS_FORM_PIX 2.0f
-static int Vdp1QuadTessFormNeeded(const YglSprite * s, int has_colors)
-{
-  if (has_colors || s->dst != 1 || (s->w <= 1 && s->h <= 1)) return 0;
-  { const float * v = s->vertices;
-    const float ex = v[0] - v[2] + v[4] - v[6];
-    const float ey = v[1] - v[3] + v[5] - v[7];
-    return (ex * ex + ey * ey > VDP1_TESS_FORM_PIX * VDP1_TESS_FORM_PIX); }
-}
-
-/* ceil(sqrt(|A-B+C-D| / 2)) cells keep the bilinear error of one cell under
-   half a pixel (the nmin formula in ygles.c). */
-static int Vdp1QuadTessFloor(const float * vertices)
-{
-  const float ex = vertices[0] - vertices[2] + vertices[4] - vertices[6];
-  const float ey = vertices[1] - vertices[3] + vertices[5] - vertices[7];
-  int nmin = (int)ceilf(sqrtf(sqrtf(ex * ex + ey * ey) * 0.5f));
-  if (nmin > YGL_TESS_MAX) nmin = YGL_TESS_MAX;
-  return nmin;
-}
-
-/* Grid size for this quad, 1 = draw it as the plain two-triangle quad.
-   PERSPECTIVE_CORRECTION_PLAIN keeps the pre-1.6.4 behaviour: only degenerate
-   quads are subdivided and the grid is size-based only.  PERSPECTIVE_CORRECTION
-   ("Perspective Correct + Subdivision") also subdivides a textured flat-shaded
-   quad whose distortion needs it.  CPU_TESSERATION subdivides every quad.
-   ygles.c decides the same way in YglTriangleGrowShading_in, including the
-   two-cell minimum for a textured quad and the one-cell constant-colour tile. */
-static int Vdp1QuadTessCount(const YglSprite * input, int has_colors, POLYGONMODE mode)
-{
-  const int degenerate = Vdp1QuadIsDegenerate(input->vertices);
-  const int flat = (input->w <= 1 && input->h <= 1);
-  const int distorted = (mode == PERSPECTIVE_CORRECTION)
-                        ? Vdp1QuadTessFormNeeded(input, has_colors) : 0;
-  int tess;
-
-  if (mode == GPU_TESSERATION) return 1;   /* one four-point patch, see genPolygon */
-  if (mode != CPU_TESSERATION && !degenerate && !distorted) return 1;
-
-  if (flat) {
-    tess = has_colors ? 2 : 1;             /* constant texture: nothing to fix */
-  } else {
-    tess = Vdp1QuadOptimalTess(input->vertices);
-    if (tess < 2) tess = 2;                /* textured: avoid the 1<->2 flicker */
-  }
-
-  if (mode == PERSPECTIVE_CORRECTION_PLAIN) {
-    /* Pre-1.6.4 grid: size-based only, no distortion floor. */
-  } else if (distorted) {
-    const int nmin = Vdp1QuadTessFloor(input->vertices);
-    tess = (nmin < 2) ? 2 : nmin;
-  } else {
-    const int nmin = Vdp1QuadTessFloor(input->vertices);
-    if (tess < nmin) tess = nmin;
-  }
-  return tess;
-}
-
 int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * colors, TextureCache * c, int cash_flg) {
   unsigned int x = 0, y = 0;
   VdpPipeline *program;
@@ -4076,7 +3951,7 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
   }else{
 
     /* Subdivided quad: draw the subdivision grid the GLES renderer uses (see
-       Vdp1QuadTessCount above) instead of two triangles.  Degenerate quads lose
+       Vdp1TessGridSize() in vdp1_tess.h) instead of two triangles.  Degenerate quads lose
        one texture half on the plain split; distorted ones follow the diagonal
        where VDP1 interpolates bilinearly.  Texture coordinates stay in atlas
        texel units here (the vertex shader divides by u_texsize) and q is 1,
@@ -4086,7 +3961,7 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
       /* The clip rectangles are not VDP1 sprites and are never subdivided
          (the clip path of the GLES backend does not go through its grid). */
       if (prg != PG_VDP1_SYSTEM_CLIP && prg != PG_VDP1_USER_CLIP)
-        qtess = Vdp1QuadTessCount(input, colors != NULL, proygonMode);
+        qtess = Vdp1TessGridSize(input, colors != NULL, proygonMode);
       if (qtess > 1)
         splitIfFull((size_t)6 * qtess * qtess);
       {
