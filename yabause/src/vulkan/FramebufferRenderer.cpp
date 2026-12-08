@@ -318,7 +318,13 @@ void FramebufferRenderer::setup() {
   setupShaders();
 }
 
-void FramebufferRenderer::onStartFrame(Vdp2 * fixVdp2Regs, VkCommandBuffer commandBuffer) {
+/* CPU side of the per-line set-up: fill the per-line buffer from this field's
+   register snapshot and decide lineTexture.  Must run before the pre-pass upload
+   (flush()) of the same field: the buffer used to be filled in onStartFrame(),
+   which runs inside the open render pass, so flush() uploaded the previous
+   field's data and the in-pass perline.update() was an illegal copy inside a
+   render pass (VUID-vkCmdCopyBufferToImage-renderpass). */
+void FramebufferRenderer::prepareFrame(Vdp2 * fixVdp2Regs) {
   /* Per-field register dump for the interlace work: BKTAU bit15 is the per-line
      background colour table, LNCLEN the line colour table, TVMD bits 4-5 the
      vertical resolution mode (3 = the case the height switch clamps to 256) and
@@ -341,9 +347,13 @@ void FramebufferRenderer::onStartFrame(Vdp2 * fixVdp2Regs, VkCommandBuffer comma
   }
   renderCount = 0;
   updateVdp2Reg(fixVdp2Regs);
-  if (lineTexture != VK_NULL_HANDLE) {
-    perline.update(vulkan, commandBuffer);
-  }
+}
+
+void FramebufferRenderer::onStartFrame(Vdp2 * fixVdp2Regs, VkCommandBuffer commandBuffer) {
+  /* The per-line data was uploaded before the pass (prepareFrame + flush); a copy
+     recorded here would be inside the render pass, which is illegal. */
+  (void)fixVdp2Regs;
+  (void)commandBuffer;
 }
 
 void FramebufferRenderer::onEndFrame() {
@@ -378,6 +388,9 @@ void FramebufferRenderer::updateVdp2Reg(Vdp2 * fixVdp2Regs) {
 
     if (perline.dynamicBuf == nullptr) {
       perline.create(vulkan, 512, 1 + 8 + 8);
+      /* Positions the loop below never writes must stay at a known value: the
+         change check in flush() compares the whole buffer. */
+      memset(perline.dynamicBuf, 0, sizeof(u32) * 512 * (1 + 8 + 8));
     }
     linebuf = perline.dynamicBuf;
     for (line = 0; line < vulkan->vdp2height; line++) {
@@ -435,6 +448,11 @@ void FramebufferRenderer::updateVdp2Reg(Vdp2 * fixVdp2Regs) {
       }
     }
     lineTexture = perline.imageView;
+    /* The copy in flush() forces a layout transition on the image the VDP2
+       shaders sample; doing that every field is expensive on the handheld.
+       Upload only when this field's data actually differs. */
+    perlineDirty = (_perlinePrev == nullptr) ||
+                   memcmp(_perlinePrev, linebuf, sizeof(u32) * 512 * (1 + 8 + 8)) != 0;
   }
   else
   {

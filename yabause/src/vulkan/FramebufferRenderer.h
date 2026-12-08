@@ -83,6 +83,7 @@ public:
   }
 
 
+  void prepareFrame(Vdp2 * fixVdp2Reg);
   void onStartFrame(Vdp2 * fixVdp2Reg, VkCommandBuffer commandBuffer);
   void draw(Vdp2 * fixVdp2Reg, VkCommandBuffer commandBuffer, int from, int to);
   void drawWithDestAlphaMode(Vdp2 * fixVdp2Regs, VkCommandBuffer commandBuffer, int from, int to);
@@ -92,8 +93,20 @@ public:
   void chenageResolution(int vdp2Width, int vdp2Height, int renderWidth, int renderHeight);
 
   void flush(VkCommandBuffer commandBuffer) {
-    if (renderCount == 0 && lineTexture != VK_NULL_HANDLE) {
+    /* Upload only when the per-line data actually changed: the copy forces a
+       layout transition on an image the VDP2 shaders sample, and on the handheld
+       paying that every field costs about a factor of three (measured on the
+       VF2 demo, where the data is static).  prepareFrame() has already written
+       this field's data into the staging buffer. */
+    if (lineTexture != VK_NULL_HANDLE && perlineDirty) {
       perline.update(vulkan, commandBuffer);
+      if (_perlinePrev == nullptr || _perlinePrevSize != 512 * 17) {
+        free(_perlinePrev);
+        _perlinePrev = (u32 *)malloc(sizeof(u32) * 512 * 17);
+        _perlinePrevSize = (_perlinePrev != nullptr) ? 512 * 17 : 0;
+      }
+      if (_perlinePrev != nullptr) memcpy(_perlinePrev, perline.dynamicBuf, sizeof(u32) * 512 * 17);
+      perlineDirty = false;
     }
   }
 
@@ -110,6 +123,10 @@ protected:
   VkSampler sampler;
 
   DynamicTexture perline;
+  /* Last uploaded per-line buffer (512x17 u32), for the change check in flush(). */
+  u32 * _perlinePrev = nullptr;
+  int   _perlinePrevSize = 0;
+  bool  perlineDirty = false;
   /*
     int renderWidth, renderHeight;
     int vdp2Width, vdp2Height;

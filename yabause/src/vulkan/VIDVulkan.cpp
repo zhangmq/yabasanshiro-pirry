@@ -545,6 +545,11 @@ void VIDVulkan::Vdp2DrawEnd(void)
   const VkDevice device = _renderer->GetVulkanDevice();
   if (device == VK_NULL_HANDLE) return;
 
+  /* Fill the per-line buffer before the upload command buffer below: its
+     flush() uploads what prepareFrame() wrote, and the render pass must not
+     contain a vkCmdCopyBufferToImage. */
+  fbRender->prepareFrame(fixVdp2Regs);
+
   backPiepline->moveToVertexBuffer(backPiepline->vertices, backPiepline->indices);
   backPiepline->setSampler(VdpPipeline::bindIdTexture, backColor.imageView, backColor.sampler);
 
