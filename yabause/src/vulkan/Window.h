@@ -71,7 +71,9 @@ public:
   ANativeWindow*             window;
 #else
   void setNativeWindow(void * nativeWindow) { }
+#if USE_FRAMEWORK_GLFW
   GLFWwindow * getWindowHandle() { return _glfw_window; }
+#endif
 #endif  
 
   void resize(int width, int height);

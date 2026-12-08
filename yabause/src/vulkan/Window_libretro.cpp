@@ -381,9 +381,15 @@ extern "C" void yabLibretroVkSetInterface(void *iface)
    }
    if (g_iface != NULL) {
       volkInitializeCustom(g_iface->get_instance_proc_addr);
+#if defined(VK_HEADER_VERSION) && VK_HEADER_VERSION >= 300
+      vk::detail::defaultDispatchLoaderDynamic.init(g_iface->instance,
+            g_iface->get_instance_proc_addr, g_iface->device,
+            g_iface->get_device_proc_addr);
+#else
       vk::defaultDispatchLoaderDynamic.init(g_iface->instance,
             g_iface->get_instance_proc_addr, g_iface->device,
             g_iface->get_device_proc_addr);
+#endif
    }
 }
 

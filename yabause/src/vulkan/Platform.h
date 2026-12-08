@@ -45,8 +45,13 @@ void InitPlatform();
 void DeInitPlatform();
 void AddRequiredPlatformInstanceExtensions(std::vector<const char *> *instance_extensions);
 
-// GLFW
-#if BUILD_USE_GLFW
+// libretro: the front end owns the window and the display surface, and the
+// port's window layer lives in Window_libretro.cpp, so this header must not
+// pull in a windowing toolkit.  Without this a cross build needs GLFW or XCB
+// headers on the target, which a device image does not carry.
+#ifdef __LIBRETRO__
+// no platform window layer
+#elif BUILD_USE_GLFW
 
 // Define as a build option 
 #define USE_FRAMEWORK_GLFW 1
