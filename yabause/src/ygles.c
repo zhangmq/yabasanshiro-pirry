@@ -4922,10 +4922,15 @@ render_finish:
   glDisable(GL_SCISSOR_TEST);
   glDisable(GL_STENCIL_TEST);
   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+#ifndef __LIBRETRO__
+  /* Standalone OSD: the libretro port hands messages to the front end and never
+     initialises OSD (OSDInit is only called by the standalone front ends), so
+     this call and the overlay are dead there. */
   OSDDisplayMessages(NULL, 0, 0);
   /* RetroAchievements message, drawn every frame independent of the FPS OSD
      (defined only in the retro_arena build) */
   if (OSDNanovgDrawRAOverlay) OSDNanovgDrawRAOverlay();
+#endif
 
   /* GPU backlog measurement that does not change the flow: set a fence at the end of the
      frame and only poll it (timeout 0) in the following frames; if it is still unsignaled,

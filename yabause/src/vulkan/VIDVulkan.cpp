@@ -659,8 +659,12 @@ void VIDVulkan::Vdp2DrawEnd(void)
     render_pass_begin_info.clearValueCount = clear_values.size();
     render_pass_begin_info.pClearValues = clear_values.data();
     vkCmdBeginRenderPass(_command_buffers[fi], &render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
+#ifndef __LIBRETRO__
+    /* Standalone OSD only: the libretro port reports messages through the front
+       end and never initialises OSD. */
     NanovgVulkanSetDevices(device, this->getPhysicalDevice(), _renderer->getWindow()->GetVulkanRenderPass(), _command_buffers[fi]);
     OSDDisplayMessages(NULL, 0, 0);
+#endif
     vkCmdEndRenderPass(_command_buffers[fi]);
 
   }
@@ -945,10 +949,12 @@ void VIDVulkan::Vdp2DrawEnd(void)
       fbRender->drawShadow(fixVdp2Regs, _command_buffers[fi], 0, 10);
     }
 
+#ifndef __LIBRETRO__
     if (resolutionMode == RES_NATIVE) {
       NanovgVulkanSetDevices(device, this->getPhysicalDevice(), _renderer->getWindow()->GetVulkanRenderPass(), _command_buffers[fi]);
       OSDDisplayMessages(NULL, 0, 0);
     }
+#endif
 
     vkCmdEndRenderPass(_command_buffers[fi]);
 
@@ -971,8 +977,10 @@ void VIDVulkan::Vdp2DrawEnd(void)
       c.setScissor(0, 1, &scissor);
       vkCmdEndRenderPass(_command_buffers[fi]);
       blitSubRenderTarget(_command_buffers[fi]);
+#ifndef __LIBRETRO__
       NanovgVulkanSetDevices(device, this->getPhysicalDevice(), _renderer->getWindow()->GetVulkanRenderPass(), _command_buffers[fi]);
       OSDDisplayMessages(NULL, 0, 0);
+#endif
     }
   }
 
@@ -1431,6 +1439,15 @@ void VIDVulkan::SetSettingValue(int type, int value)
     //_Ygl->aamode = value; ToDo
     break;
   case VDP_SETTING_RESOLUTION_MODE:
+#ifdef __LIBRETRO__
+    /* libretro: "original" (RES_ORIGINAL) used to render the scene into an
+       intermediate target and blit it into the front end's image every field.
+       The front end's image is already at the display size, so render the scene
+       straight into it (RES_NATIVE), which removes that target and the blit.
+       2x/4x keep the intermediate target: they are supersampling modes and
+       need a target larger than the front end's image. */
+    if (value == RES_ORIGINAL) value = RES_NATIVE;
+#endif
     if (resolutionMode != value) {
       resolutionMode = value;
       rebuildFrameBuffer = 1; // rebuild frame buffers at the top of frame
