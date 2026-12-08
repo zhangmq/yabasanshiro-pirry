@@ -840,6 +840,8 @@ set( VULKAN_SOURCES
  vulkan/VkShaderAot.cpp
  vulkan/VkShaderAot.h
  vulkan/VkShaderBlobs.h
+ vulkan/VkShaderCompile.h
+ vulkan/VkShaderCompileShaderc.cpp
  vulkan/RBGGeneratorVulkan.h
  vulkan/VulkanScene.cpp
  vulkan/VulkanScene.h

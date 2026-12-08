@@ -2705,10 +2705,11 @@ public:
 	}																									\
 }
 
-#include "shaderc/shaderc.hpp"
-using shaderc::Compiler;
-using shaderc::CompileOptions;
-using shaderc::SpvCompilationResult;
+/* The RBG generator's compute shaders come from the same prebuilt table as the
+   renderer's (vulkan/VkShaderAot.h), with the same shaderc fallback, so a build
+   can be configured without shaderc at all. */
+#include "vulkan/VkShaderAot.h"
+#include "vulkan/VkShaderCompile.h"
 
 RBGGeneratorVulkan::RBGGeneratorVulkan() {
 
@@ -2840,34 +2841,25 @@ void RBGGeneratorVulkan::init(VIDVulkan * vulkan, int width, int height) {
   for (int i = 0; i < 6; i++) {
     target += a_prg_rbg_0_2w_bitmap[i];
   }
-  Compiler compiler;
-  CompileOptions options;
-  options.SetOptimizationLevel(shaderc_optimization_level_performance);
-#ifdef HAVE_VULKAN
-  /* These programs are SPIR-V for Vulkan, and their sources say
-     "#version 310 es": without a target environment glslang parses them with
-     profile "none" and rejects the ES built-ins ("'double' : not supported
-     with this profile: none"). */
-  options.SetTargetEnvironment(shaderc_target_env_vulkan,
-                             shaderc_env_version_vulkan_1_0);
-#endif
-  SpvCompilationResult result = compiler.CompileGlslToSpv(
-    target,
-    shaderc_compute_shader,
-    "a_prg_rbg_0_2w_bitmap",
-    options);
-
-  printf("%s%d\n", " erros: ", (int)result.GetNumErrors());
-  if (result.GetNumErrors() != 0) {
-    printf("%s%s\n", "messages", result.GetErrorMessage().c_str());
-    throw std::runtime_error("failed to create shader module!");
+  const uint32_t * spirv = NULL;
+  uint32_t spirv_words = 0;
+  std::vector<uint32_t> data;
+  if (VkShaderAotFind(VKSC_COMPUTE, target.c_str(), target.size(),
+                      &spirv, &spirv_words) == 0) {
+    long long compiled_ms = 0;
+    if (VkShaderCompileToSpirv(VKSC_COMPUTE, target, "a_prg_rbg_0_2w_bitmap", &data,
+                               &compiled_ms) == 0) {
+      throw std::runtime_error("failed to create shader module!");
+    }
+    LOG_INFO("shader a_prg_rbg_0_2w_bitmap compiled in %lld ms", compiled_ms);
+    spirv = data.data();
+    spirv_words = (uint32_t)data.size();
   }
-  std::vector<uint32_t> data = { result.cbegin(), result.cend() };
 
   VkShaderModuleCreateInfo createInfo = {};
   createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-  createInfo.codeSize = data.size() * sizeof(uint32_t);
-  createInfo.pCode = data.data();
+  createInfo.codeSize = spirv_words * sizeof(uint32_t);
+  createInfo.pCode = spirv;
   VkShaderModule shaderModule;
   if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
     throw std::runtime_error("failed to create shader module!");
@@ -3028,32 +3020,28 @@ vk::Pipeline RBGGeneratorVulkan::compile_color_dot(
   target += color;
   target += dot;
 
-  Compiler compiler;
-  CompileOptions options;
-  options.SetOptimizationLevel(shaderc_optimization_level_performance);
-  //options.SetOptimizationLevel(shaderc_optimization_level_zero);
-#ifdef HAVE_VULKAN
-  options.SetTargetEnvironment(shaderc_target_env_vulkan,
-                             shaderc_env_version_vulkan_1_0);
-#endif
-  SpvCompilationResult result = compiler.CompileGlslToSpv(
-    target,
-    shaderc_compute_shader,
-    "RBG",
-    options);
-
-  printf("%s%d\n", " erros: ", (int)result.GetNumErrors());
-  if (result.GetNumErrors() != 0) {
-    printf("%s", target.c_str());
-    printf("%s%s\n", "messages", result.GetErrorMessage().c_str());
-    throw std::runtime_error("failed to create shader module!");
+  /* 104 call sites, each a different base x colour x dot combination: they all
+     go through the same table lookup, and only the ones a game actually asks
+     for are ever compiled. */
+  const uint32_t * spirv = NULL;
+  uint32_t spirv_words = 0;
+  std::vector<uint32_t> data;
+  if (VkShaderAotFind(VKSC_COMPUTE, target.c_str(), target.size(),
+                      &spirv, &spirv_words) == 0) {
+    long long compiled_ms = 0;
+    if (VkShaderCompileToSpirv(VKSC_COMPUTE, target, "RBG", &data, &compiled_ms) == 0) {
+      throw std::runtime_error("failed to create shader module!");
+    }
+    LOG_INFO("shader RBG variant compiled in %lld ms (%u bytes)", compiled_ms,
+             (unsigned)target.size());
+    spirv = data.data();
+    spirv_words = (uint32_t)data.size();
   }
-  std::vector<uint32_t> data = { result.cbegin(), result.cend() };
 
   VkShaderModuleCreateInfo createInfo = {};
   createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-  createInfo.codeSize = data.size() * sizeof(uint32_t);
-  createInfo.pCode = data.data();
+  createInfo.codeSize = spirv_words * sizeof(uint32_t);
+  createInfo.pCode = spirv;
   VkShaderModule shaderModule;
   if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
     throw std::runtime_error("failed to create shader module!");

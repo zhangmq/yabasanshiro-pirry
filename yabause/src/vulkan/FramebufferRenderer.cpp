@@ -23,6 +23,8 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "VIDVulkan.h"
 #include "VulkanTools.h"
 #include "VkShaderAot.h"
+#include "VkShaderCompile.h"
+#include "../libretro/log.h"
 
 extern "C" {
 #include "vidshared.h"
@@ -35,10 +37,6 @@ extern "C" {
 #include "frameprofile.h"
 }
 
-#include "shaderc/shaderc.hpp"
-using shaderc::Compiler;
-using shaderc::CompileOptions;
-using shaderc::SpvCompilationResult;
 
 #include <string>
 using std::string;
@@ -922,6 +920,7 @@ static std::vector<char> readFile(const std::string& filename) {
 VkPipeline FramebufferRenderer::compileShader(const char * code, const char * name, enum ColorClacMode c) {
 
   VkDevice device = vulkan->getDevice();
+  const auto started = std::chrono::steady_clock::now();
 
   string sname = string(name);
 
@@ -951,34 +950,14 @@ VkPipeline FramebufferRenderer::compileShader(const char * code, const char * na
   uint32_t spirv_words = 0;
   std::vector<uint32_t> data;
 
-  if (VkShaderAotFind(shaderc_fragment_shader, target.c_str(), target.size(),
+  if (VkShaderAotFind(VKSC_FRAGMENT, target.c_str(), target.size(),
                       &spirv, &spirv_words) == 0) {
     LOGI("%s%s", "compiling: ", name);
-
-    Compiler compiler;
-    CompileOptions options;
-    options.SetOptimizationLevel(shaderc_optimization_level_performance);
-#ifdef HAVE_VULKAN
-/* SPIR-V for Vulkan from sources that say "#version 310 es": without a target
-   environment glslang parses them with profile "none" and rejects the ES
-   built-ins ("'double' : not supported with this profile: none"). */
-options.SetTargetEnvironment(shaderc_target_env_vulkan,
-                               shaderc_env_version_vulkan_1_0);
-#endif
-
-    //options.SetOptimizationLevel(shaderc_optimization_level_zero);
-    SpvCompilationResult result = compiler.CompileGlslToSpv(
-      target,
-      shaderc_fragment_shader,
-      name,
-      options);
-
-    LOGI("%s%d\n", " erros: ", (int)result.GetNumErrors());
-    if (result.GetNumErrors() != 0) {
-      LOGI("%s%s\n", "messages", result.GetErrorMessage().c_str());
+    long long compiled_ms = 0;
+    if (VkShaderCompileToSpirv(VKSC_FRAGMENT, target, name, &data, &compiled_ms) == 0) {
       throw std::runtime_error("failed to create shader module!");
     }
-    data.assign(result.cbegin(), result.cend());
+    LOGI("shader %s compiled in %lld ms", name, compiled_ms);
     spirv = data.data();
     spirv_words = (uint32_t)data.size();
   }
@@ -1076,6 +1055,12 @@ options.SetTargetEnvironment(shaderc_target_env_vulkan,
   }
 
   pipelines[name] = graphicsPipeline;
+
+  /* Startup creates twelve of these; with the shaders prebuilt this line is
+     where the rest of the first-frame cost can be seen. */
+  LOG_DEBUG("vk: framebuffer pipeline '%s' built in %lld ms", name,
+            (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started).count());
 
   return graphicsPipeline;
 
@@ -1192,38 +1177,19 @@ void FramebufferRenderer::createDescriptorSets() {
     }
   }
 
-  Compiler compiler;
-  CompileOptions options;
-  options.SetOptimizationLevel(shaderc_optimization_level_performance);
-#ifdef HAVE_VULKAN
-/* SPIR-V for Vulkan from sources that say "#version 310 es": without a target
-   environment glslang parses them with profile "none" and rejects the ES
-   built-ins ("'double' : not supported with this profile: none"). */
-options.SetTargetEnvironment(shaderc_target_env_vulkan,
-                               shaderc_env_version_vulkan_1_0);
-#endif
-
   /* Same treatment as the fragment shaders: the full-screen quad's vertex
      shader is static text too. */
   string vtarget = get_shader_header() + vertexShaderName;
   const uint32_t * vspirv = NULL;
   uint32_t vspirv_words = 0;
   std::vector<uint32_t> vdata;
-  if (VkShaderAotFind(shaderc_vertex_shader, vtarget.c_str(), vtarget.size(),
+  if (VkShaderAotFind(VKSC_VERTEX, vtarget.c_str(), vtarget.size(),
                       &vspirv, &vspirv_words) == 0) {
-    //options.SetOptimizationLevel(shaderc_optimization_level_zero);
-    SpvCompilationResult result = compiler.CompileGlslToSpv(
-      vtarget,
-      shaderc_vertex_shader,
-      "framebuffer",
-      options);
-
-    std::cout << " erros: " << result.GetNumErrors() << std::endl;
-    if (result.GetNumErrors() != 0) {
-      std::cout << "messages: " << result.GetErrorMessage() << std::endl;
+    long long compiled_ms = 0;
+    if (VkShaderCompileToSpirv(VKSC_VERTEX, vtarget, "framebuffer", &vdata, &compiled_ms) == 0) {
       throw std::runtime_error("failed to create shader module!");
     }
-    vdata.assign(result.cbegin(), result.cend());
+    LOGI("shader framebuffer vertex compiled in %lld ms", compiled_ms);
     vspirv = vdata.data();
     vspirv_words = (uint32_t)vdata.size();
   }

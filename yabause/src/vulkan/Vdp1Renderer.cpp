@@ -29,12 +29,9 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "VdpPipelineFactory.h"
 #include "VdpPipeline.h"
 #include "VkShaderAot.h"
+#include "VkShaderCompile.h"
 #include "../vdp1_tess.h"
 
-#include "shaderc/shaderc.hpp"
-using shaderc::Compiler;
-using shaderc::CompileOptions;
-using shaderc::SpvCompilationResult;
 
 #define GLM_FORCE_RADIANS
 //#define GLM_FORCE_DEPTH_ZERO_TO_ONE
@@ -2146,18 +2143,6 @@ void Vdp1Renderer::genClearPipeline() {
     throw std::runtime_error("failed to allocate descriptor set!");
   }
 
-  Compiler compiler;
-  CompileOptions options;
-  options.SetOptimizationLevel(shaderc_optimization_level_performance);
-#ifdef HAVE_VULKAN
-/* SPIR-V for Vulkan from sources that say "#version 310 es": without a target
-   environment glslang parses them with profile "none" and rejects the ES
-   built-ins ("'double' : not supported with this profile: none"). */
-options.SetTargetEnvironment(shaderc_target_env_vulkan,
-                               shaderc_env_version_vulkan_1_0);
-#endif
-
-
   /* The clear pass runs before everything else, so its two static shaders are
      on the first-frame path: take them from the prebuilt table when possible,
      like the pipeline and framebuffer shaders. */
@@ -2167,20 +2152,14 @@ options.SetTargetEnvironment(shaderc_target_env_vulkan,
   const uint32_t * vertSpirv = NULL;
   uint32_t vertWords = 0;
   std::vector<uint32_t> vertData;
-  if (VkShaderAotFind(shaderc_vertex_shader, clearVert.c_str(), clearVert.size(),
+  if (VkShaderAotFind(VKSC_VERTEX, clearVert.c_str(), clearVert.size(),
                       &vertSpirv, &vertWords) == 0) {
-    SpvCompilationResult result = compiler.CompileGlslToSpv(
-      clearVert,
-      shaderc_vertex_shader,
-      "clear vertex",
-      options);
-
-    std::cout << " erros: " << result.GetNumErrors() << std::endl;
-    if (result.GetNumErrors() != 0) {
-      std::cout << "messages: " << result.GetErrorMessage() << std::endl;
-      throw std::runtime_error(result.GetErrorMessage());
+    long long compiled_ms = 0;
+    if (VkShaderCompileToSpirv(VKSC_VERTEX, clearVert, "clear vertex", &vertData,
+                               &compiled_ms) == 0) {
+      throw std::runtime_error("failed to create shader module!");
     }
-    vertData.assign(result.cbegin(), result.cend());
+    LOGI("shader clear vertex compiled in %lld ms", compiled_ms);
     vertSpirv = vertData.data();
     vertWords = (uint32_t)vertData.size();
   }
@@ -2196,20 +2175,14 @@ options.SetTargetEnvironment(shaderc_target_env_vulkan,
   const uint32_t * fragSpirv = NULL;
   uint32_t fragWords = 0;
   std::vector<uint32_t> fshaderData;
-  if (VkShaderAotFind(shaderc_fragment_shader, clearFrag.c_str(), clearFrag.size(),
+  if (VkShaderAotFind(VKSC_FRAGMENT, clearFrag.c_str(), clearFrag.size(),
                       &fragSpirv, &fragWords) == 0) {
-    SpvCompilationResult result = compiler.CompileGlslToSpv(
-      clearFrag,
-      shaderc_fragment_shader,
-      "clear fragment",
-      options);
-
-    std::cout << " erros: " << result.GetNumErrors() << std::endl;
-    if (result.GetNumErrors() != 0) {
-      std::cout << "messages: " << result.GetErrorMessage() << std::endl;
-      throw std::runtime_error(result.GetErrorMessage());
+    long long compiled_ms = 0;
+    if (VkShaderCompileToSpirv(VKSC_FRAGMENT, clearFrag, "clear fragment", &fshaderData,
+                               &compiled_ms) == 0) {
+      throw std::runtime_error("failed to create shader module!");
     }
-    fshaderData.assign(result.cbegin(), result.cend());
+    LOGI("shader clear fragment compiled in %lld ms", compiled_ms);
     fragSpirv = fshaderData.data();
     fragWords = (uint32_t)fshaderData.size();
   }

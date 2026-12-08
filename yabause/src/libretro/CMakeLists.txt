@@ -171,19 +171,35 @@ set(ENGINE_SOURCES
 # what the port replaces.  Until it is replaced, this only proves the sources
 # compile against the host's headers.
 option(YAB_LIBRETRO_VULKAN "Compile the Vulkan video backend (yabause/src/vulkan)" OFF)
+# Every shader the renderer draws with is prebuilt into the core
+# (vulkan/VkShaderBlobs.h).  Building with this ON drops shaderc at run time: a
+# text the table does not cover is reported instead of compiled, and the core no
+# longer pulls libshaderc + SPIRV-Tools + glslang (about 8.5 MB of libraries) in
+# at load.  Development builds keep the fallback: it is what regenerates the
+# table from a YAB_VK_SHADERDUMP run.
+option(YAB_LIBRETRO_VULKAN_AOT_ONLY
+   "Vulkan renderer without the shaderc fallback (prebuilt shaders only)" OFF)
 if(YAB_LIBRETRO_VULKAN)
    find_path(YAB_VK_HPP      vulkan/vulkan.hpp)
    find_path(YAB_VK_GLM      glm/glm.hpp)
-   find_path(YAB_VK_SHADERC  shaderc/shaderc.hpp)
-   find_library(YAB_VK_SHADERC_LIB NAMES shaderc_shared shaderc)
+   if(NOT YAB_LIBRETRO_VULKAN_AOT_ONLY)
+      find_path(YAB_VK_SHADERC  shaderc/shaderc.hpp)
+      find_library(YAB_VK_SHADERC_LIB NAMES shaderc_shared shaderc)
+   endif()
    foreach(_inc ${YAB_VK_HPP} ${YAB_VK_GLM} ${YAB_VK_SHADERC})
       if(NOT _inc)
          message(FATAL_ERROR "YAB_LIBRETRO_VULKAN=ON but a header is missing "
                              "(vulkan/vulkan.hpp, glm/glm.hpp, shaderc/shaderc.hpp)")
       endif()
    endforeach()
-   if(NOT YAB_VK_SHADERC_LIB)
-      message(FATAL_ERROR "YAB_LIBRETRO_VULKAN=ON but shaderc is missing")
+   if(NOT YAB_LIBRETRO_VULKAN_AOT_ONLY AND NOT YAB_VK_SHADERC_LIB)
+      message(FATAL_ERROR "YAB_LIBRETRO_VULKAN=ON but shaderc is missing "
+                          "(or configure with YAB_LIBRETRO_VULKAN_AOT_ONLY=ON)")
+   endif()
+   if(YAB_LIBRETRO_VULKAN_AOT_ONLY)
+      set(YAB_VK_COMPILE_SOURCE ${ENGINE_DIR}/vulkan/VkShaderCompileNone.cpp)
+   else()
+      set(YAB_VK_COMPILE_SOURCE ${ENGINE_DIR}/vulkan/VkShaderCompileShaderc.cpp)
    endif()
    set(YAB_VK_OLD_SOURCES
       ${ENGINE_DIR}/vulkan/FramebufferRenderer.cpp
@@ -195,6 +211,8 @@ if(YAB_LIBRETRO_VULKAN)
       ${ENGINE_DIR}/vulkan/VdpPipelineFactory.cpp
       ${ENGINE_DIR}/vulkan/VertexManager.cpp
       ${ENGINE_DIR}/vulkan/VkShaderAot.cpp
+      ${ENGINE_DIR}/vulkan/VkShaderCompile.h
+      ${YAB_VK_COMPILE_SOURCE}
       ${ENGINE_DIR}/vulkan/VIDVulkan.cpp
       ${ENGINE_DIR}/vulkan/VulkanScene.cpp
       ${ENGINE_DIR}/vulkan/VulkanTools.cpp
@@ -223,7 +241,8 @@ if(YAB_LIBRETRO_VULKAN)
       # The renderer logs through the port's log layer too (log.h).  Without this
       # every LOG_INFO/LOG_WARN in the Vulkan sources compiled away, so its
       # diagnostics never reached the front end.
-      LOG_ENABLED=1)
+      LOG_ENABLED=1
+      $<$<BOOL:${YAB_LIBRETRO_VULKAN_AOT_ONLY}>:YAB_VK_AOT_ONLY=1>)
    # Every TU of this target gets volk's entry points declared up front: the
    # renderer is third-party code that includes vulkan.h wherever it likes, and
    # VK_NO_PROTOTYPES alone would leave those calls undeclared.  volk.h defines
@@ -314,7 +333,9 @@ if(YAB_LIBRETRO_VULKAN)
    set_source_files_properties(${ENGINE_DIR}/ygl_texture.cpp PROPERTIES
       COMPILE_DEFINITIONS "VK_NO_PROTOTYPES=1"
       COMPILE_OPTIONS "-include;volk.h")
-   target_link_libraries(yabasanshiro_libretro PRIVATE ${YAB_VK_SHADERC_LIB})
+   if(NOT YAB_LIBRETRO_VULKAN_AOT_ONLY)
+      target_link_libraries(yabasanshiro_libretro PRIVATE ${YAB_VK_SHADERC_LIB})
+   endif()
 endif()
 
 set_target_properties(yabasanshiro_libretro PROPERTIES PREFIX "" OUTPUT_NAME "yabasanshiro_libretro")

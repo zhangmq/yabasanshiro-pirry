@@ -24,13 +24,10 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "VertexManager.h"
 #include "VulkanTools.h"
 #include "VkShaderAot.h"
+#include "VkShaderCompile.h"
 #include "../libretro/log.h"
 
-#include "shaderc/shaderc.hpp"
 #include <chrono>
-using shaderc::Compiler;
-using shaderc::CompileOptions;
-using shaderc::SpvCompilationResult;
 
 #include <iostream>
 using std::cout;
@@ -79,36 +76,12 @@ VkShaderModule ShaderManager::getOrCompileShader(const string & code, int type) 
     std::vector<uint32_t> data;
 
     if (VkShaderAotFind(type, target.c_str(), target.size(), &spirv, &spirv_words) == 0) {
-      const auto compile_started = std::chrono::steady_clock::now();
-      Compiler compiler;
-      CompileOptions options;
-      options.SetOptimizationLevel(shaderc_optimization_level_performance);
-#ifdef HAVE_VULKAN
-/* SPIR-V for Vulkan from sources that say "#version 310 es": without a target
-   environment glslang parses them with profile "none" and rejects the ES
-   built-ins ("'double' : not supported with this profile: none"). */
-options.SetTargetEnvironment(shaderc_target_env_vulkan,
-                               shaderc_env_version_vulkan_1_0);
-#endif
-
-      //options.SetOptimizationLevel(shaderc_optimization_level_zero);
-      SpvCompilationResult result = compiler.CompileGlslToSpv(
-        target,
-        (shaderc_shader_kind)type,
-        "VdpPipeline",
-        options);
-
-      LOGI("shader module #%d (stage %d, %u bytes, %lld ms)", ++compile_count, type,
-           (unsigned)target.size(),
-           (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::steady_clock::now() - compile_started).count());
-      LOGI("%s%d", "erros: ", (int)result.GetNumErrors());
-      if (result.GetNumErrors() != 0) {
-        LOGI("%s%s", "messages: ", result.GetErrorMessage().c_str());
-        cout << target;
+      long long compiled_ms = 0;
+      if (VkShaderCompileToSpirv(type, target, "VdpPipeline", &data, &compiled_ms) == 0) {
         throw std::runtime_error("failed to create shader module!");
       }
-      data.assign(result.cbegin(), result.cend());
+      LOGI("shader module #%d (stage %d, %u bytes, %lld ms)", ++compile_count, type,
+           (unsigned)target.size(), compiled_ms);
       spirv = data.data();
       spirv_words = (uint32_t)data.size();
     }
@@ -341,6 +314,10 @@ std::vector<char> VdpPipeline::readFile(const std::string& filename) {
 void VdpPipeline::createGraphicsPipeline() {
 
   VkDevice device = vulkan->getDevice();
+  /* With the shaders prebuilt, what is left of a first use is the driver's
+     pipeline creation; LOG_DEBUG times it so a "why is the first field slow"
+     question can be answered from a log instead of guessed. */
+  const auto started = std::chrono::steady_clock::now();
 
   vulkan->createBuffer(MAX_UBO_SIZE,
     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -358,14 +335,14 @@ void VdpPipeline::createGraphicsPipeline() {
     return;
   }
 
-  _vertShaderModule = compileShader(vertexShaderName, shaderc_vertex_shader);
+  _vertShaderModule = compileShader(vertexShaderName, VKSC_VERTEX);
   VkPipelineShaderStageCreateInfo vertShaderStageInfo = {};
   vertShaderStageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   vertShaderStageInfo.stage = VK_SHADER_STAGE_VERTEX_BIT;
   vertShaderStageInfo.module = _vertShaderModule;
   vertShaderStageInfo.pName = "main";
 
-  _fragShaderModule = compileShader(fragShaderName, shaderc_fragment_shader);
+  _fragShaderModule = compileShader(fragShaderName, VKSC_FRAGMENT);
   VkPipelineShaderStageCreateInfo fragShaderStageInfo = {};
   fragShaderStageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   fragShaderStageInfo.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -378,7 +355,7 @@ void VdpPipeline::createGraphicsPipeline() {
 
   VkPipelineShaderStageCreateInfo tcShaderStageInfo = {};
   if (tessControll != "") {
-    tessControllModule = compileShader(tessControll, shaderc_tess_control_shader);
+    tessControllModule = compileShader(tessControll, VKSC_TESS_CONTROL);
     tcShaderStageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     tcShaderStageInfo.stage = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
     tcShaderStageInfo.module = tessControllModule;
@@ -388,7 +365,7 @@ void VdpPipeline::createGraphicsPipeline() {
 
   VkPipelineShaderStageCreateInfo teShaderStageInfo = {};
   if (tessEvaluation != "") {
-    tessEvaluationModule = compileShader(tessEvaluation, shaderc_tess_evaluation_shader);
+    tessEvaluationModule = compileShader(tessEvaluation, VKSC_TESS_EVALUATION);
     teShaderStageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     teShaderStageInfo.stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
     teShaderStageInfo.module = tessEvaluationModule;
@@ -398,7 +375,7 @@ void VdpPipeline::createGraphicsPipeline() {
 
   VkPipelineShaderStageCreateInfo gShaderStageInfo = {};
   if (geometry != "") {
-    geometryModule = compileShader(geometry, shaderc_geometry_shader);
+    geometryModule = compileShader(geometry, VKSC_GEOMETRY);
     gShaderStageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     gShaderStageInfo.stage = VK_SHADER_STAGE_GEOMETRY_BIT;
     gShaderStageInfo.module = geometryModule;
@@ -545,8 +522,10 @@ void VdpPipeline::createGraphicsPipeline() {
     shared->layout    = _pipelineLayout;
     shared->pipeline  = _graphicsPipeline;
     shared->built     = true;
-    LOG_DEBUG("vkp: built pipeline for id %d", (int)prgid);
   }
+  LOG_DEBUG("vkp: pipeline id %d built in %lld ms", (int)prgid,
+            (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started).count());
 }
 
 void VdpPipeline::createInputAssembly(VkPipelineInputAssemblyStateCreateInfo & inputAssembly) {

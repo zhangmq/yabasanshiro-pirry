@@ -152,6 +152,11 @@ int VkShaderAotFind(int stage, const char * text, size_t len,
 }
 
 void VkShaderAotReport(void) {
-  LOG_INFO("aot: %u shader(s) from the table, %u compiled", aot_hits,
-           aot_misses);
+#ifdef YAB_VK_AOT_ONLY
+  const char * fallback = "shaderc not linked";
+#else
+  const char * fallback = "shaderc";
+#endif
+  LOG_INFO("aot: %u shader(s) from the table, %u compiled (fallback: %s)",
+           aot_hits, aot_misses, fallback);
 }
