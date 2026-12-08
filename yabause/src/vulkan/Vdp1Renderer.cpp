@@ -629,7 +629,7 @@ void Vdp1Renderer::drawStart(void) {
   vm->reset();
 
 
-  fixVdp2Regs = Vdp2RestoreRegs(0, Vdp2Lines);
+  fixVdp2Regs = Vdp2RestoreRegs(0, Vdp2LinesRender);
   if (fixVdp2Regs == NULL) fixVdp2Regs = Vdp2Regs;
   memcpy(&baseVdp2Regs, fixVdp2Regs, sizeof(Vdp2));
   fixVdp2Regs = &baseVdp2Regs;
