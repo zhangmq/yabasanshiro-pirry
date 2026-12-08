@@ -12,6 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <string>
+#include <vector>
+
 #if defined(_WIN32)
 #include <direct.h>
 #define yab_mkdir(p) _mkdir(p)
@@ -23,6 +26,18 @@
 
 static unsigned aot_hits = 0;
 static unsigned aot_misses = 0;
+
+#ifndef YAB_VK_AOT_ONLY
+/* YAB_VK_AOTVERIFY: compile the same text with shaderc and compare it with the
+   prebuilt words.  It answers "is the module the table serves the one this
+   build would have compiled", which is the only thing that could make the
+   driver generate different code (and therefore a different frame time) than a
+   build without the table. */
+static unsigned aot_verify_same = 0;
+static unsigned aot_verify_differ = 0;
+int VkShaderCompileToSpirv(int stage, const std::string & text, const char * name,
+                           std::vector<uint32_t> * words, long long * elapsed_ms);
+#endif
 
 uint64_t VkShaderAotKey(const char * text, size_t len) {
   /* FNV-1a 64: one multiply per byte, and no state, so the same text gives the
@@ -146,6 +161,29 @@ int VkShaderAotFind(int stage, const char * text, size_t len,
 
   *code = kVkShaderBlobData + kVkShaderBlobIndex[found].offset;
   *words = kVkShaderBlobIndex[found].words;
+
+#ifndef YAB_VK_AOT_ONLY
+  if (getenv("YAB_VK_AOTVERIFY") != NULL) {
+    std::vector<uint32_t> compiled;
+    long long ms = 0;
+    if (VkShaderCompileToSpirv(stage, std::string(text, len), "aot-verify",
+                               &compiled, &ms) != 0) {
+      const bool same = compiled.size() == *words &&
+                        memcmp(compiled.data(), *code,
+                               *words * sizeof(uint32_t)) == 0;
+      if (same) {
+        aot_verify_same++;
+      } else {
+        aot_verify_differ++;
+      }
+      /* One line per module: a teardown that never happens (the front end can
+         be killed) must not swallow the answer. */
+      LOG_INFO("aot: verify stage %d, %u words: %s", stage, (unsigned)*words,
+               same ? "identical" : "DIFFERS");
+    }
+  }
+#endif
+
   aot_hits++;
   if (getenv("YAB_VK_SHADERSTATS") != NULL) {
     LOG_INFO("aot: hit  stage %d, %u bytes, key %016llx, %u words", stage,
@@ -163,4 +201,10 @@ void VkShaderAotReport(void) {
 #endif
   LOG_INFO("aot: %u shader(s) from the table, %u compiled (fallback: %s)",
            aot_hits, aot_misses, fallback);
+#ifndef YAB_VK_AOT_ONLY
+  if (aot_verify_same + aot_verify_differ != 0) {
+    LOG_INFO("aot: verify %u identical, %u different", aot_verify_same,
+             aot_verify_differ);
+  }
+#endif
 }
