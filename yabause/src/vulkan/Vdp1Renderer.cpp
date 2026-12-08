@@ -627,7 +627,6 @@ void Vdp1Renderer::drawStart(void) {
 
   msbShadowCount[drawframe] = 0;
 
-  erasePending = false;
   cpuBlitTarget = -1;
 
   YglSprite sprite;
@@ -748,12 +747,64 @@ void Vdp1Renderer::erase() {
     vkUpdateDescriptorSets(device, static_cast<uint32_t>(descriptorWrites.size()), descriptorWrites.data(), 0, nullptr);
   */
 
-  /* The command is drawn as the first thing in drawEnd()'s pass instead of
-     getting a pass of its own: the offscreen pass is shared with the sprites,
-     so a separate submission would have to run on a different frame slot and
-     could not compose with them.  See the erase draw in drawEnd(). */
-  erasePending = true;
+  VkClearValue clearValues[2];
+  clearValues[0].color = { { 0.0f, 0.0f, 0.0f, 0.0f } };
+  clearValues[1].depthStencil = { 1.0f, 0 };
+
+  VkRenderPassBeginInfo renderPassBeginInfo = vks::initializers::renderPassBeginInfo();
+  renderPassBeginInfo.renderPass = offscreenPass.renderPass;
+  renderPassBeginInfo.framebuffer = offscreenPass.frameBuffer[readframe];
+  renderPassBeginInfo.renderArea.extent.width = offscreenPass.width;
+  renderPassBeginInfo.renderArea.extent.height = offscreenPass.height;
+  renderPassBeginInfo.clearValueCount = 2;
+  renderPassBeginInfo.pClearValues = clearValues;
+
+  VkCommandBuffer cb = getNextCommandBuffer();
+
+  VkCommandBufferBeginInfo cmdBufInfo = vks::initializers::commandBufferBeginInfo();
+  //vkQueueWaitIdle(vulkan->getVulkanQueue());
+  vkBeginCommandBuffer(cb, &cmdBufInfo);
+  vkCmdBeginRenderPass(cb, &renderPassBeginInfo, VK_SUBPASS_CONTENTS_INLINE);
+
+  VkViewport viewport = vks::initializers::viewport((float)offscreenPass.width, (float)offscreenPass.height, 0.0f, 1.0f);
+  vkCmdSetViewport(cb, 0, 1, &viewport);
+
+  VkRect2D scissor = vks::initializers::rect2D(offscreenPass.width, offscreenPass.height, 0, 0);
+  vkCmdSetScissor(cb, 0, 1, &scissor);
+
+  vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+    _pipelineLayout, 0, 1, &_descriptorSet, 0, nullptr);
+
+  vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, _graphicsPipeline);
+
+  VkBuffer vertexBuffers[] = { _vertexBuffer };
+  VkDeviceSize offsets[] = { 0 };
+
+  vkCmdBindVertexBuffers(cb,
+    0, 1, vertexBuffers, offsets);
+
+  vkCmdBindIndexBuffer(cb,
+    _indexBuffer,
+    0, VK_INDEX_TYPE_UINT16);
+
+  vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+
+  vkCmdEndRenderPass(cb);
+  vkEndCommandBuffer(cb);
+
+  VkSubmitInfo submit_info{};
+  submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  submit_info.waitSemaphoreCount = 0;
+  submit_info.pWaitSemaphores = nullptr;
+  submit_info.pWaitDstStageMask = nullptr;
+  submit_info.pWaitDstStageMask = nullptr;
+  submit_info.commandBufferCount = 1;
+  submit_info.pCommandBuffers = &cb;
+  yabLibretroVkQueueSubmit(vulkan->getVulkanQueue(), 1, &submit_info, VK_NULL_HANDLE);
+  //vkQueueWaitIdle(vulkan->getVulkanQueue());
+  //vkDeviceWaitIdle(device);
 }
+
 
 void Vdp1Renderer::change() {
   u32 current_drawframe = 0;
@@ -769,10 +820,7 @@ void Vdp1Renderer::drawEnd(void) {
   VkDevice device = vulkan->getDevice();
 
   if (currentPipeLine == nullptr) {
-    int fi = drawframe;
-    if (!erasePending) {
-      return;
-    }
+    return;
   }
 
   vdp1Ubo ubo = {};
@@ -859,21 +907,6 @@ void Vdp1Renderer::drawEnd(void) {
   VkRect2D scissor = vks::initializers::rect2D(offscreenPass.width, offscreenPass.height, 0, 0);
   vkCmdSetScissor(cb, 0, 1, &scissor);
 
-  /* VDP1 erase command: a full-screen quad in the erase colour, drawn before the
-     sprites of this field (it comes first in the command list in practice).  The
-     pass starts from a cleared attachment, so the erase colour has to be put down
-     here instead of relying on content from the previous field. */
-  if (erasePending) {
-    VkBuffer eraseBuffers[] = { _vertexBuffer };
-    VkDeviceSize eraseOffset = 0;
-    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
-      _pipelineLayout, 0, 1, &_descriptorSet, 0, nullptr);
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, _graphicsPipeline);
-    vkCmdBindVertexBuffers(cb, 0, 1, eraseBuffers, &eraseOffset);
-    vkCmdBindIndexBuffer(cb, _indexBuffer, 0, VK_INDEX_TYPE_UINT16);
-    vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
-    erasePending = false;
-  }
 
   VkDeviceSize offsets[1] = { 0 };
 
