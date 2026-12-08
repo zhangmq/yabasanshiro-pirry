@@ -54,6 +54,26 @@ using shaderc::SpvCompilationResult;
 
 #define FB_COLOR_FORMAT VK_FORMAT_R8G8B8A8_UNORM
 
+/* Optional dump of the VDP1 quads that go through genPolygon(), enabled with
+   YAB_VK_TESSDUMP=<path>.  One "F <field>" line at the start of every VDP1
+   field, then one "Q ..." line per quad with the data the emission path uses
+   (subdivision count, dst, has-colors, size and the four sprite vertices).
+   Used to replay real workloads in a standalone benchmark; off by default. */
+static FILE *g_qdump = NULL;
+static int   g_qdump_ready = 0;
+static unsigned long long g_qdump_field = 0;
+
+static FILE *qdump_file(void) {
+  if (!g_qdump_ready) {
+    const char *p;
+    g_qdump_ready = 1;
+    p = getenv("YAB_VK_TESSDUMP");
+    if (p != NULL && p[0] != '\0') g_qdump = fopen(p, "w");
+  }
+  return g_qdump;
+}
+
+
 //#define ATLAS_BIAS (0)
 
 extern "C" int YglCalcTextureQ(float   *pnts, float *q);
@@ -629,7 +649,15 @@ void Vdp1Renderer::drawStart(void) {
 
   cpuBlitTarget = -1;
 
-  YglSprite sprite;
+  {
+    FILE *f = qdump_file();
+    if (f != NULL) fprintf(f, "F %llu\n", ++g_qdump_field);
+  }
+
+  /* The clip rectangles below are quads only in this renderer (the GLES backend
+     clips with glScissor), and genPolygon() reads w/h/dst/flip; leaving them
+     uninitialised made the subdivision decision depend on stack garbage. */
+  YglSprite sprite = {};
   piplelines.clear();
   sprite.vertices[0] = (s16)(Vdp1Regs->systemclipX1) * vdp1wratio;
   sprite.vertices[1] = (s16)(Vdp1Regs->systemclipY1) * vdp1hratio;
@@ -970,6 +998,36 @@ void Vdp1Renderer::drawEnd(void) {
       }
     }
   }
+
+  {
+    FILE *f = qdump_file();
+    if (f != NULL) fflush(f);
+  }
+
+  {
+    /* Optional probe for B1.  The plain quad branch indexes program->vertices
+       with uint16, so a pass that grows past 65536 vertices wraps and aliases
+       earlier geometry; count instead of clamping to find out whether any title
+       gets close.  Also reports the MSB shadow count of both slots: it is
+       accumulated for the field being drawn and sampled for the field being
+       read, so a difference means the shadow pass trails one field. */
+    const char *e = getenv("YAB_VK_B1");
+    if (e != NULL && e[0] == '1') {
+      static unsigned long long n = 0;
+      unsigned maxv = 0;
+      int over = 0;
+      for (uint32_t i = 0; i < piplelines.size(); i++) {
+        const unsigned v = (unsigned)piplelines[i]->vertices.size();
+        if (v > maxv) maxv = v;
+        if (v > 65536u) over++;
+      }
+      LOGI("vkb1: field=%llu pipes=%d maxverts=%u over=%d shadows=%d/%d sdctl=%04X",
+           ++n, (int)piplelines.size(), maxv, over,
+           msbShadowCount[drawframe], msbShadowCount[readframe],
+           (unsigned)baseVdp2Regs.SDCTL);
+    }
+  }
+
   vkCmdEndRenderPass(cb);
 
 
@@ -3803,7 +3861,7 @@ static int Vdp1QuadTessCount(const YglSprite * input, int has_colors, POLYGONMOD
 }
 
 int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * colors, TextureCache * c, int cash_flg) {
-  unsigned int x, y;
+  unsigned int x = 0, y = 0;
   VdpPipeline *program;
   float * vtxa;
   float q[4];
@@ -3888,7 +3946,24 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
     program = currentPipeLine;
   }
 
-  
+  /* One program object holds at most 65536 vertices (the index buffer is
+     uint16).  When the next quad does not fit, close this object and continue
+     in a fresh one: the subdivision level must not depend on how much geometry
+     came before it, because the GLES renderer has no such limit and its grid is
+     the reference.  YAB_VK_VBUDGET lowers the limit for testing the split. */
+  auto splitIfFull = [&](size_t add) {
+    static size_t limit = 0;
+    if (limit == 0) {
+      const char *e = getenv("YAB_VK_VBUDGET");
+      limit = (e != NULL && e[0] != '\0') ? (size_t)strtoul(e, NULL, 10) : 65536u;
+      if (limit < 8u) limit = 8u;
+    }
+    if (program->vertices.size() + add <= limit) return;
+    piplelines.push_back(program);
+    program = pipleLineFactory->getPipeline(prg, vulkan, tm, vm);
+    currentPipeLine = program;
+  };
+
 
   Vertex tmp[4];
   tmp[0].pos[0] = input->vertices[0];
@@ -3984,7 +4059,10 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
     tmp[3].texCoord[2] = 0.0f;
     tmp[3].texCoord[3] = 1.0f;
 
-    int lastVertex = program->vertices.size();
+    int lastVertex;
+
+    splitIfFull(4);
+    lastVertex = program->vertices.size();
 
     program->indices.push_back(lastVertex + 0);
     program->indices.push_back(lastVertex + 1);
@@ -4004,9 +4082,22 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
        texel units here (the vertex shader divides by u_texsize) and q is 1,
        exactly like YglTriangleGrowShading_in. */
     {
-      int qtess = Vdp1QuadTessCount(input, colors != NULL, proygonMode);
-      while (qtess > 2 && program->vertices.size() + (size_t)6 * qtess * qtess > 60000u)
-        qtess >>= 1;         /* uint16 indices: keep the pass inside one block */
+      int qtess = 1;
+      /* The clip rectangles are not VDP1 sprites and are never subdivided
+         (the clip path of the GLES backend does not go through its grid). */
+      if (prg != PG_VDP1_SYSTEM_CLIP && prg != PG_VDP1_USER_CLIP)
+        qtess = Vdp1QuadTessCount(input, colors != NULL, proygonMode);
+      if (qtess > 1)
+        splitIfFull((size_t)6 * qtess * qtess);
+      {
+        FILE *f = qdump_file();
+        if (f != NULL) {
+          const float *v = input->vertices;
+          fprintf(f, "Q %d %d %d %d %d %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f\n",
+                  qtess, input->dst, colors != NULL, input->w, input->h,
+                  v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+        }
+      }
       if (qtess > 1) {
         const float * v = input->vertices;
         const int T = qtess;
@@ -4103,7 +4194,10 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
     }
 
 
-    int lastVertex = program->vertices.size();
+    int lastVertex;
+
+    splitIfFull(4);
+    lastVertex = program->vertices.size();
 
     program->indices.push_back(lastVertex + 0);
     program->indices.push_back(lastVertex + 1);
