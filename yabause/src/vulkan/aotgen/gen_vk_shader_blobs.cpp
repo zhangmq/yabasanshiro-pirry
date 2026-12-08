@@ -65,8 +65,17 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "usage: %s <dump-dir> [VkShaderBlobs.h]\n", argv[0]);
     return 2;
   }
-  const string dir = argv[1];
-  const string out_path = (argc > 2) ? argv[2] : "VkShaderBlobs.h";
+  bool strict = false;
+  int argi = 1;
+  for (; argi < argc && strncmp(argv[argi], "--", 2) == 0; argi++) {
+    if (strcmp(argv[argi], "--strict") == 0) strict = true;
+  }
+  if (argi >= argc) {
+    fprintf(stderr, "usage: %s [--strict] <dump-dir> [VkShaderBlobs.h]\n", argv[0]);
+    return 2;
+  }
+  const string dir = argv[argi];
+  const string out_path = (argi + 1 < argc) ? argv[argi + 1] : "VkShaderBlobs.h";
 
   vector<string> files;
   {
@@ -204,5 +213,11 @@ int main(int argc, char ** argv) {
   printf("%u shader(s), %u word(s) of SPIR-V (%.1f KiB), %d discarded -> %s\n",
          (unsigned)entries.size(), (unsigned)total_words,
          total_words * 4.0 / 1024.0, failed, out_path.c_str());
-  return failed == 0 ? 0 : 1;
+  /* A dump may contain combinations that were never valid GLSL: the RBG
+     enumeration writes the whole cross product, and some pairings of a base
+     program with a colour snippet do not type-check.  They are dropped, which
+     is what the list above is for.  --strict turns a single drop into a
+     failure, for a dump that is supposed to be all real shaders. */
+  if (strict && failed != 0) return 1;
+  return 0;
 }

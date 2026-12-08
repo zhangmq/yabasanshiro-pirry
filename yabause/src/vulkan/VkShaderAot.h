@@ -43,6 +43,12 @@ uint64_t VkShaderAotKey(const char * text, size_t len);
 int VkShaderAotFind(int stage, const char * text, size_t len,
                     const uint32_t ** code, uint32_t * words);
 
+/* Writes `text` to the dump directory when YAB_VK_SHADERDUMP names one, without
+   looking it up and without compiling it.  Used to enumerate shader
+   combinations that only a game would otherwise reach: the generator then
+   builds them into the table so they are covered from the first run. */
+void VkShaderAotDumpText(int stage, const char * text, size_t len);
+
 /* One line with the hit/miss totals, logged when the renderer shuts down. */
 void VkShaderAotReport(void);
 

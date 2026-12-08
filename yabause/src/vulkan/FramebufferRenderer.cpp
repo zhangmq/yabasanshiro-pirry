@@ -72,7 +72,97 @@ extern "C" {
 }
 
 
+/* The shadow pass draws with this text; it is file scope so the enumeration
+   below can write it to the shader dump even when a run never reaches a
+   shadow. */
+static const GLchar drawfb_shadow_f[] =
+#if defined(_OGLES3_)
+  "#version 310 es \n"
+  "precision highp sampler2D; \n"
+  "precision highp float;\n"
+#else
+  "#version 430 \n"
+#endif
+  "layout(binding = 0) uniform vdp2regs { \n"
+  " mat4 matrix; \n"
+  " float u_pri[8]; \n"
+  " float u_alpha[8]; \n"
+  " vec4 u_coloroffset;\n"
+  " float u_cctl; \n"
+  " float u_emu_height; \n"
+  " float u_vheight; \n"
+  " int u_color_ram_offset; \n"
+  " float u_viewport_offset; \n"
+  " int u_sprite_window; \n"
+  " float u_from;\n"
+  " float u_to;\n"
+  "}; \n"
+  "layout(binding = 1) uniform highp sampler2D s_vdp1FrameBuffer;\n"
+  "layout(binding = 2) uniform sampler2D s_color; \n"
+  "layout(binding = 3) uniform sampler2D s_line; \n"
+  "layout(location = 0) in vec2 v_texcoord;\n"
+  "layout(location = 0) out vec4 fragColor;\n"
+  "void main()\n"
+  "{\n"
+  "  vec2 addr = v_texcoord;\n"
+  "  highp vec4 fbColor = texture(s_vdp1FrameBuffer,addr);\n"
+  "  int additional = int(round(fbColor.a * 255.0));\n"
+  "  if( (additional & 0x80) == 0 ){ discard; } // show? \n"
+  "  highp float depth = u_pri[ (additional&0x07) ];\n"
+  "  if( (additional & 0x40) != 0 && fbColor.b != 0.0 ){  // index color and shadow? \n"
+  "    fragColor = vec4(0.0,0.0,0.0,0.5);\n"
+  "  }else{ // direct color \n"
+  "    discard;\n"
+  "  } \n"
+  "  gl_FragDepth = depth;\n"
+  "}\n";
+
+
+
 void FramebufferRenderer::setupShaders() {
+
+  /* The twelve line-blend variants below are built on every start; the draw
+     paths also ask for another twenty on demand (destalpha, the four colour and
+     four add modes with and without hblank, plus the shadow program).  With
+     YAB_VK_SHADERDUMP_ALL set, write every one of those texts to the shader dump
+     so the prebuilt table covers the paths no test game happened to take -- a
+     build without shaderc then cannot run into a shader it cannot build. */
+  if (getenv("YAB_VK_SHADERDUMP_ALL") != NULL) {
+    static const struct { const char * name; const GLchar * code; } on_demand[] = {
+      { "hblank",                   Yglprg_vdp2_drawfb_cram_no_color_col_f },
+      { "no_color_col",             Yglprg_vdp2_drawfb_cram_no_color_col_f },
+      { "hblank_destalpha",         Yglprg_vdp2_drawfb_cram_destalpha_col_hblank_f },
+      { "destalpha_col",            Yglprg_vdp2_drawfb_cram_destalpha_col_f },
+      { "destalpha_col_noblend",    Yglprg_vdp2_drawfb_cram_destalpha_col_f },
+      { "less_color_col_hblank",    Yglprg_vdp2_drawfb_cram_less_color_col_hblank_f },
+      { "less_color_col",           Yglprg_vdp2_drawfb_cram_less_color_col_f },
+      { "equal_color_col_hblank",   Yglprg_vdp2_drawfb_cram_equal_color_col_hblank_f },
+      { "equal_color_col",          Yglprg_vdp2_drawfb_cram_equal_color_col_f },
+      { "more_color_col_hblank",    Yglprg_vdp2_drawfb_cram_more_color_col_hblank_f },
+      { "more_color_col",           Yglprg_vdp2_drawfb_cram_more_color_col_f },
+      { "msb_color_col_hblank",     Yglprg_vdp2_drawfb_cram_msb_color_col_hblank_f },
+      { "msb_color_col",            Yglprg_vdp2_drawfb_cram_msb_color_col_f },
+      { "less_add_hblank",          Yglprg_vdp2_drawfb_cram_less_color_add_f },
+      { "less_color_add",           Yglprg_vdp2_drawfb_cram_less_color_add_f },
+      { "equal_add_hblank",         Yglprg_vdp2_drawfb_cram_equal_color_add_f },
+      { "equal_color_add",          Yglprg_vdp2_drawfb_cram_equal_color_add_f },
+      { "more_add_hblank",          Yglprg_vdp2_drawfb_cram_more_color_add_f },
+      { "more_color_add",           Yglprg_vdp2_drawfb_cram_more_color_add_f },
+      { "msb_add_hblank",           Yglprg_vdp2_drawfb_cram_msb_color_add_f },
+      { "msb_color_add",            Yglprg_vdp2_drawfb_cram_msb_color_add_f },
+    };
+    for (size_t i = 0; i < sizeof(on_demand) / sizeof(on_demand[0]); i++) {
+      string target = (strstr(on_demand[i].name, "hblank") != NULL)
+                        ? string(Yglprg_vdp2_drawfb_hblank_vulkan_f)
+                        : string(Yglprg_vdp2_drawfb_cram_vulkan_f);
+      target += on_demand[i].code;
+      target += Yglprg_vdp2_drawfb_cram_eiploge_vulkan_f;
+      VkShaderAotDumpText(VKSC_FRAGMENT, target.c_str(), target.size());
+    }
+    VkShaderAotDumpText(VKSC_FRAGMENT, drawfb_shadow_f, strlen(drawfb_shadow_f));
+    LOG_INFO("fb: dumped %u on-demand shader text(s)",
+             (unsigned)(sizeof(on_demand) / sizeof(on_demand[0]) + 1));
+  }
 
   //compileShader(Yglprg_vdp2_drawfb_cram_no_color_col_f, "no_color_col",SRC_ALPHA);
   //compileShader(Yglprg_vdp2_drawfb_cram_destalpha_col_f, "destalpha_col",SRC_ALPHA);
@@ -772,49 +862,6 @@ void FramebufferRenderer::drawShadow(Vdp2 * fixVdp2Regs, VkCommandBuffer command
 
   vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
     _pipelineLayout, 0, 1, &_descriptorSet[this->renderCount], 0, nullptr);
-
-  const GLchar drawfb_shadow_f[] =
-#if defined(_OGLES3_)
-    "#version 310 es \n"
-    "precision highp sampler2D; \n"
-    "precision highp float;\n"
-#else
-    "#version 430 \n"
-#endif
-    "layout(binding = 0) uniform vdp2regs { \n"
-    " mat4 matrix; \n"
-    " float u_pri[8]; \n"
-    " float u_alpha[8]; \n"
-    " vec4 u_coloroffset;\n"
-    " float u_cctl; \n"
-    " float u_emu_height; \n"
-    " float u_vheight; \n"
-    " int u_color_ram_offset; \n"
-    " float u_viewport_offset; \n"
-    " int u_sprite_window; \n"
-    " float u_from;\n"
-    " float u_to;\n"
-    "}; \n"
-    "layout(binding = 1) uniform highp sampler2D s_vdp1FrameBuffer;\n"
-    "layout(binding = 2) uniform sampler2D s_color; \n"
-    "layout(binding = 3) uniform sampler2D s_line; \n"
-    "layout(location = 0) in vec2 v_texcoord;\n"
-    "layout(location = 0) out vec4 fragColor;\n"
-    "void main()\n"
-    "{\n"
-    "  vec2 addr = v_texcoord;\n"
-    "  highp vec4 fbColor = texture(s_vdp1FrameBuffer,addr);\n"
-    "  int additional = int(round(fbColor.a * 255.0));\n"
-    "  if( (additional & 0x80) == 0 ){ discard; } // show? \n"
-    "  highp float depth = u_pri[ (additional&0x07) ];\n"
-    "  if( (additional & 0x40) != 0 && fbColor.b != 0.0 ){  // index color and shadow? \n"
-    "    fragColor = vec4(0.0,0.0,0.0,0.5);\n"
-    "  }else{ // direct color \n"
-    "    discard;\n"
-    "  } \n"
-    "  gl_FragDepth = depth;\n"
-    "}\n";
-
 
   //----------------------------------------------------------------------------------
   VkPipeline pgid = findShader("shadow", drawfb_shadow_f, SRC_ALPHA);

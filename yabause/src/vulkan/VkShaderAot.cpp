@@ -83,6 +83,10 @@ static void aot_dump(int stage, const char * text, size_t len, uint64_t key) {
            (unsigned)len, (unsigned long long)key);
 }
 
+void VkShaderAotDumpText(int stage, const char * text, size_t len) {
+  aot_dump(stage, text, len, VkShaderAotKey(text, len));
+}
+
 int VkShaderAotFind(int stage, const char * text, size_t len,
                     const uint32_t ** code, uint32_t * words) {
   uint64_t key = VkShaderAotKey(text, len);

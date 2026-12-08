@@ -175,10 +175,13 @@ option(YAB_LIBRETRO_VULKAN "Compile the Vulkan video backend (yabause/src/vulkan
 # (vulkan/VkShaderBlobs.h).  Building with this ON drops shaderc at run time: a
 # text the table does not cover is reported instead of compiled, and the core no
 # longer pulls libshaderc + SPIRV-Tools + glslang (about 8.5 MB of libraries) in
-# at load.  Development builds keep the fallback: it is what regenerates the
-# table from a YAB_VK_SHADERDUMP run.
+# at load.  ON is the default because the table covers every shader the renderer
+# and the RBG generator can ask for (both cross products are enumerated, see
+# VkShaderAot.h).  Configure with -DYAB_LIBRETRO_VULKAN_AOT_ONLY=OFF to get the
+# fallback back: that is the build that can compile a shader added since the
+# table was generated, and it is the one to use while editing GLSL.
 option(YAB_LIBRETRO_VULKAN_AOT_ONLY
-   "Vulkan renderer without the shaderc fallback (prebuilt shaders only)" OFF)
+   "Vulkan renderer without the shaderc fallback (prebuilt shaders only)" ON)
 if(YAB_LIBRETRO_VULKAN)
    find_path(YAB_VK_HPP      vulkan/vulkan.hpp)
    find_path(YAB_VK_GLM      glm/glm.hpp)

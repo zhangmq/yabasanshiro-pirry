@@ -2710,6 +2710,11 @@ public:
    can be configured without shaderc at all. */
 #include "vulkan/VkShaderAot.h"
 #include "vulkan/VkShaderCompile.h"
+#include <cstdlib>
+
+/* Defined next to compile_color_dot() below; init() calls it to enumerate the
+   RBG shader combinations when YAB_VK_SHADERDUMP_ALL is set. */
+static void dump_all_rbg_shader_texts();
 
 RBGGeneratorVulkan::RBGGeneratorVulkan() {
 
@@ -2739,6 +2744,11 @@ void RBGGeneratorVulkan::init(VIDVulkan * vulkan, int width, int height) {
     int length = sizeof(prg_generate_rbg_base) + 256;
     snprintf(prg_generate_rbg, length, prg_generate_rbg_base, 16, 16);
   }
+
+  /* After the substitution above: every base program starts with that buffer,
+     so enumerating before it would compose texts with an empty first line. */
+  dump_all_rbg_shader_texts();
+
   if (queue) return;
 
   //queue = vk::Queue(vulkan->getVulkanQueue()); //d.getQueue(vulkan->getVulkanComputeQueueFamilyIndex(), 0);
@@ -3060,6 +3070,70 @@ vk::Pipeline RBGGeneratorVulkan::compile_color_dot(
   d.destroyShaderModule(vk::ShaderModule(shaderModule));
 
   return rtn;
+}
+
+/* The VDP2 line-colour path picks one of these base programs and pairs it with
+   one colour snippet and one dot snippet (compile_color_dot() takes both as
+   arguments).  update() has 104 call sites that pick from exactly this set;
+   enumerating the cross product writes every combination to the shader dump
+   (YAB_VK_SHADERDUMP_ALL=1), so the prebuilt table also covers the
+   combinations no test game happened to reach. */
+#define RBG_BASE(A) { A, (int)(sizeof(A) / sizeof((A)[0])) }
+static const struct { const GLchar ** base; int size; } rbg_bases[] = {
+  RBG_BASE(a_prg_rbg_0_2w_bitmap),
+  RBG_BASE(a_prg_rbg_0_2w_p1_4bpp),
+  RBG_BASE(a_prg_rbg_0_2w_p2_4bpp),
+  RBG_BASE(a_prg_rbg_0_2w_p1_8bpp),
+  RBG_BASE(a_prg_rbg_0_2w_p2_8bpp),
+  RBG_BASE(a_prg_rbg_1_2w_bitmap),
+  RBG_BASE(a_prg_rbg_1_2w_p1_4bpp),
+  RBG_BASE(a_prg_rbg_1_2w_p2_4bpp),
+  RBG_BASE(a_prg_rbg_1_2w_p1_8bpp),
+  RBG_BASE(a_prg_rbg_1_2w_p2_8bpp),
+  RBG_BASE(a_prg_rbg_2_2w_bitmap),
+  RBG_BASE(a_prg_rbg_2_2w_p1_4bpp),
+  RBG_BASE(a_prg_rbg_2_2w_p2_4bpp),
+  RBG_BASE(a_prg_rbg_2_2w_p1_8bpp),
+  RBG_BASE(a_prg_rbg_2_2w_p2_8bpp),
+  RBG_BASE(a_prg_rbg_3_2w_bitmap),
+  RBG_BASE(a_prg_rbg_3_2w_p1_4bpp),
+  RBG_BASE(a_prg_rbg_3_2w_p2_4bpp),
+  RBG_BASE(a_prg_rbg_3_2w_p1_8bpp),
+  RBG_BASE(a_prg_rbg_3_2w_p2_8bpp),
+};
+#undef RBG_BASE
+
+static const char * const rbg_colors[] = {
+  prg_rbg_getcolor_4bpp,
+  prg_rbg_getcolor_8bpp,
+  prg_rbg_getcolor_16bpp_palette,
+  prg_rbg_getcolor_16bpp_rbg,
+  prg_rbg_getcolor_32bpp_rbg,
+};
+
+static const char * const rbg_dots[] = {
+  prg_generate_rbg_end,
+  prg_generate_rbg_line_end,
+};
+
+static void dump_all_rbg_shader_texts() {
+  if (getenv("YAB_VK_SHADERDUMP_ALL") == NULL) return;
+  unsigned count = 0;
+  for (size_t b = 0; b < sizeof(rbg_bases) / sizeof(rbg_bases[0]); b++) {
+    for (size_t c = 0; c < sizeof(rbg_colors) / sizeof(rbg_colors[0]); c++) {
+      for (size_t d = 0; d < sizeof(rbg_dots) / sizeof(rbg_dots[0]); d++) {
+        std::string target;
+        /* Same composition as compile_color_dot(): everything but the last two
+           slots, then the colour snippet, then the dot snippet. */
+        for (int i = 0; i < rbg_bases[b].size - 2; i++) target += rbg_bases[b].base[i];
+        target += rbg_colors[c];
+        target += rbg_dots[d];
+        VkShaderAotDumpText(VKSC_COMPUTE, target.c_str(), target.size());
+        count++;
+      }
+    }
+  }
+  LOG_INFO("rbg: dumped %u compute shader combination(s)", count);
 }
 
 void RBGGeneratorVulkan::update(VIDVulkan::RBGDrawInfo * rbg, const vdp2rotationparameter_struct & paraa, const vdp2rotationparameter_struct & parab){
