@@ -294,6 +294,10 @@ protected:
 
   int msbShadowCount[2] = {};
 
-  POLYGONMODE proygonMode;
+  /* Set from the video core's polygon mode.  It used to be left uninitialised
+     until a mode *change* arrived, so the first renderer of a session ran the
+     subdivision decision on stack garbage whenever the configured mode already
+     equalled the VIDVulkan default. */
+  POLYGONMODE proygonMode = PERSPECTIVE_CORRECTION;
 
 };

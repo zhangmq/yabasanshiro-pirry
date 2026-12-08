@@ -262,6 +262,11 @@ int VIDVulkan::init(void)
   vm->init(1024 * 128, 1024 * 128);
 
   vdp1 = new Vdp1Renderer(_device_width, _device_height, this);
+  /* Apply the configured mode now: the setting handler only propagates a
+     *change*, and a renderer created while the mode already equals the default
+     used to keep whatever was in the field (uninitialised). */
+  vdp1->setPolygonMode(polygonMode);
+  Vdp1GroundShading::polygonMode = polygonMode;
   vdp1->setUp();
 
   windowRenderer = new WindowRenderer(vdp2width, vdp2height, this);
