@@ -812,11 +812,7 @@ void Vdp1Renderer::erase() {
   vkCmdBindVertexBuffers(cb,
     0, 1, vertexBuffers, offsets);
 
-  vkCmdBindIndexBuffer(cb,
-    _indexBuffer,
-    0, VK_INDEX_TYPE_UINT16);
-
-  vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+  vkCmdDraw(cb, 6, 1, 0, 0);
 
   vkCmdEndRenderPass(cb);
   vkEndCommandBuffer(cb);
@@ -987,11 +983,9 @@ void Vdp1Renderer::drawEnd(void) {
 
       vkCmdBindVertexBuffers(cb, 0, 1, vertexBuffers, offsets);
 
-      vkCmdBindIndexBuffer(cb,
-        vm->getIndexBuffer(piplelines[i]->vectexBlock),
-        piplelines[i]->indexOffset, VK_INDEX_TYPE_UINT16);
-
-      vkCmdDrawIndexed(cb, piplelines[i]->indexSize, 1, 0, 0, 0);
+      /* Vertices are emitted in triangle order, so no index buffer is needed
+         (the GLES path draws the same way). */
+      vkCmdDraw(cb, piplelines[i]->vertexSize, 1, 0, 0);
 
       if (piplelines[i]->prgid != PG_VDP1_SYSTEM_CLIP && piplelines[i]->prgid != PG_VDP1_USER_CLIP) {
         this->cpuFramebufferWriteCount[0] = 0;
@@ -2045,7 +2039,6 @@ void Vdp1Renderer::genClearPipeline() {
   VkDevice device = vulkan->getDevice();
 
   std::vector<Vertex> vertices;
-  std::vector<uint16_t> indices;
 
   Vertex a(glm::vec4(-1.0f, -1.0f, 0.0f, 1.0f), glm::vec4(0.0f, 0.0f, 0.0f, 0.0f), glm::vec4(0.0f, 1.0f, 0.0f, 1.0f));
   vertices.push_back(a);
@@ -2053,8 +2046,10 @@ void Vdp1Renderer::genClearPipeline() {
   vertices.push_back(b);
   Vertex c(glm::vec4(1.0f, 1.0f, 0.0f, 1.0f), glm::vec4(0.0f, 0.0f, 0.0f, 0.0f), glm::vec4(1.0f, 0.0f, 0.0f, 1.0f));
   vertices.push_back(c);
+  vertices.push_back(c);              /* second triangle: c, d, a */
   Vertex d(glm::vec4(-1.0f, 1.0f, 0.0f, 1.0f), glm::vec4(0.0f, 0.0f, 0.0f, 0.0f), glm::vec4(0.0f, 0.0f, 0.0f, 1.0f));
   vertices.push_back(d);
+  vertices.push_back(a);
 
   VkDeviceSize bufferSize = sizeof(vertices[0]) * vertices.size();
 
@@ -2076,35 +2071,6 @@ void Vdp1Renderer::genClearPipeline() {
     _vertexBuffer, _vertexBufferMemory);
 
   vulkan->copyBuffer(stagingBuffer, _vertexBuffer, bufferSize);
-
-  vkDestroyBuffer(device, stagingBuffer, nullptr);
-  vkFreeMemory(device, stagingBufferMemory, nullptr);
-
-
-  indices.push_back(0);
-  indices.push_back(1);
-  indices.push_back(2);
-  indices.push_back(2);
-  indices.push_back(3);
-  indices.push_back(0);
-
-  bufferSize = sizeof(indices[0]) * indices.size();
-
-  vulkan->createBuffer(bufferSize,
-    VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-    stagingBuffer,
-    stagingBufferMemory);
-
-  vkMapMemory(device, stagingBufferMemory, 0, bufferSize, 0, &data);
-  memcpy(data, indices.data(), (size_t)bufferSize);
-  vkUnmapMemory(device, stagingBufferMemory);
-
-  vulkan->createBuffer(bufferSize,
-    VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, _indexBuffer, _indexBufferMemory);
-
-  vulkan->copyBuffer(stagingBuffer, _indexBuffer, bufferSize);
 
   vkDestroyBuffer(device, stagingBuffer, nullptr);
   vkFreeMemory(device, stagingBufferMemory, nullptr);
@@ -3821,24 +3787,6 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
     program = currentPipeLine;
   }
 
-  /* One program object holds at most 65536 vertices (the index buffer is
-     uint16).  When the next quad does not fit, close this object and continue
-     in a fresh one: the subdivision level must not depend on how much geometry
-     came before it, because the GLES renderer has no such limit and its grid is
-     the reference.  YAB_VK_VBUDGET lowers the limit for testing the split. */
-  auto splitIfFull = [&](size_t add) {
-    static size_t limit = 0;
-    if (limit == 0) {
-      const char *e = getenv("YAB_VK_VBUDGET");
-      limit = (e != NULL && e[0] != '\0') ? (size_t)strtoul(e, NULL, 10) : 65536u;
-      if (limit < 8u) limit = 8u;
-    }
-    if (program->vertices.size() + add <= limit) return;
-    piplelines.push_back(program);
-    program = pipleLineFactory->getPipeline(prg, vulkan, tm, vm);
-    currentPipeLine = program;
-  };
-
 
   Vertex tmp[4];
   tmp[0].pos[0] = input->vertices[0];
@@ -3934,15 +3882,6 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
     tmp[3].texCoord[2] = 0.0f;
     tmp[3].texCoord[3] = 1.0f;
 
-    int lastVertex;
-
-    splitIfFull(4);
-    lastVertex = program->vertices.size();
-
-    program->indices.push_back(lastVertex + 0);
-    program->indices.push_back(lastVertex + 1);
-    program->indices.push_back(lastVertex + 2);
-    program->indices.push_back(lastVertex + 3);
     program->vertices.push_back(tmp[0]);
     program->vertices.push_back(tmp[1]);
     program->vertices.push_back(tmp[2]);
@@ -3962,8 +3901,6 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
          (the clip path of the GLES backend does not go through its grid). */
       if (prg != PG_VDP1_SYSTEM_CLIP && prg != PG_VDP1_USER_CLIP)
         qtess = Vdp1TessGridSize(input, colors != NULL, proygonMode);
-      if (qtess > 1)
-        splitIfFull((size_t)6 * qtess * qtess);
       {
         FILE *f = qdump_file();
         if (f != NULL) {
@@ -4002,8 +3939,6 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
             const int   cpv2[6] = { 0, 0, 1, 0, 1, 1 };
             const float s0 = tmp[0].texCoord[0] + s_step * tu;
             const float t0 = tmp[0].texCoord[1] + t_step * tv;
-            const int base = (int)program->vertices.size();
-
             for (int k = 0; k < 6; k++) {
               Vertex nv;
               nv.pos[0] = cpx[k];  nv.pos[1] = cpy[k];
@@ -4022,12 +3957,6 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
               }
               program->vertices.push_back(nv);
             }
-            program->indices.push_back((uint16_t)(base + 0));
-            program->indices.push_back((uint16_t)(base + 1));
-            program->indices.push_back((uint16_t)(base + 2));
-            program->indices.push_back((uint16_t)(base + 3));
-            program->indices.push_back((uint16_t)(base + 4));
-            program->indices.push_back((uint16_t)(base + 5));
           }
         }
         return 0;
@@ -4069,22 +3998,14 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
     }
 
 
-    int lastVertex;
-
-    splitIfFull(4);
-    lastVertex = program->vertices.size();
-
-    program->indices.push_back(lastVertex + 0);
-    program->indices.push_back(lastVertex + 1);
-    program->indices.push_back(lastVertex + 2);
-    program->indices.push_back(lastVertex + 2);
-    program->indices.push_back(lastVertex + 3);
-    program->indices.push_back(lastVertex + 0);
-
+    /* Six vertices in triangle order: the VDP1 path has no index buffer (see
+       the comment on the grid below). */
     program->vertices.push_back(tmp[0]);
     program->vertices.push_back(tmp[1]);
     program->vertices.push_back(tmp[2]);
+    program->vertices.push_back(tmp[2]);
     program->vertices.push_back(tmp[3]);
+    program->vertices.push_back(tmp[0]);
   }
 
   return 0;

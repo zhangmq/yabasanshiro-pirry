@@ -251,8 +251,6 @@ protected:
 
   VkBuffer _vertexBuffer;
   VkDeviceMemory _vertexBufferMemory;
-  VkBuffer _indexBuffer;
-  VkDeviceMemory _indexBufferMemory;
   VkBuffer _clearUniformBuffer;
   VkDeviceMemory _clearUniformBufferMemory;
   VkDescriptorSet _descriptorSet;
