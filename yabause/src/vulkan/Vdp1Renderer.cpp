@@ -4067,6 +4067,14 @@ void Vdp1Renderer::readFrameBuffer(u32 type, u32 addr, void * out) {
   }
 
   VkDevice device = vulkan->getDevice();
+  /* The readback is cached for the field.  If the system clip grew after it was
+     taken, the cached area can be smaller than the pixel being read; drop the
+     cache so the block below takes it again at the current size instead of
+     indexing past the mapped image. */
+  if (offscreenPass.color[drawframe].readed &&
+      ((int)Pix >= dstWidth || (int)Line >= dstHeight)) {
+    offscreenPass.color[drawframe].readed = false;
+  }
   if (offscreenPass.color[drawframe].readed == false) {
 
     VkImage srcImage = offscreenPass.color[drawframe].image;
