@@ -38,7 +38,13 @@ extern u32 g_vdp1_decode_gen;
 TextureManager::~TextureManager() {
   const VkDevice device = vulkan->getDevice();
 
+#ifndef __LIBRETRO__
+  /* Standalone: nothing fences the queue for the staging buffer.  The libretro
+     teardown idles the device once (VIDVulkan::deInit) before deleting this,
+     and that is the only place the manager is destroyed, so a second wait here
+     would only stall again. */
   vkQueueWaitIdle(vulkan->getVulkanQueue());
+#endif
 
   if (_uploadFence != VK_NULL_HANDLE) {
     vkDestroyFence(device, _uploadFence, nullptr);

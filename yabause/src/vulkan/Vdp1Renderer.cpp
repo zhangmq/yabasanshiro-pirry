@@ -227,8 +227,13 @@ void Vdp1Renderer::changeResolution(int width, int height) {
   this->width = width;
   this->height = height;
 
-  vkQueueWaitIdle(vulkan->getVulkanQueue());
   VkDevice device = vulkan->getDevice();
+#ifndef __LIBRETRO__
+  /* Standalone: this can run without a preceding device wait.  The libretro
+     caller is Vdp2DrawStart's mode change, which has already idled the device
+     through the front end's helper, so waiting again here is redundant. */
+  vkQueueWaitIdle(vulkan->getVulkanQueue());
+#endif
 
   vkDestroySampler(device, offscreenPass.sampler, nullptr);
   vkDestroyImage(device, offscreenPass.color[0].image, nullptr);

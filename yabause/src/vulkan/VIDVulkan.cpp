@@ -328,6 +328,14 @@ int VIDVulkan::init(void)
 
 void VIDVulkan::deInit(void)
 {
+#ifdef __LIBRETRO__
+  /* Everything below destroys objects a submitted command buffer may still be
+     using.  The front end does not fence the core's submissions for it, so wait
+     for the device once, through the helper that holds lock_queue, before the
+     first destroy.  The per-object waits this path used to have are gone. */
+  yabLibretroVkDeviceWaitIdle(getDevice());
+#endif
+
   if (vdp1 != nullptr) {
     delete vdp1;
     vdp1 = nullptr;
@@ -7417,8 +7425,12 @@ void VIDVulkan::generateSubRenderTarget(int width, int height) {
 
 void VIDVulkan::freeSubRenderTarget() {
 
-  vkQueueWaitIdle(getVulkanQueue());
   VkDevice device = getDevice();
+#ifndef __LIBRETRO__
+  /* Standalone: wait here.  The libretro callers are the mode change in
+     Vdp2DrawStart and deInit, both of which have idled the device already. */
+  vkQueueWaitIdle(getVulkanQueue());
+#endif
 
   if (subRenderTarget.sampler != VK_NULL_HANDLE) {
     vkDestroySampler(device, subRenderTarget.sampler, nullptr); subRenderTarget.sampler = VK_NULL_HANDLE;
