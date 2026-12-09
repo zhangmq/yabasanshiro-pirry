@@ -64,7 +64,10 @@ public:
   VkFormat getColorFormat() {
     return _surface_format.format;
   }
-#if defined(__ANDROID__)  
+/* The Android branch belongs to the standalone app, which owns an
+   ANativeWindow.  A libretro build takes its surface from the front end, so it
+   uses the same path as every other libretro target. */
+#if defined(__ANDROID__) && !defined(__LIBRETRO__)
   void setNativeWindow(void * nativeWindow) {
     window = (ANativeWindow*)nativeWindow;
   }

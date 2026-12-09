@@ -42,7 +42,11 @@
 #include "log.h"
 #include <pthread.h>
 #include <signal.h>
+/* Not on Android: a core does not install handlers there (see
+   retro_set_environment), so the backtrace code is not compiled either. */
+#if !defined(__ANDROID__)
 #include <execinfo.h>
+#endif
 #include <unistd.h>
 #include <time.h>
 #include <GLES3/gl3.h>
@@ -1582,7 +1586,10 @@ static struct retro_hw_render_callback hw;
 
 
 /* Crash evidence: a segfault here otherwise leaves nothing but a dead process.
-   The backtrace goes to stderr, which the frontend redirects into its log. */
+   The backtrace goes to stderr, which the frontend redirects into its log.
+   Android has its own crash reporting (see retro_set_environment), so none of
+   this is compiled for it. */
+#if !defined(__ANDROID__)
 static void crash_handler(int sig)
 {
    void *bt[32];
@@ -1592,6 +1599,7 @@ static void crash_handler(int sig)
    backtrace_symbols_fd(bt, n, 2);
    _exit(128 + sig);
 }
+#endif
 
 RETRO_API void retro_set_environment(retro_environment_t cb)
 {
@@ -1602,14 +1610,20 @@ RETRO_API void retro_set_environment(retro_environment_t cb)
    {
       static int installed;
       if (!installed) {
+         /* Android: fatal signals are left to the platform's crash reporter
+            (debuggerd).  A handler installed by the app hides the crash from it
+            (no tombstone), and the platform's unwinder is the one that can walk
+            the thread that actually faulted. */
+#if !defined(__ANDROID__)
          struct sigaction sa;
-         installed = 1;
          memset(&sa, 0, sizeof(sa));
          sa.sa_handler = crash_handler;
          sa.sa_flags = SA_RESETHAND;
          sigaction(SIGSEGV, &sa, NULL);
          sigaction(SIGABRT, &sa, NULL);
          sigaction(SIGBUS, &sa, NULL);
+#endif
+         installed = 1;
       }
    }
 
