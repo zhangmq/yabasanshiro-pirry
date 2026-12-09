@@ -1,18 +1,18 @@
 /*  YabaSanshiro -- libretro: generator for VkShaderBlobs.h.
 
-    Reads the GLSL texts collected by YAB_VK_SHADERDUMP, compiles each of them
-    with the same shaderc options the renderer uses, and rewrites the prebuilt
-    SPIR-V table next to this file.  Build it by hand; no CMake target includes
-    it, because a normal build must not need a host shaderc:
+    Compiles the GLSL corpus with the same shaderc options the renderer uses and
+    writes the prebuilt SPIR-V table.  The libretro CMakeLists builds this tool
+    with the host compiler and runs it on the corpus that
+    collect_vk_shader_texts.cpp writes into the build tree:
 
-      g++ -O2 -std=c++17 -o /tmp/gen_vk_shader_blobs gen_vk_shader_blobs.cpp \
-          -lshaderc_shared
-      /tmp/gen_vk_shader_blobs <dump-dir> ../../vulkan/VkShaderBlobs.h
+      c++ -O2 -std=c++17 -o <build>/aot/gen_vk_shader_blobs \
+          gen_vk_shader_blobs.cpp -lshaderc_shared
+      <build>/aot/gen_vk_shader_blobs <corpus-dir> <build>/aot/VkShaderBlobs.h
 
-    The dump directory comes from a run with YAB_VK_SHADERDUMP set; the file
-    name is <stage>-<key>.glsl, and the key is recomputed here and compared, so
-    a rename or an edit of the text cannot silently produce a table entry that
-    the runtime will never ask for.
+    (It can also be run by hand on a YAB_VK_SHADERDUMP directory from a device
+    or a desktop run.)  The file name is <stage>-<key>.glsl, and the key is
+    recomputed here and compared, so a rename or an edit of the text cannot
+    silently produce a table entry that the runtime will never ask for.
 
     Keep the compile options below in sync with ShaderManager::getOrCompileShader
     and FramebufferRenderer::compileShader: same optimization level, same target
@@ -100,6 +100,7 @@ int main(int argc, char ** argv) {
   vector<Entry> entries;
   size_t total_words = 0;
   int failed = 0;
+  int failed_non_compute = 0;
 
   for (const string & path : files) {
     vector<char> text;
@@ -136,9 +137,20 @@ int main(int argc, char ** argv) {
         text.data(), text.size(), (shaderc_shader_kind)stage, path.c_str(),
         options);
     if (result.GetNumErrors() != 0) {
-      fprintf(stderr, "%s: %s\n", base.c_str(),
-              result.GetErrorMessage().c_str());
+      if (stage == 2) {
+        /* Expected for the RBG cross product; see below. */
+        fprintf(stderr, "%s: dropped (RBG pairing does not type-check)\n",
+                base.c_str());
+      } else {
+        fprintf(stderr, "%s: %s\n", base.c_str(),
+                result.GetErrorMessage().c_str());
+      }
       failed++;
+      /* The RBG enumeration writes the whole base x colour x dot cross
+         product, and some of those pairings are not valid GLSL; dropping them
+         is what that enumeration is for.  Every other stage is a text the
+         renderer really compiles, so a failure there must stop the build. */
+      if (stage != 2) failed_non_compute++;
       continue;
     }
 
@@ -220,5 +232,10 @@ int main(int argc, char ** argv) {
      is what the list above is for.  --strict turns a single drop into a
      failure, for a dump that is supposed to be all real shaders. */
   if (strict && failed != 0) return 1;
+  if (failed_non_compute != 0) {
+    fprintf(stderr, "%d non-compute shader(s) failed to compile\n",
+            failed_non_compute);
+    return 1;
+  }
   return 0;
 }

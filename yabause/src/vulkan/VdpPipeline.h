@@ -119,6 +119,9 @@ public:
   ~VdpPipeline();
 
   YglPipelineId prgid;
+  /* Set by the factory when an id has no dedicated class (the generic object is
+     returned instead).  The shader enumeration reports these. */
+  bool generic_fallback = false;
   int priority;
 
   //GLuint prg;
@@ -188,8 +191,6 @@ public:
   int id;
   int colornumber;
 
-  string vdp2Uniform;
-
   void createGraphicsPipeline();
   virtual void updateDescriptorSets();
 
@@ -207,6 +208,11 @@ public:
 
   std::string get_shader_header();
   VkShaderModule compileShader(const string & code, int type);
+
+  /* Writes this object's vertex/fragment/tessellation texts to the shader dump
+     (YAB_VK_SHADERDUMP), with the same header the compile path prepends, so the
+     generator builds exactly the modules the renderer would ask for. */
+  void dumpShaderTexts();
 
   VkImageView interuput_texture = VK_NULL_HANDLE;
 
@@ -228,8 +234,6 @@ protected:
   string tessControll;
   string tessEvaluation;
   string geometry;
-
-  string fragFuncCheckWindow;
 
 
   VkDescriptorSetLayout _descriptorSetLayout;

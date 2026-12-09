@@ -28,6 +28,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "VertexManager.h"
 #include "VdpPipelineFactory.h"
 #include "VdpPipeline.h"
+#include "VkShaderTexts.h"
 #include "VkShaderAot.h"
 #include "VkShaderCompile.h"
 #include "../vdp1_tess.h"
@@ -2032,6 +2033,24 @@ void Vdp1Renderer::PolygonDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
 
 }
 
+/* Build-time text collector entry (no renderer instance): same two texts the
+   clear pipeline compiles. */
+extern "C" void VkDumpClearShaderTextsForBuild(void) {
+  const std::string hdr = "#version 450\n";
+  std::string v = hdr + VkShaderTexts::clearVertex();
+  std::string f = hdr + VkShaderTexts::clearFrag();
+  VkShaderAotDumpText(VKSC_VERTEX, v.c_str(), v.size());
+  VkShaderAotDumpText(VKSC_FRAGMENT, f.c_str(), f.size());
+}
+
+void Vdp1Renderer::dumpShaderTexts() {
+  const std::string hdr = get_shader_header();
+  std::string v = hdr + VkShaderTexts::clearVertex();
+  std::string f = hdr + VkShaderTexts::clearFrag();
+  VkShaderAotDumpText(VKSC_VERTEX, v.c_str(), v.size());
+  VkShaderAotDumpText(VKSC_FRAGMENT, f.c_str(), f.size());
+}
+
 void Vdp1Renderer::genClearPipeline() {
 
   VkDevice device = vulkan->getDevice();
@@ -2074,24 +2093,8 @@ void Vdp1Renderer::genClearPipeline() {
   vkFreeMemory(device, stagingBufferMemory, nullptr);
 
 
-  std::string vertexShaderName = R"S(
-    layout(location = 0) in vec4 a_position;
-    layout(location = 1) in vec4 inColor;
-    layout(location = 2) in vec4 a_texcoord;
-    void main() {
-        gl_Position = a_position;
-    }
-  )S";
-
-  std::string fragmentShaderName = R"S(
-    layout(binding = 0) uniform vdp2regs { 
-      vec4 clearColor;
-    };
-    layout(location = 0) out vec4 outColor;
-    void main() {
-        outColor = clearColor;
-    }
-  )S";
+  std::string vertexShaderName = VkShaderTexts::clearVertex();
+  std::string fragmentShaderName = VkShaderTexts::clearFrag();
 
   bufferSize = sizeof(ClearUbo);
   vulkan->createBuffer(bufferSize,

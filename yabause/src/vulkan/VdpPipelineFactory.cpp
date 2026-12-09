@@ -53,6 +53,28 @@ VdpPipelineFactory::~VdpPipelineFactory() {
 }
 
 
+void VdpPipelineFactory::dumpAllShaderTexts(VIDVulkan * vulkan,
+                                           TextureManager * tm,
+                                           VertexManager * vm) {
+  int count = 0;
+  int fallback = 0;
+  const bool saved_text_only = text_only;
+  text_only = true;
+  for (int i = PG_NORMAL; i < PG_MAX; i++) {
+    if (getenv("YAB_VK_AOT_DEBUG")) fprintf(stderr, "aot-enum id=%d\n", i);
+    VdpPipeline * p = getPipeline((YglPipelineId)i, vulkan, tm, vm);
+    if (p == NULL) continue;
+    count++;
+    if (p->generic_fallback) {
+      fallback++;
+      LOG_INFO("aot-enum: pipeline id %d has no dedicated class (generic shader)", i);
+    }
+    p->dumpShaderTexts();
+  }
+  text_only = saved_text_only;
+  LOG_INFO("aot-enum: %d pipeline id(s), %d generic fallback(s)", count, fallback);
+}
+
 VdpPipeline * VdpPipelineFactory::getPipeline(
   YglPipelineId id,
   VIDVulkan * vulkan,
@@ -63,7 +85,9 @@ VdpPipeline * VdpPipelineFactory::getPipeline(
   VdpPipeline * current = nullptr;
 
 #ifdef __LIBRETRO__
-  if (vk_device == VK_NULL_HANDLE) {
+  /* The build-time text collector calls this with no renderer: it only needs
+     the constructors' shader strings, so the device is left unset. */
+  if (vulkan != nullptr && vk_device == VK_NULL_HANDLE) {
     vk_device = vulkan->getDevice();   /* the shared-entry destructor needs it */
   }
 #endif
@@ -183,8 +207,11 @@ VdpPipeline * VdpPipelineFactory::getPipeline(
     current = new VdpPipelinePerLine(vulkan, tm, vm);
     break;
   default:
-    assert(0);
+    /* The text collector walks every enum value, including the ids no code path
+       requests; those are reported by dumpAllShaderTexts(), not asserted on. */
+    if (!text_only) assert(0);
     current = new VdpPipeline(vulkan, tm, vm);
+    current->generic_fallback = true;
     /* The generic object comes out of its constructor labelled PG_NORMAL, but it
        is filed under the id that was asked for.  Filing it under PG_NORMAL (what
        the mismatched field used to do) left a NORMAL object in the pool for an
@@ -202,7 +229,7 @@ VdpPipeline * VdpPipelineFactory::getPipeline(
      change the desktop front ends asked for. */
   current->setShared(getShared(id));
 #endif
-  current->createGraphicsPipeline();
+  if (!text_only) current->createGraphicsPipeline();
   return current;
 }
 

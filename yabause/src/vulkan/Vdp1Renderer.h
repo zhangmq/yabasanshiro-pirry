@@ -86,6 +86,9 @@ class Vdp1Renderer {
   };
 
 public:
+
+  /* Shader-table enumeration: writes the clear pass's two texts to the dump. */
+  void dumpShaderTexts();
   Vdp1Renderer(int width, int height, VIDVulkan * vulkan);
   ~Vdp1Renderer();
 

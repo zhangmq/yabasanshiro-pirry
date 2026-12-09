@@ -19,6 +19,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 */
 
 #include "VIDVulkan.h"
+#include "VkShaderAot.h"
 #include "VIDVulkanCInterface.h"
 #include "Window.h"
 #include <iostream>
@@ -283,6 +284,23 @@ int VIDVulkan::init(void)
   backPiepline = new VdpBack(this, tm, vm);
   backPiepline->setRenderPass(getRenderPass());
   backPiepline->createGraphicsPipeline();
+  if (getenv("YAB_VK_SHADERDUMP_ALL") != NULL) {
+    /* Enumerate every shader this renderer can ask for, not only the ones a
+       test game happened to reach: every pipeline id the factory knows (in both
+       VDP1 polygon modes, because the tessellation texts are chosen in the
+       constructor), the back pipeline and the VDP1 clear pass.  The framebuffer
+       and RBG generators dump their own texts from their setups (both run above
+       this point), and the summary reports how many of the dumped texts the
+       built table does not contain. */
+    backPiepline->dumpShaderTexts();
+    pipleLineFactory->dumpAllShaderTexts(this, tm, vm);
+    const int saved_polygon_mode = Vdp1GroundShading::polygonMode;
+    Vdp1GroundShading::polygonMode = GPU_TESSERATION;
+    pipleLineFactory->dumpAllShaderTexts(this, tm, vm);
+    Vdp1GroundShading::polygonMode = saved_polygon_mode;
+    vdp1->dumpShaderTexts();
+    VkShaderAotVerifySummary();
+  }
 
   std::set<std::string> exts = get_supported_extensions();
 

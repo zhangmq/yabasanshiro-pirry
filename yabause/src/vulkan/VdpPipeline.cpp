@@ -23,6 +23,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "TextureManager.h"
 #include "VertexManager.h"
 #include "VulkanTools.h"
+#include "VkShaderTexts.h"
 #include "VkShaderAot.h"
 #include "VkShaderCompile.h"
 #include "../libretro/log.h"
@@ -116,64 +117,7 @@ VdpPipeline::VdpPipeline(
   logwinsp = 0;
   winmode = -1;
 
-  vdp2Uniform = R"u(
-  layout(binding = 0) uniform UniformBufferObject {
-    mat4 mvp;
-    vec4 u_color_offset;
-    int u_blendmode;
-    int offsetx;
-    int offsety;
-    int windowWidth;
-    int windowHeight;
-    int winmask;
-    int winflag;
-    int winmode;
-    float u_emu_height;
-    float u_vheight;
-    float u_viewport_offset;
-    float u_tw;
-    float u_th;
-    int u_mosaic_x;
-    int u_mosaic_y;
-    int specialPriority;
-    int u_specialColorFunc;
-  };
-  )u";
-
-  vertexShaderName = vdp2Uniform + R"s(
-  layout(location = 0) in vec4 a_position;
-  layout(location = 1) in vec4 a_color;
-  layout(location = 2) in vec4 a_texcoord;
-
-  layout(location = 0) out vec4 fragTexCoord;
-
-  void main() {
-    gl_Position = mvp * a_position;
-    fragTexCoord = a_texcoord;
-  }
-  )s";
-
-  fragFuncCheckWindow = R"S(
-  void checkWindow() {
-    if( winmode != -1 ){
-      vec2 winaddr = vec2( (gl_FragCoord.x-float(offsetx)) /float(windowWidth), (gl_FragCoord.y-float(offsety)) /float(windowHeight));
-      vec4 wintexture = texture(windowSampler,winaddr);
-      int winvalue = int(wintexture.r * 255.0);
-
-        // and
-        if( winmode == 0 ){ 
-            if( (winvalue & winmask) != winflag ){
-                discard;
-            }
-        // or
-        }else{
-            if( (winvalue & winmask) == winflag ){
-                discard;
-            }
-        }
-    }
-  }
-  )S";
+  vertexShaderName = VkShaderTexts::pipelineVertex();
 
   //fragShaderName = "./shaders/shader.frag.spv";
 
@@ -181,28 +125,7 @@ VdpPipeline::VdpPipeline(
   bindid.push_back(bindIdTexture);
   bindid.push_back(bindIdWindow);
 
-  fragShaderName = vdp2Uniform + R"s(
-  layout(location = 0) in vec4 fragTexCoord;
-  layout(binding = 1) uniform highp sampler2D texSampler;
-  layout(location = 0) out vec4 outColor;
-  layout(binding = 4) uniform highp sampler2D windowSampler;
-  )s" +
-    fragFuncCheckWindow
-    + R"s(
-  void main() {
-    checkWindow();
-    ivec2 addr;
-    addr.x = int(fragTexCoord.x);
-    addr.y = int(fragTexCoord.y);
-    vec4 txcol = texelFetch(texSampler, addr, 0);
-    if (txcol.a > 0.0) {
-      outColor = txcol + u_color_offset;
-    }
-    else {
-      discard;
-    }
-  }
-  )s";
+  fragShaderName = VkShaderTexts::pipelineFrag();
 
   prgid = PG_NORMAL;
   _fragShaderModule = 0;
@@ -261,6 +184,20 @@ VdpPipeline::~VdpPipeline() {
   }
 #endif
 
+}
+
+void VdpPipeline::dumpShaderTexts() {
+  const std::string hdr = get_shader_header();
+  auto dump = [&](int stage, const std::string & code) {
+    if (code.empty()) return;
+    const std::string target = hdr + code;
+    VkShaderAotDumpText(stage, target.c_str(), target.size());
+  };
+  dump(VKSC_VERTEX, vertexShaderName);
+  dump(VKSC_FRAGMENT, fragShaderName);
+  dump(VKSC_TESS_CONTROL, tessControll);
+  dump(VKSC_TESS_EVALUATION, tessEvaluation);
+  dump(VKSC_GEOMETRY, geometry);
 }
 
 std::string VdpPipeline::get_shader_header() {
@@ -558,31 +495,9 @@ VDP1SystemClip::VDP1SystemClip(VIDVulkan * vulkan, TextureManager * tm, VertexMa
 
   bindid.clear();
 
-  vertexShaderName = R"s(
-    layout(binding = 0) uniform UniformBufferObject {
-       mat4 u_mvpMatrix;
-       vec2 u_texsize;
-       int u_fbowidth;
-       int u_fbohegiht;
-    } ubo;
+  vertexShaderName = VkShaderTexts::vdp1SystemClipVertex();
 
-    layout (location = 0) in vec4 a_position;
-    layout (location = 1) in vec4 a_grcolor;
-    layout (location = 2) in vec4 a_texcoord;
-
-    void main() {
-      vec4 pos = vec4( a_position.x, a_position.y, 0.0, 1.0);
-      gl_Position = ubo.u_mvpMatrix * a_position;
-    }
-  )s";
-
-  fragShaderName = R"s(
-  layout(location = 0) out vec4 outColor;
-
-  void main() {
-    outColor = vec4(1.0);
-  }
-  )s";
+  fragShaderName = VkShaderTexts::vdp1SystemClipFrag();
 
   this->prgid = PG_VDP1_SYSTEM_CLIP;
 
@@ -729,55 +644,17 @@ VdpLineBase::VdpLineBase(VIDVulkan * vulkan, TextureManager * tm, VertexManager 
   bindid.push_back(bindIdLine);
   bindid.push_back(bindIdWindow);
 
-  fragShaderName = vdp2Uniform + R"S(
-    layout(location = 0) in highp vec4 v_texcoord;
-    layout(binding = 1) uniform highp sampler2D s_texture;
-    layout(binding = 2) uniform highp sampler2D s_color;
-    layout(binding = 3) uniform highp sampler2D s_line;
-    layout(binding = 4) uniform highp sampler2D windowSampler;
-    layout(location = 0) out vec4 fragColor;
-
-    )S" + fragFuncCheckWindow
-
-    + R"s(  void main() {
-      checkWindow();
-      ivec2 addr;
-      addr.x = int(v_texcoord.x);
-      addr.y = int(v_texcoord.y);
-      ivec2 linepos;
-      linepos.y = 0;
-      linepos.x = int( (gl_FragCoord.y-u_viewport_offset) * u_emu_height);
-      vec4 txcol = texelFetch( s_texture, addr,0 );
-      vec4 lncol = texelFetch( s_line, linepos,0 );
-      if(txcol.a > 0.0){
-  )s";
+  fragShaderName = VkShaderTexts::lineBaseFrag();
 
 }
 
 VdpLineCol::VdpLineCol(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm) : VdpLineBase(vulkan, tm, vm) {
-  fragShaderName += R"s(
-        fragColor = txcol+u_color_offset+lncol;
-        fragColor.a = 1.0;
-        //if( specialPriority == 2 ){ gl_FragDepth = txcol.b*255.0/10.0; }else{ gl_FragDepth = gl_FragCoord.z; }
-      }else{
-        discard;
-      }
-    }
-  )s";
+  fragShaderName = VkShaderTexts::lineColFrag();
   prgid = PG_LINECOLOR_INSERT;
 }
 
 VdpCramLine::VdpCramLine(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm) : VdpLineBase(vulkan, tm, vm) {
-  fragShaderName += R"s(
-        vec4 txcolc = texelFetch( s_color,  ivec2( ( int(round(txcol.g*65280.0)) | int(round(txcol.r*255.0)) ) ,0 )  , 0 );
-        fragColor = txcolc+u_color_offset+lncol;
-        fragColor.a = 1.0;
-        //if( specialPriority == 2 ){ gl_FragDepth = txcol.b*255.0/10.0; }else{ gl_FragDepth = gl_FragCoord.z; }
-      }else{
-        discard;
-      }
-    }
-  )s";
+  fragShaderName = VkShaderTexts::cramLineFrag();
   prgid = PG_LINECOLOR_INSERT_CRAM;
 }
 
@@ -915,28 +792,7 @@ VdpPipelineMosaic::VdpPipelineMosaic(VIDVulkan * vulkan, TextureManager * tm, Ve
   bindid.push_back(bindIdTexture);
   bindid.push_back(bindIdWindow);
 
-  fragShaderName = vdp2Uniform + R"S(
-    layout(location = 0) in vec4 v_texcoord;
-    layout(binding = 1) uniform highp sampler2D s_texture;
-    layout(binding = 4) uniform highp sampler2D windowSampler;
-    layout(location = 0) out vec4 fragColor;
-  )S" +
-    fragFuncCheckWindow
-    + R"s(
-  void main() {
-    //checkWindow();
-    ivec2 addr;
-    addr.x = int(u_tw * v_texcoord.x);
-    addr.y = int(u_th * v_texcoord.y);
-    addr.x = addr.x / u_mosaic_x * u_mosaic_x;
-    addr.y = addr.y / u_mosaic_y * u_mosaic_y;
-    vec4 txcol = texelFetch( s_texture, addr,0 ) ;
-    if(txcol.a > 0.0)
-      fragColor = txcol;
-    else
-      discard;
-    }
-  )s";
+  fragShaderName = VkShaderTexts::mosaicFrag();
 
   prgid = PG_VDP2_MOSAIC;
 
@@ -948,42 +804,7 @@ VdpPipelinePerLine::VdpPipelinePerLine(VIDVulkan * vulkan, TextureManager * tm, 
   bindid.push_back(bindIdLine);
   bindid.push_back(bindIdWindow);
 
-  fragShaderName = vdp2Uniform + R"S(
-    layout(location = 0) in vec4 v_texcoord;
-    layout(binding = 1) uniform highp sampler2D s_texture;
-    layout(binding = 3) uniform highp sampler2D s_line;
-    layout(binding = 4) uniform highp sampler2D windowSampler;
-    layout(location = 0) out vec4 fragColor;
-  )S" +
-    fragFuncCheckWindow
-    + R"s(
-  void main() {
-    checkWindow();
-    ivec2 addr;
-    addr.x = int(u_tw * v_texcoord.x);
-    addr.y = int(u_th * v_texcoord.y);
-    vec4 txcol = texelFetch( s_texture, addr,0 ) ;
-    if(txcol.a > 0.0){
-      addr.x = int(u_th * v_texcoord.y);
-      addr.y = 0;
-      if(u_specialColorFunc == 0 ) {
-          txcol.a = texelFetch( s_line, addr,0 ).a;
-      }else{
-         if( txcol.a != 1.0 ) txcol.a = texelFetch( s_line, addr,0 ).a;
-      }
-      txcol.r += (texelFetch( s_line, addr,0 ).r-0.5)*2.0;
-      txcol.g += (texelFetch( s_line, addr,0 ).g-0.5)*2.0;
-      txcol.b += (texelFetch( s_line, addr,0 ).b-0.5)*2.0;
-      if( txcol.a > 0.0 )
-        fragColor = txcol;
-      else
-         discard;
-    }else{
-      discard;
-    }
-    //if( specialPriority == 2 ){ gl_FragDepth = txindex.b*255.0/10.0; }else{ gl_FragDepth = gl_FragCoord.z; }
-   }
-  )s";
+  fragShaderName = VkShaderTexts::perLineFrag();
 
   prgid = PG_VDP2_PER_LINE_ALPHA;
 
@@ -996,30 +817,7 @@ VdpPipelineSpecialPriorityColorOffset::VdpPipelineSpecialPriorityColorOffset(VID
   bindid.push_back(bindIdColorRam);
   bindid.push_back(bindIdWindow);
 
-  fragShaderName = vdp2Uniform + R"S(
-    layout(location = 0) in vec4 v_texcoord;
-    layout(binding = 1) uniform highp sampler2D s_texture;
-    layout(binding = 2) uniform highp sampler2D s_color;
-    layout(binding = 3) uniform highp sampler2D s_linetexture;
-    layout(binding = 4) uniform highp sampler2D windowSampler;
-    layout(location = 0) out vec4 fragColor;
-    layout(location = 1) out float fargDepth;
-  )S" +
-    fragFuncCheckWindow
-    + R"s(
-  void main() {
-    checkWindow();
-        vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
-        if(txindex.a == 0.0) { discard; }
-        vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
-        vec4 color_offset = texelFetch( s_linetexture, ivec2( int(v_texcoord.q), 0), 0 );
-        fragColor.r = txcol.r + (color_offset.r-0.5)*2.0;
-        fragColor.g = txcol.g + (color_offset.g-0.5)*2.0;
-        fragColor.b = txcol.b + (color_offset.b-0.5)*2.0;
-        fragColor.a = txindex.a;
-        gl_FragDepth = (txindex.b*255.0/10.0);
-    }
-  )s";
+  fragShaderName = VkShaderTexts::specialPriorityColorOffsetFrag();
 
   prgid = PG_VDP2_NORMAL_CRAM_SPECIAL_PRIORITY_COLOROFFSET;
 }
@@ -1048,24 +846,7 @@ VdpBack::VdpBack(
   bindid.clear();
   bindid.push_back(bindIdTexture);
 
-  fragShaderName = vdp2Uniform + R"S(
-    layout(location = 0) in vec4 v_texcoord;
-    layout(binding = 1) uniform highp sampler2D s_texture;
-    layout(location = 0) out vec4 fragColor;
-  void main() {
-    if( u_blendmode == 0 ){
-      fragColor = texelFetch( s_texture, ivec2(0,0) ,0 );
-      return;
-    }else{
-      ivec2 linepos;
-      linepos.y = 0; 
-      linepos.x = int( (gl_FragCoord.y-u_viewport_offset) * u_emu_height);
-      fragColor = texelFetch( s_texture, linepos,0 );
-      return;
-    }
-    return;
-  }
-  )S";
+  fragShaderName = VkShaderTexts::backFrag();
 
   this->prgid = PG_VDP2_BACK;
 }
@@ -1094,26 +875,7 @@ VdpPipelineCram::VdpPipelineCram(
   bindid.push_back(bindIdColorRam);
   bindid.push_back(bindIdWindow);
 
-  fragShaderName = vdp2Uniform + R"S(
-    layout(location = 0) in vec4 v_texcoord;
-    layout(binding = 1) uniform highp sampler2D s_texture;
-    layout(binding = 2) uniform highp sampler2D s_color;
-    layout(binding = 4) uniform highp sampler2D windowSampler;
-    layout(location = 0) out vec4 fragColor;
-    layout(location = 1) out float fargDepth;
-  )S" +
-    fragFuncCheckWindow
-    + R"s(
-  void main() {
-    checkWindow();
-        vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
-        if(txindex.a == 0.0) { discard; }
-        vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
-        fragColor = txcol + u_color_offset;
-        fragColor.a = txindex.a;
-        if( specialPriority == 2 ){ gl_FragDepth = txindex.b*255.0/10.0; }else{ gl_FragDepth = gl_FragCoord.z; }
-    }
-  )s";
+  fragShaderName = VkShaderTexts::cramFrag();
 
   prgid = PG_VDP2_NORMAL_CRAM;
 }
@@ -1131,33 +893,7 @@ VdpPipelinePreLineAlphaCram::VdpPipelinePreLineAlphaCram(
   bindid.push_back(bindIdLine);
   bindid.push_back(bindIdWindow);
 
-  fragShaderName = vdp2Uniform + R"S(
-    layout(location = 0) in vec4 v_texcoord;
-    layout(binding = 1) uniform highp sampler2D s_texture;
-    layout(binding = 2) uniform highp sampler2D s_color;
-    layout(binding = 3) uniform highp sampler2D s_line;
-    layout(binding = 4) uniform highp sampler2D windowSampler;
-    layout(location = 0) out vec4 fragColor;
-    layout(location = 1) out float fargDepth;
-  )S" +
-    fragFuncCheckWindow
-    + R"s(
-  void main() {
-    checkWindow();
-        vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
-        if(txindex.a == 0.0) { discard; }
-        vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
-        ivec2 addr;
-        addr.x = int(u_th * v_texcoord.y);
-        addr.y = 0;
-        txcol.r += (texelFetch( s_line, addr,0 ).r-0.5)*2.0;
-        txcol.g += (texelFetch( s_line, addr,0 ).g-0.5)*2.0;
-        txcol.b += (texelFetch( s_line, addr,0 ).b-0.5)*2.0;
-        fragColor = txcol;
-        fragColor.a = txindex.a;
-        if( specialPriority == 2 ){ gl_FragDepth = txindex.b*255.0/10.0; }else{ gl_FragDepth = gl_FragCoord.z; }
-    }
-  )s";
+  fragShaderName = VkShaderTexts::preLineAlphaCramFrag();
 
   prgid = PG_VDP2_PER_LINE_ALPHA_CRAM;
 }
@@ -1189,25 +925,7 @@ VdpPipelineCramSpecialPriority::VdpPipelineCramSpecialPriority(
   bindid.push_back(bindIdColorRam);
   bindid.push_back(bindIdWindow);
 
-  fragShaderName = vdp2Uniform + R"S(
-    layout(location = 0) in vec4 v_texcoord;
-    layout(binding = 1) uniform highp sampler2D s_texture;
-    layout(binding = 2) uniform highp sampler2D s_color;
-    layout(binding = 4) uniform highp sampler2D windowSampler;
-    layout(location = 0) out vec4 fragColor;
-  )S" +
-    fragFuncCheckWindow
-    + R"S(
-  void main() {
-    checkWindow();
-    vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
-    if(txindex.a == 0.0) { discard; }
-    vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
-    fragColor = clamp(txcol+u_color_offset,vec4(0.0),vec4(1.0));
-    fragColor.a = txindex.a;
-    gl_FragDepth = (txindex.b*255.0/10.0) ;
-    }
-  )S";
+  fragShaderName = VkShaderTexts::cramSpecialPriorityFrag();
   prgid = PG_VDP2_CRAM_SPECIAL_PRIORITY;
 }
 
@@ -1223,24 +941,7 @@ VdpPipelineCramAdd::VdpPipelineCramAdd(
   bindid.push_back(bindIdColorRam);
   bindid.push_back(bindIdWindow);
 
-  fragShaderName = vdp2Uniform + R"S(
-    layout(location = 0) in vec4 v_texcoord;
-    layout(binding = 1) uniform highp sampler2D s_texture;
-    layout(binding = 2) uniform highp sampler2D s_color;
-    layout(binding = 4) uniform highp sampler2D windowSampler;
-    layout(location = 0) out vec4 fragColor;
-  )S" +
-    fragFuncCheckWindow
-    + R"S(
-  void main() {
-    checkWindow();
-        vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
-        if(txindex.a == 0.0) { discard; }
-        vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
-        fragColor = txcol + u_color_offset;
-        if( txindex.a > 0.5) { fragColor.a = 1.0;} else {fragColor.a = 0.0;};
-    }
-  )S";
+  fragShaderName = VkShaderTexts::cramAddFrag();
 
   prgid = PG_VDP2_ADDCOLOR_CRAM;
 }
@@ -1283,29 +984,10 @@ VdpPipelineBlit::VdpPipelineBlit(VIDVulkan * vulkan, TextureManager * tm, Vertex
   bindid.clear();
   bindid.push_back(bindIdTexture);
 
-  vertexShaderName = vdp2Uniform + R"s(
-    layout(location = 0) in vec4 a_position;
-    layout(location = 1) in vec4 inColor;
-    layout(location = 2) in vec4 a_texcoord;
-    layout (location = 0) out vec4 v_texcoord;
-    void main() {
-        v_texcoord  = a_texcoord;
-        gl_Position = a_position;
-        gl_Position.z = u_vheight;
-    }
-
-  )s";
+  vertexShaderName = VkShaderTexts::blitVertex();
 
 
-  fragShaderName = R"s(
-  layout(binding = 1) uniform sampler2D s_texture;
-  layout(location = 0) in vec4 v_texcoord;
-  layout(location = 0) out vec4 outColor;
-  void main() {
-    outColor = texture( s_texture, v_texcoord.xy ) ;
-  }
-
-  )s";
+  fragShaderName = VkShaderTexts::blitFrag();
 
   prgid = PG_VULKAN_BLIT;
 
@@ -1318,36 +1000,10 @@ VdpPipelineWindow::VdpPipelineWindow(int id, VIDVulkan * vulkan, TextureManager 
 
   bindid.clear();
 
-  vertexShaderName = R"s(
-  layout(binding = 0) uniform UniformBufferObject {
-    mat4 mvp;
-    int windowBit;
-  };
-
-  layout(location = 0) in vec4 a_position;
-  layout(location = 1) in vec4 inColor;
-  layout(location = 2) in vec4 a_texcoord;
-
-  void main() {
-    vec4 pos = vec4( a_position.x, a_position.y, 0.0, 1.0);
-    gl_Position = mvp * pos;
-  }
-  )s";
+  vertexShaderName = VkShaderTexts::windowVertex();
 
 
-  fragShaderName = R"s(
-  layout(binding = 0) uniform UniformBufferObject {
-    mat4 mvp;
-    int windowBit;
-  };
-
-  layout(location = 0) out vec4 outColor;
-
-  void main() {
-    outColor = vec4(float(windowBit) / 255.0 ,0.0,0.0,0.0);
-  }
-
-  )s";
+  fragShaderName = VkShaderTexts::windowFrag();
 
   prgid = PG_VULKAN_WINDOW;
 }
@@ -1499,190 +1155,24 @@ Vdp1GroundShading::Vdp1GroundShading(VIDVulkan * vulkan, TextureManager * tm, Ve
      other mode the plain one.  (The distortion-driven subdivision the GLES path
      implements for perspective_correction_tess is still missing here.) */
   if (Vdp1GroundShading::polygonMode != GPU_TESSERATION) {
-      vertexShaderName = R"S(
-      layout(binding = 0) uniform UniformBufferObject {
-         mat4 u_mvpMatrix;
-         vec2 u_texsize;
-         int u_fbowidth;
-         int u_fbohegiht;
-         float TessLevelInner;
-         float TessLevelOuter;
-      };
+      vertexShaderName = VkShaderTexts::groundVertexPlain();
 
-      layout (location = 0) in vec4 a_position;
-      layout (location = 1) in vec4 a_grcolor;
-      layout (location = 2) in vec4 a_texcoord;
-
-      layout(location = 0) out  vec4 v_texcoord;
-      layout(location = 1) out  vec4 v_vtxcolor;
-
-      void main() {
-         v_vtxcolor  = a_grcolor; 
-         v_texcoord  = a_texcoord;
-         v_texcoord.x  = v_texcoord.x / u_texsize.x;
-         v_texcoord.y  = v_texcoord.y / u_texsize.y;
-         gl_Position =  u_mvpMatrix * a_position;
-      }
-    )S";
-
-      tessControll = "";
-      tessEvaluation = "";
-      geometry = "";
   }
   else /* polygonMode == GPU_TESSERATION */ {
-    vertexShaderName = R"S(
+    vertexShaderName = VkShaderTexts::groundVertexTess();
 
-    layout(binding = 0) uniform UniformBufferObject {
-       mat4 u_mvpMatrix;
-       vec2 u_texsize;
-       int u_fbowidth;
-       int u_fbohegiht;
-       float TessLevelInner;
-       float TessLevelOuter;
-    };
+    tessControll = VkShaderTexts::groundTessControl();
 
+    tessEvaluation = VkShaderTexts::groundTessEvaluation();
 
-   layout (location = 0) in vec4 a_position;
-   layout (location = 1) in vec4 a_grcolor; 
-   layout (location = 2) in vec4 a_texcoord;
-   layout (location = 0) out vec4 v_position; 
-   layout (location = 1) out vec4 v_texcoord; 
-   layout (location = 2) out vec4 v_vtxcolor;
-   void main() {              
-      v_position  = a_position; 
-      v_vtxcolor  = a_grcolor;  
-      v_texcoord  = a_texcoord; 
-      v_texcoord.x  = v_texcoord.x / u_texsize.x; 
-      v_texcoord.y  = v_texcoord.y / u_texsize.y;
-    }
-  )S";
-
-    tessControll = R"S(
-
-    layout(binding = 0) uniform UniformBufferObject {
-       mat4 u_mvpMatrix;
-       vec2 u_texsize;
-       int u_fbowidth;
-       int u_fbohegiht;
-       float TessLevelInner;
-       float TessLevelOuter;
-    } ;
-
-
-    layout(vertices = 4) out; //<???? what does it means?
-    layout (location = 0) in vec4 v_position[];
-    layout (location = 1) in vec4 v_texcoord[];
-    layout (location = 2) in vec4 v_vtxcolor[];
-    layout (location = 0) out vec4 tcPosition[];
-    layout (location = 1) out vec4 tcTexCoord[];
-    layout (location = 2) out vec4 tcColor[];
-    #define ID gl_InvocationID
-    void main() 
-    { 
-      tcPosition[ID] = v_position[ID];
-    	tcTexCoord[ID] = v_texcoord[ID];
-    	tcColor[ID] = v_vtxcolor[ID]; 
-    	if (ID == 0) {
-    		gl_TessLevelInner[0] = TessLevelInner;
-    		gl_TessLevelInner[1] = TessLevelInner;
-    		gl_TessLevelOuter[0] = TessLevelOuter;
-    		gl_TessLevelOuter[1] = TessLevelOuter;
-    		gl_TessLevelOuter[2] = TessLevelOuter;
-    		gl_TessLevelOuter[3] = TessLevelOuter;
-    	}
-    }
-  )S";
-
-    tessEvaluation = R"S(
-
-    layout(binding = 0) uniform UniformBufferObject {
-       mat4 u_mvpMatrix;
-       vec2 u_texsize;
-       int u_fbowidth;
-       int u_fbohegiht;
-       float TessLevelInner;
-       float TessLevelOuter;
-    } ;
-
-
-    layout(quads, equal_spacing, ccw) in;
-    layout (location = 0) in vec4 tcPosition[];
-    layout (location = 1) in vec4 tcTexCoord[];
-    layout (location = 2) in vec4 tcColor[];
-    layout (location = 0) out vec4 teTexCoord;
-    layout (location = 1) out vec4 teColor;
-    void main()
-    {
-  	  float u = gl_TessCoord.x, v = gl_TessCoord.y;
-  	  vec4 tePosition;
-  	  vec4 a = mix(tcPosition[0], tcPosition[3], u);
-  	  vec4 b = mix(tcPosition[1], tcPosition[2], u);
-  	  tePosition = mix(a, b, v);
-  	  gl_Position = u_mvpMatrix * tePosition;
-  	  vec4 ta = mix(tcTexCoord[0], tcTexCoord[3], u);
-  	  vec4 tb = mix(tcTexCoord[1], tcTexCoord[2], u);
-  	  teTexCoord = mix(ta, tb, v); 
-  	  vec4 ca = mix(tcColor[0], tcColor[3], u);
-  	  vec4 cb = mix(tcColor[1], tcColor[2], u);
-  	  teColor = mix(ca, cb, v);
-    }
-  )S";
-
-    geometry = R"S(
-
-    layout(binding = 0) uniform UniformBufferObject {
-       mat4 u_mvpMatrix;
-       vec2 u_texsize;
-       int u_fbowidth;
-       int u_fbohegiht;
-       float TessLevelInner;
-       float TessLevelOuter;
-    } ;
-
-
-    layout(triangles) in;
-    layout(triangle_strip, max_vertices = 3) out;
-    layout(location = 0) in vec4 teTexCoord[3];
-    layout(location = 1) in vec4 teColor[3];
-    layout(location = 0) out vec4 v_texcoord;
-    layout(location = 1) out vec4 v_vtxcolor;
-    void main()
-    { 
-  	  v_texcoord = teTexCoord[0];
-  	  v_vtxcolor = teColor[0];
-  	  gl_Position = gl_in[0].gl_Position; EmitVertex();
-  	  v_texcoord = teTexCoord[1];
-  	  v_vtxcolor = teColor[1];
-  	  gl_Position = gl_in[1].gl_Position; EmitVertex();
-  	  v_texcoord = teTexCoord[2];
-  	  v_vtxcolor = teColor[2];
-  	  gl_Position = gl_in[2].gl_Position; EmitVertex();
-  	  EndPrimitive();
-    } 
-  )S";
+    geometry = VkShaderTexts::groundGeometry();
 
   }
 
   bindid.clear();
   bindid.push_back(bindIdTexture);
 
-  fragShaderName = R"S(
-    layout(binding = 1) uniform sampler2D u_sprite;
-    layout(location = 0) in vec4 v_texcoord;
-    layout(location = 1) in vec4 v_vtxcolor;
-    layout(location = 0) out vec4 fragColor;
-
-    void main() { 
-
-      vec2 addr = v_texcoord.st;
-      addr.s = addr.s / (v_texcoord.q);
-      addr.t = addr.t / (v_texcoord.q);
-      vec4 spriteColor = texture(u_sprite,addr);
-      if( spriteColor.a == 0.0 ) discard; 
-      fragColor = spriteColor+v_vtxcolor;
-      fragColor.a = spriteColor.a;
-    }
-  )S";
+  fragShaderName = VkShaderTexts::groundFrag();
   prgid = PG_VFP1_GOURAUDSAHDING;
   clipmode = 0;
 }
@@ -1700,23 +1190,7 @@ Vdp1GroundShadingSpd::Vdp1GroundShadingSpd(VIDVulkan * vulkan, TextureManager * 
   bindid.clear();
   bindid.push_back(bindIdTexture);
 
-  fragShaderName = R"S(
-    layout(binding = 1) uniform sampler2D u_sprite;
-    layout(location = 0) in vec4 v_texcoord;
-    layout(location = 1) in vec4 v_vtxcolor;
-    layout(location = 0) out vec4 fragColor;
-
-    void main() { 
-
-      vec2 addr = v_texcoord.st;
-      addr.s = addr.s / (v_texcoord.q);
-      addr.t = addr.t / (v_texcoord.q);
-      vec4 spriteColor = texture(u_sprite,addr);
-      fragColor = spriteColor;
-      fragColor = clamp(spriteColor+v_vtxcolor,vec4(0.0),vec4(1.0));
-      fragColor.a = spriteColor.a;
-    }
-  )S";
+  fragShaderName = VkShaderTexts::groundSpdFrag();
   prgid = PG_VFP1_GOURAUDSAHDING_SPD;
 }
 
@@ -1739,31 +1213,7 @@ VDP1Mesh::VDP1Mesh(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm) 
   bindid.clear();
   bindid.push_back(bindIdTexture);
 
-  fragShaderName = R"S(
-    layout(binding = 1) uniform sampler2D u_sprite;
-    layout(location = 0) in vec4 v_texcoord;
-    layout(location = 1) in vec4 v_vtxcolor;
-    layout(location = 0) out vec4 fragColor;
-
-    void main() {                                                                                
-      vec2 addr = v_texcoord.st;
-      addr.s = addr.s / (v_texcoord.q);
-      addr.t = addr.t / (v_texcoord.q);
-      vec4 spriteColor = texture(u_sprite,addr);
-      if( spriteColor.a == 0.0 ) discard;
-      if( (int(gl_FragCoord.y) & 0x01) == 0 ){
-        if( (int(gl_FragCoord.x) & 0x01) == 0 ){
-           discard;
-        }
-      }else{
-        if( (int(gl_FragCoord.x) & 0x01) == 1 ){
-           discard;
-        }
-      }
-      spriteColor += vec4(v_vtxcolor.r,v_vtxcolor.g,v_vtxcolor.b,0.0);
-      fragColor = spriteColor;
-    }
-  )S";
+  fragShaderName = VkShaderTexts::meshFrag();
 
   prgid = PG_VFP1_MESH;
 }
@@ -1790,31 +1240,7 @@ VDP1HalfLuminance::VDP1HalfLuminance(VIDVulkan * vulkan, TextureManager * tm, Ve
   bindid.push_back(bindIdFbo);
 
 
-  fragShaderName = R"S(
-    layout(binding = 0) uniform UniformBufferObject {
-       mat4 u_mvpMatrix;
-       vec2 u_texsize;
-       int u_fbowidth;
-       int u_fbohegiht;
-    };
-    layout(binding = 1) uniform sampler2D u_sprite;
-    layout(binding = 2) uniform sampler2D u_fbo;
-    layout(location = 0) in vec4 v_texcoord;
-    layout(location = 1) in vec4 v_vtxcolor;
-    layout(location = 0) out vec4 fragColor;
-
-    void main() {                                                                                
-      vec2 addr = v_texcoord.st;
-      addr.s = addr.s / (v_texcoord.q);
-      addr.t = addr.t / (v_texcoord.q);
-      vec4 FragColor = texture( u_sprite, addr ); 
-      if( FragColor.a == 0.0 ) discard; 
-      fragColor.r = FragColor.r * 0.5;
-      fragColor.g = FragColor.g * 0.5;
-      fragColor.b = FragColor.b * 0.5;
-      fragColor.a = FragColor.a;
-    }
-  )S";
+  fragShaderName = VkShaderTexts::halfLuminanceFrag();
 
   prgid = PG_VFP1_HALF_LUMINANCE;
 }
@@ -1840,35 +1266,7 @@ VDP1Shadow::VDP1Shadow(VIDVulkan * vulkan, TextureManager * tm, VertexManager * 
   bindid.push_back(bindIdTexture);
   bindid.push_back(bindIdFbo);
 
-  fragShaderName = R"S(
-    layout(binding = 0) uniform UniformBufferObject {
-       mat4 u_mvpMatrix;
-       vec2 u_texsize;
-       int u_fbowidth;
-       int u_fbohegiht;
-    };
-    layout(binding = 1) uniform sampler2D u_sprite;
-    layout(binding = 2) uniform sampler2D u_fbo;
-    layout(location = 0) in vec4 v_texcoord;
-    layout(location = 1) in vec4 v_vtxcolor;
-    layout(location = 0) out vec4 fragColor;
-
-    void main() {                                                                                
-      vec2 addr = v_texcoord.st;
-      vec2 faddr = vec2( gl_FragCoord.x/float(u_fbowidth), gl_FragCoord.y/float(u_fbohegiht));
-      addr.s = addr.s / (v_texcoord.q);
-      addr.t = addr.t / (v_texcoord.q);
-      vec4 spriteColor = texture(u_sprite,addr);
-      if( spriteColor.a == 0.0 ){ discard; }
-      vec4 fboColor = texture(u_fbo,faddr);
-      int additional = int(round(fboColor.a * 255.0));
-      if( ((additional & 0xC0)==0x80) ) {
-        fragColor = vec4(fboColor.r*0.5,fboColor.g*0.5,fboColor.b*0.5,fboColor.a);
-      }else{
-        discard;
-      }
-    }
-  )S";
+  fragShaderName = VkShaderTexts::shadowFrag();
 
   prgid = PG_VFP1_SHADOW;
 }
@@ -1894,37 +1292,7 @@ VDP1GlowShadingAndHalfTransOperation::VDP1GlowShadingAndHalfTransOperation(VIDVu
   bindid.push_back(bindIdTexture);
   bindid.push_back(bindIdFbo);
 
-  fragShaderName = R"S(
-    layout(binding = 0) uniform UniformBufferObject {
-       mat4 u_mvpMatrix;
-       vec2 u_texsize;
-       int u_fbowidth;
-       int u_fbohegiht;
-    };
-    layout(binding = 1) uniform sampler2D u_sprite;
-    layout(binding = 2) uniform sampler2D u_fbo;
-    layout(location = 0) in vec4 v_texcoord;
-    layout(location = 1) in vec4 v_vtxcolor;
-    layout(location = 0) out vec4 fragColor;
-    void main() { 
-      vec2 addr = v_texcoord.st;                                                               
-      vec2 faddr = vec2( gl_FragCoord.x/float(u_fbowidth), gl_FragCoord.y/float(u_fbohegiht));
-      addr.s = addr.s / (v_texcoord.q);
-      addr.t = addr.t / (v_texcoord.q);
-      vec4 spriteColor = texture(u_sprite,addr);
-      if( spriteColor.a == 0.0 ) discard;
-      vec4 fboColor    = texture(u_fbo,faddr);
-      int additional = int(round(fboColor.a * 255.0));
-      spriteColor += vec4(v_vtxcolor.r,v_vtxcolor.g,v_vtxcolor.b,0.0);
-      if( (additional & 0x40) == 0 )
-      {
-        fragColor = spriteColor*0.5 + fboColor*0.5;
-        fragColor.a = spriteColor.a;
-      }else{
-        fragColor = spriteColor;
-      }
-    }
-  )S";
+  fragShaderName = VkShaderTexts::glowFrag();
   prgid = PG_VFP1_GOURAUDSAHDING_HALFTRANS;
   needBarrier = true;
 
@@ -1956,59 +1324,7 @@ VdpRbgCramLinePipeline::VdpRbgCramLinePipeline(VIDVulkan * vulkan, TextureManage
 
   prgid = PG_VDP2_RBG_CRAM_LINE;
 
-  fragShaderName =
-    vdp2Uniform +
-    "layout(location = 0) in vec4 v_texcoord;\n"
-    "layout(binding = 1) uniform highp sampler2D s_texture;\n"
-    "layout(binding = 2) uniform highp sampler2D s_color;\n"
-    "layout(binding = 3) uniform highp sampler2D s_line_texture;\n"
-    "layout(binding = 4) uniform highp sampler2D windowSampler;"
-    "layout (location = 0) out vec4 fragColor;\n"
-    "void main()\n"
-    "{\n"
-    "    if (winmode != -1) { \n"
-    "      vec2 winaddr = vec2(gl_FragCoord.x / float(windowWidth), gl_FragCoord.y / float(windowHeight)); \n"
-    "      vec4 wintexture = texture(windowSampler, winaddr); \n"
-    "      int winvalue = int(wintexture.r * 255.0); \n"
-    "      // and \n"
-    "      if (winmode == 0) {    \n"
-    "       if ((winvalue & winmask) != winflag) { \n"
-    "         discard; \n"
-    "       } \n"
-    "       // or \n"
-    "     } \n"
-    "     else { \n"
-    "       if ((winvalue & winmask) == winflag) { \n"
-    "         discard; \n"
-    "       } \n"
-    "     } \n"
-    "   } \n"
-    "  vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );         \n"
-    "  if(txindex.a > 0.0) {\n"
-    "    highp int highg = int(round(txindex.g*255.0));"
-    "    vec4 txcol = texelFetch( s_color, ivec2( ((highg&0x7F)<<8) | int(round(txindex.r*255.0)) , 0 ) , 0 );\n"
-    "    txcol.a = txindex.a; \n"
-    "    if( (highg & 0x80)  != 0) {\n"
-    "      int coef = int(round(txindex.b*255.0));\n"
-    "      vec4 linecol;\n"
-    "      vec4 lineindex = texelFetch( s_line_texture,  ivec2( int(v_texcoord.z),int(v_texcoord.w))  ,0 );\n"
-    "      int lineparam = ((int(round(lineindex.g*255.0)) & 0x7F)<<8) | int(round(lineindex.r*255.0)); \n"
-    "      if( (coef & 0x80) != 0 ){\n"
-    "        int caddr = (lineparam&0x780) | (coef&0x7F);\n "
-    "        linecol = texelFetch( s_color, ivec2( caddr,0  ) , 0 );\n"
-    "      }else{\n"
-    "        linecol = texelFetch( s_color, ivec2( lineparam , 0 ) , 0 );\n"
-    "      }\n"
-    "      if( u_blendmode == 1 ) { \n"
-    "        txcol = mix(txcol,  linecol , 1.0-txindex.a); txcol.a = txindex.a + 0.25;\n"
-    "      }else if( u_blendmode == 2 ) {\n"
-    "        txcol = clamp(txcol+linecol,vec4(0.0),vec4(1.0)); txcol.a = txindex.a; \n"
-    "      }\n"
-    "    }\n"
-    "    fragColor = clamp(txcol+u_color_offset,vec4(0.0),vec4(1.0));\n"
-    "  }else \n"
-    "    discard;\n"
-    "}\n";
+  fragShaderName = VkShaderTexts::rbgCramLineFrag();
 
 }
 

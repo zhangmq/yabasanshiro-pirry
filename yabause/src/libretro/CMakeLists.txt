@@ -151,6 +151,7 @@ set(ENGINE_SOURCES
    ${ENGINE_DIR}/vidsoft.c
    ${ENGINE_DIR}/yabause.c
    ${ENGINE_DIR}/ygl_texture.cpp
+   ${ENGINE_DIR}/vulkan/VkShaderTexts.cpp
    ${ENGINE_DIR}/yglcache.c
    ${ENGINE_DIR}/ygles.c
    ${ENGINE_DIR}/yglshaderes.c
@@ -183,6 +184,62 @@ option(YAB_LIBRETRO_VULKAN "Compile the Vulkan video backend (yabause/src/vulkan
 option(YAB_LIBRETRO_VULKAN_AOT_ONLY
    "Vulkan renderer without the shaderc fallback (prebuilt shaders only)" ON)
 if(YAB_LIBRETRO_VULKAN)
+   # The prebuilt SPIR-V table is generated here, not committed, and so is the
+   # GLSL corpus it is built from.  Two host tools run in order:
+   #
+   #   collect_vk_shader_texts -- walks VkShaderTexts.cpp (the module the
+   #     renderer itself takes every shader from) and writes the corpus into the
+   #     build tree; it includes no Vulkan and no GL header, so it runs on a
+   #     build host with no GPU and no driver.
+   #   gen_vk_shader_blobs -- compiles that corpus with the *host* shaderc into
+   #     the table.
+   #
+   # Tools always run on the host, so this works for cross builds too.  A build
+   # host without libshaderc cannot generate the table.
+   set(YAB_VK_AOT_DIR   ${CMAKE_BINARY_DIR}/aot)
+   set(YAB_VK_AOT_DUMPS ${YAB_VK_AOT_DIR}/dumps)
+   set(YAB_VK_AOT_GEN   ${ENGINE_DIR}/vulkan/aotgen/gen_vk_shader_blobs.cpp)
+   set(YAB_VK_AOT_COLLECT ${ENGINE_DIR}/vulkan/aotgen/collect_vk_shader_texts.cpp)
+   set(YAB_VK_AOT_TEXTS ${ENGINE_DIR}/vulkan/VkShaderTexts.cpp)
+   set(YAB_VK_AOT_TEXTS_H ${ENGINE_DIR}/vulkan/VkShaderTexts.h)
+   set(YAB_VK_AOT_OUT   ${YAB_VK_AOT_DIR}/VkShaderBlobs.h)
+   set(YAB_HOST_CXX     "c++" CACHE STRING "host C++ compiler for build-time tools")
+   # The generator links host shaderc.  Ask the host compiler to resolve the
+   # name: find_library() would search the target sysroot of a cross build, and
+   # distributions ship the library under different names (the shared library on
+   # Arch, the combined static archive on Ubuntu 22.04).
+   set(YAB_VK_HOST_SHADERC "")
+   foreach(_lib libshaderc_shared.so libshaderc_combined.a libshaderc.so libshaderc.a)
+      execute_process(COMMAND ${YAB_HOST_CXX} -print-file-name=${_lib}
+                      OUTPUT_VARIABLE _path OUTPUT_STRIP_TRAILING_WHITESPACE
+                      ERROR_QUIET)
+      if(NOT _path STREQUAL _lib AND EXISTS "${_path}")
+         set(YAB_VK_HOST_SHADERC "${_path}")
+         break()
+      endif()
+   endforeach()
+   if(NOT YAB_VK_HOST_SHADERC)
+      message(FATAL_ERROR "YAB_LIBRETRO_VULKAN=ON but the host shaderc library is missing "
+                          "(install libshaderc-dev, or shaderc, for the build host)")
+   endif()
+   add_custom_command(
+      OUTPUT ${YAB_VK_AOT_OUT}
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${YAB_VK_AOT_DIR}
+      COMMAND ${YAB_HOST_CXX} -O2 -std=c++17 -o ${YAB_VK_AOT_DIR}/gen_vk_shader_blobs
+              ${YAB_VK_AOT_GEN} ${YAB_VK_HOST_SHADERC}
+      # -D_OGLES3_ picks the "#version 310 es" preludes, which is what the
+      # libretro core compiles (the desktop build uses the 430 branch).
+      COMMAND ${YAB_HOST_CXX} -O2 -std=c++17 -D_OGLES3_ -I ${ENGINE_DIR}/vulkan
+              -o ${YAB_VK_AOT_DIR}/collect_vk_shader_texts
+              ${YAB_VK_AOT_COLLECT} ${YAB_VK_AOT_TEXTS}
+      # Regenerated from scratch: a text removed from the module must not stay
+      # in the table through a stale file.
+      COMMAND ${CMAKE_COMMAND} -E rm -rf ${YAB_VK_AOT_DUMPS}
+      COMMAND ${YAB_VK_AOT_DIR}/collect_vk_shader_texts ${YAB_VK_AOT_DUMPS}
+      COMMAND ${YAB_VK_AOT_DIR}/gen_vk_shader_blobs ${YAB_VK_AOT_DUMPS} ${YAB_VK_AOT_OUT}
+      DEPENDS ${YAB_VK_AOT_GEN} ${YAB_VK_AOT_COLLECT} ${YAB_VK_AOT_TEXTS} ${YAB_VK_AOT_TEXTS_H}
+      COMMENT "Collecting the Vulkan shader corpus and building the prebuilt table (host shaderc)")
+   add_custom_target(yab_vk_aot_table DEPENDS ${YAB_VK_AOT_OUT})
    find_path(YAB_VK_HPP      vulkan/vulkan.hpp)
    find_path(YAB_VK_GLM      glm/glm.hpp)
    if(NOT YAB_LIBRETRO_VULKAN_AOT_ONLY)
@@ -224,8 +281,9 @@ if(YAB_LIBRETRO_VULKAN)
       ${ENGINE_DIR}/vulkan/WindowRenderer.cpp
       ${ENGINE_DIR}/nanovg/nanovg_vulkan_osdcore.cpp)
    add_library(yab_vk_old OBJECT ${YAB_VK_OLD_SOURCES})
+   add_dependencies(yab_vk_old yab_vk_aot_table)
    target_include_directories(yab_vk_old PRIVATE
-      ${YAB_VK_HPP} ${YAB_VK_GLM} ${YAB_VK_SHADERC}
+      ${CMAKE_BINARY_DIR}/aot ${YAB_VK_HPP} ${YAB_VK_GLM} ${YAB_VK_SHADERC}
       ${ENGINE_DIR}/vulkan ${ENGINE_DIR}/vulkan/include ${ENGINE_DIR}/vulkan/volk
       ${ENGINE_DIR} ${ENGINE_DIR}/nanovg ${CMAKE_CURRENT_SOURCE_DIR})
    # _OGLES3_ is required: ygl.h declares the GL entry points behind it and the
@@ -241,6 +299,7 @@ if(YAB_LIBRETRO_VULKAN)
    target_compile_definitions(yab_vk_old PRIVATE
       HAVE_VULKAN=1 BUILD_USE_GLFW=1 __LIBRETRO__ _OGLES3_
       HAVE_LIBGL=1 HAVE_STDINT_H=1 ARCH_IS_LINUX=1 VK_NO_PROTOTYPES=1
+      YAB_VK_AOT_TABLE=1
       # The renderer logs through the port's log layer too (log.h).  Without this
       # every LOG_INFO/LOG_WARN in the Vulkan sources compiled away, so its
       # diagnostics never reached the front end.

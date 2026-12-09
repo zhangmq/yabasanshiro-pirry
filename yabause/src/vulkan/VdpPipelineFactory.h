@@ -45,6 +45,12 @@ public:
     VertexManager * vm
   );
 
+  /* Shader-table enumeration (YAB_VK_SHADERDUMP_ALL / the build-time text
+     collector): builds every pipeline id the factory can create and dumps its
+     texts, without creating any Vulkan object (the constructors only fill the
+     text strings).  Ids without a dedicated class are reported and counted. */
+  void dumpAllShaderTexts(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm);
+
   void setRenderPath(VkRenderPass renderPass) {
     if (this->renderPass != renderPass) {
       /* The pipelines are created against one render pass; a different one makes
@@ -70,6 +76,10 @@ protected:
   map<int, VdpPipelineShared*> sharedPipelines;
 
   VkRenderPass renderPass = VK_NULL_HANDLE;
+  /* Set while dumping texts: the objects are only built to read their strings,
+     so getPipeline() must not go on to create a Vulkan pipeline (which needs a
+     device the collector deliberately does not have). */
+  bool text_only = false;
   /* Remembered so the destructor can destroy the shared pipelines without
      holding on to the renderer. */
   VkDevice vk_device = VK_NULL_HANDLE;
