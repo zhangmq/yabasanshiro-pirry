@@ -33,6 +33,9 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "VkShaderCompile.h"
 #include "../vdp1_tess.h"
 
+#include <chrono>
+#include <stdio.h>
+
 
 #define GLM_FORCE_RADIANS
 //#define GLM_FORCE_DEPTH_ZERO_TO_ONE
@@ -586,6 +589,88 @@ void Vdp1Renderer::createCommandPool() {
 }
 
 
+
+/* 3D-pipeline probe: how many VDP1 commands reached the renderer, and which
+   pipeline ids were asked for, in the last second.  PERFLOG's "vdp1=" counts
+   frame-buffer swaps (Vdp1External swap_frame_buffer), not draws: a scene that
+   renders into a double-buffered VDP1 frame buffer without swapping, or one
+   whose 3D reaches the display through another path, shows vdp1=0 while the
+   polygons are still being drawn.  This counter is the direct answer to "is the
+   3D pipeline in use" -- it counts the draw calls themselves (and the factory's
+   per-id usage, see VdpPipelineUsageText()).  One line per second while any
+   VDP1 draw happens, plus one line when it goes idle; LOG_ENABLED builds only. */
+#ifdef __LIBRETRO__
+extern unsigned Vdp1FrameBufferReads;
+#endif
+
+namespace {
+
+struct Vdp1Probe {
+  unsigned sprite;
+  unsigned scaled;
+  unsigned distorted;
+  unsigned polygon;
+  unsigned polyline;
+  unsigned line;
+  unsigned fields;
+  unsigned pipelines[PG_MAX];   /* fields in which the id drew something */
+};
+
+Vdp1Probe vdp1_probe;
+
+/* "id:fields ..." for the probe line. */
+const char * vdp1ProbePipelines() {
+  static char text[512];
+  size_t n = 0;
+  text[0] = '\0';
+  for (int i = 0; i < PG_MAX; i++) {
+    if (vdp1_probe.pipelines[i] == 0 || n + 16 >= sizeof(text)) continue;
+    n += snprintf(text + n, sizeof(text) - n, "%s%d:%u", n ? " " : "", i,
+                  vdp1_probe.pipelines[i]);
+  }
+  return text;
+}
+
+bool vdp1_probe_active = false;
+std::chrono::steady_clock::time_point vdp1_probe_t0 =
+    std::chrono::steady_clock::now();
+bool vdp1_probe_started = false;
+
+void vdp1ProbeTick() {
+  const std::chrono::steady_clock::time_point now =
+      std::chrono::steady_clock::now();
+  if (!vdp1_probe_started) {
+    vdp1_probe_started = true;
+    vdp1_probe_t0 = now;
+  }
+  const double dt =
+      std::chrono::duration_cast<std::chrono::microseconds>(now - vdp1_probe_t0)
+          .count() / 1e6;
+  if (dt < 1.0) return;
+  vdp1_probe_t0 = now;
+
+  const unsigned total = vdp1_probe.sprite + vdp1_probe.scaled +
+                         vdp1_probe.distorted + vdp1_probe.polygon +
+                         vdp1_probe.polyline + vdp1_probe.line;
+  if (total != 0 || vdp1_probe_active) {
+#ifdef __LIBRETRO__
+    const unsigned fb_reads = Vdp1FrameBufferReads;
+    Vdp1FrameBufferReads = 0;
+#else
+    const unsigned fb_reads = 0;
+#endif
+    LOG_INFO("3DPROBE cmds=%u sprite=%u scaled=%u distorted=%u polygon=%u "
+             "polyline=%u line=%u fields=%u fb_reads=%u pipelines=[%s]",
+             total, vdp1_probe.sprite, vdp1_probe.scaled, vdp1_probe.distorted,
+             vdp1_probe.polygon, vdp1_probe.polyline, vdp1_probe.line,
+             vdp1_probe.fields, fb_reads, vdp1ProbePipelines());
+  }
+  vdp1_probe_active = (total != 0);
+  vdp1_probe = Vdp1Probe();
+}
+
+} /* namespace */
+
 void Vdp1Renderer::drawStart(void) {
 
   int i;
@@ -840,6 +925,17 @@ void Vdp1Renderer::change() {
 #define TESS_COUNT (8)
 
 void Vdp1Renderer::drawEnd(void) {
+
+  vdp1_probe.fields++;
+  for (size_t i = 0; i < piplelines.size(); i++) {
+    const int id = (int)piplelines[i]->prgid;
+    if (id >= 0 && id < PG_MAX) vdp1_probe.pipelines[id]++;
+  }
+  if (currentPipeLine != nullptr && (int)currentPipeLine->prgid >= 0 &&
+      (int)currentPipeLine->prgid < PG_MAX) {
+    vdp1_probe.pipelines[(int)currentPipeLine->prgid]++;
+  }
+  vdp1ProbeTick();
 
   VkDevice device = vulkan->getDevice();
 
@@ -1100,6 +1196,7 @@ void Vdp1Renderer::setTextureRatio(int vdp2widthratio, int vdp2heightratio)
 
 
 void Vdp1Renderer::NormalSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
+  vdp1_probe.sprite++;
   vdp1cmd_struct cmd;
   YglSprite sprite;
   CharTexture texture;
@@ -1233,6 +1330,7 @@ void Vdp1Renderer::NormalSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
 }
 
 void Vdp1Renderer::ScaledSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
+  vdp1_probe.scaled++;
   vdp1cmd_struct cmd;
   YglSprite sprite;
   CharTexture texture;
@@ -1474,6 +1572,7 @@ void Vdp1Renderer::ScaledSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
 }
 
 void Vdp1Renderer::DistortedSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
+  vdp1_probe.distorted++;
 
   vdp1cmd_struct cmd;
   YglSprite sprite;
@@ -1786,6 +1885,7 @@ void Vdp1Renderer::UserClipping(u8 * ram, Vdp1 * regs) {
 
 
 void Vdp1Renderer::PolygonDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
+  vdp1_probe.polygon++;
   u16 color;
   u16 CMDPMOD;
   u8 alpha;
@@ -2467,6 +2567,7 @@ void  Vdp1Renderer::makeLinePolygon(s16 *v1, s16 *v2, float *outv) {
 
 
 void Vdp1Renderer::PolylineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
+  vdp1_probe.polyline++;
   s16 v[8];
   float line_poygon[8];
   u16 color;
@@ -2739,6 +2840,7 @@ void Vdp1Renderer::PolylineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
 }
 
 void Vdp1Renderer::LineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
+  vdp1_probe.line++;
   s16 v[4];
   u16 color;
   u16 CMDPMOD;

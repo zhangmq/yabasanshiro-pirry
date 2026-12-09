@@ -253,6 +253,12 @@ extern "C" u8 FASTCALL Vdp1FrameBufferReadByte(u32 addr) {
 
 //////////////////////////////////////////////////////////////////////////////
 
+#ifdef __LIBRETRO__
+/* Counted by the 3D probe: it is the only emulation-side path that used to
+   submit GPU work (Vdp1ReadFrameBuffer) from the SH-2 thread. */
+unsigned Vdp1FrameBufferReads = 0;
+#endif
+
 extern "C" u16 FASTCALL Vdp1FrameBufferReadWord(u32 addr) {
    addr &= 0x3FFFF;
    if (VIDCore->Vdp1ReadFrameBuffer ){
@@ -265,6 +271,7 @@ extern "C" u16 FASTCALL Vdp1FrameBufferReadWord(u32 addr) {
         and never touches GL.  The render thread still goes through the
         interface below. */
      if (!YabIsRenderThread()) {
+       Vdp1FrameBufferReads++;
        return T1ReadWord(Vdp1FrameBuffer[Vdp1External.current_frame], addr);
      }
 #else
@@ -286,6 +293,7 @@ extern "C" u32 FASTCALL Vdp1FrameBufferReadLong(u32 addr) {
      u32 val;
 #ifdef __LIBRETRO__
      if (!YabIsRenderThread()) {
+       Vdp1FrameBufferReads++;
        return T1ReadLong(Vdp1FrameBuffer[Vdp1External.current_frame], addr);
      }
 #else
