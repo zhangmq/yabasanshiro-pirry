@@ -618,9 +618,10 @@ void Vdp1Renderer::createCommandPool() {
    renders into a double-buffered VDP1 frame buffer without swapping, or one
    whose 3D reaches the display through another path, shows vdp1=0 while the
    polygons are still being drawn.  This counter is the direct answer to "is the
-   3D pipeline in use" -- it counts the draw calls themselves (and the factory's
-   per-id usage, see VdpPipelineUsageText()).  One line per second while any
-   VDP1 draw happens, plus one line when it goes idle; LOG_ENABLED builds only. */
+   3D pipeline in use" -- it counts the draw calls themselves and which pipeline
+   id each field used (vdp1ProbePipelines() builds that part of the line).  One
+   line per second while any VDP1 draw happens, plus one line when it goes idle;
+   LOG_ENABLED builds only. */
 #ifdef __LIBRETRO__
 extern unsigned Vdp1FrameBufferReads;
 #endif

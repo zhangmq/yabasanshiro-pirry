@@ -199,9 +199,23 @@ VdpPipeline * VdpPipelineFactory::getPipeline(
     current = new VdpPipelinePerLine(vulkan, tm, vm);
     break;
   default:
-    /* The text collector walks every enum value, including the ids no code path
-       requests; those are reported by dumpAllShaderTexts(), not asserted on. */
-    if (!text_only) assert(0);
+    /* An id with no dedicated class.  dumpAllShaderTexts() walks every enum
+       value on purpose, so only a real caller is worth reporting: the generic
+       object renders with the plain program, and for some of these ids the GL
+       renderer has a shader this path does not (line-colour destination alpha,
+       the palette mosaic variant), so a hit is a picture difference to look at,
+       not noise.  Release builds keep going with the generic program;
+       assertion-enabled builds still stop here. */
+    if (!text_only) {
+      static bool warned[PG_MAX] = { false };
+      const int id_number = (int)id;
+      if (id_number > 0 && id_number < PG_MAX && !warned[id_number]) {
+        warned[id_number] = true;
+        LOG_WARN("vk: pipeline id %d has no dedicated class; using the generic shader",
+                 id_number);
+      }
+      assert(0);
+    }
     current = new VdpPipeline(vulkan, tm, vm);
     current->generic_fallback = true;
     /* The generic object comes out of its constructor labelled PG_NORMAL, but it
