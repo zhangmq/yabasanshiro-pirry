@@ -158,6 +158,13 @@ Vdp1Renderer::Vdp1Renderer(int width, int height, VIDVulkan * vulkan) {
 
 Vdp1Renderer::~Vdp1Renderer() {
 
+  /* The last field's objects are still in the list (drawStart() moves them to
+     the factory's free list at the start of the next field); release them before
+     the factory goes away so their shared entries can be destroyed. */
+  for (size_t i = 0; i < piplelines.size(); i++) delete piplelines[i];
+  piplelines.clear();
+  currentPipeLine = nullptr;
+
   delete pipleLineFactory;
   VkDevice device = vulkan->getDevice();
   vkDestroySampler(device, offscreenPass.sampler, nullptr);
@@ -211,7 +218,17 @@ void Vdp1Renderer::setUp() {
 }
 
 void Vdp1Renderer::discardPipelines() {
+  /* Drop the factory's free list and shared entries first (it idles the device),
+     then release the objects of the last field.  drawStart() would move them to
+     the factory's free list, which the discard just emptied, so they would
+     survive -- and keep their shared entries alive -- until the next mode
+     change. */
   pipleLineFactory->dicardAllPielines();
+  for (size_t i = 0; i < piplelines.size(); i++) {
+    delete piplelines[i];
+  }
+  piplelines.clear();
+  currentPipeLine = nullptr;
 }
 
 void Vdp1Renderer::createUniformBuffer()

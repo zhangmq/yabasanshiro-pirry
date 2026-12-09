@@ -36,17 +36,9 @@ VdpPipelineFactory::~VdpPipelineFactory() {
 
 #ifdef __LIBRETRO__
   /* The shared entries own the real pipelines; the objects above only borrowed
-     them, so this is where they are destroyed. */
-  VkDevice device = vk_device;
+     them, so releasing the factory's reference is what destroys them. */
   for (auto & entry : sharedPipelines) {
-    VdpPipelineShared * s = entry.second;
-    if (s == NULL) continue;
-    if (device != VK_NULL_HANDLE) {
-      if (s->pipeline != VK_NULL_HANDLE)    vkDestroyPipeline(device, s->pipeline, nullptr);
-      if (s->layout != VK_NULL_HANDLE)      vkDestroyPipelineLayout(device, s->layout, nullptr);
-      if (s->setLayout != VK_NULL_HANDLE)   vkDestroyDescriptorSetLayout(device, s->setLayout, nullptr);
-    }
-    delete s;
+    VdpPipelineSharedRelease(entry.second);
   }
   sharedPipelines.clear();
 #endif
@@ -239,6 +231,8 @@ VdpPipelineShared * VdpPipelineFactory::getShared(YglPipelineId id) {
     return it->second;
   }
   VdpPipelineShared * s = new VdpPipelineShared();
+  s->refs = 1;             /* the map entry itself */
+  s->device = vk_device;
   sharedPipelines[(int)id] = s;
   return s;
 }
@@ -276,17 +270,36 @@ VdpPipeline * VdpPipelineFactory::findInGarbage(YglPipelineId id) {
 }
 
 void VdpPipelineFactory::dicardAllPielines() {
-  /* Deliberately not deleted: a discarded pipeline may still be referenced by a
-     submission that is in flight, and there is nothing here to wait on.  The ids
-     are rebuilt on demand, so what is dropped here leaks.  That is only
-     acceptable because this is now a one-shot event (a polygon-mode or
-     render-pass change), so the count below is the leak: it must stay at "0
-     object(s)" outside a real mode change.  (It used to run every VDP1 frame,
-     because the caller's flag was never cleared.) */
+  /* This is a one-shot event (a polygon-mode or render-pass change; the caller
+     clears its flag right after).  It used to run every VDP1 frame, because the
+     caller's flag was never cleared, which is why everything dropped here was
+     leaked on purpose.  Free it now: a submitted command buffer may still
+     reference the pipelines, and the core's submissions carry no fence, so wait
+     for the device -- through the front end's helper, i.e. under lock_queue --
+     before the first destroy. */
   LOG_DEBUG("vkp: discard %u object(s) + %u shared",
             (unsigned)garbageCollction.size(), (unsigned)sharedPipelines.size());
-  garbageCollction.clear();
 #ifdef __LIBRETRO__
+  /* Nothing to free: the two discards at init get here before the first
+     pipeline exists. */
+  if (vk_device != VK_NULL_HANDLE &&
+      (!garbageCollction.empty() || !sharedPipelines.empty())) {
+    yabLibretroVkDeviceWaitIdle(vk_device);
+  }
+  for (size_t i = 0; i < garbageCollction.size(); i++) {
+    /* Per-object state only (uniform buffer, descriptor pool); the shared entry
+       is released and dies with its last borrower. */
+    delete garbageCollction[i];
+  }
+  garbageCollction.clear();
+  /* Drop the factory's own reference to each entry: an entry still borrowed by
+     an object outside this factory (a VDP2 layer object that outlives a polygon
+     mode change) stays alive until that object is released. */
+  for (auto & entry : sharedPipelines) {
+    VdpPipelineSharedRelease(entry.second);
+  }
   sharedPipelines.clear();
+#else
+  garbageCollction.clear();
 #endif
 }

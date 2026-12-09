@@ -61,7 +61,26 @@ struct VdpPipelineShared {
   VkPipelineLayout      layout    = VK_NULL_HANDLE;
   VkPipeline            pipeline  = VK_NULL_HANDLE;
   bool                  built     = false;
+  /* The factory holds one reference for its map entry, every object that
+     borrows the entry holds one more.  The last release destroys the Vulkan
+     objects and the entry; that is why a discarded entry can be freed while an
+     object that outlives the discard (a VDP2 layer object) keeps it alive. */
+  int                   refs      = 0;
+  VkDevice              device    = VK_NULL_HANDLE;
 };
+
+/* Release one reference; the device must be idle when this reaches zero (both
+   callers -- the one-shot discard and teardown -- wait first). */
+inline void VdpPipelineSharedRelease(VdpPipelineShared * s) {
+  if (s == NULL) return;
+  if (--s->refs > 0) return;
+  if (s->device != VK_NULL_HANDLE) {
+    if (s->pipeline  != VK_NULL_HANDLE) vkDestroyPipeline(s->device, s->pipeline, nullptr);
+    if (s->layout    != VK_NULL_HANDLE) vkDestroyPipelineLayout(s->device, s->layout, nullptr);
+    if (s->setLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(s->device, s->setLayout, nullptr);
+  }
+  delete s;
+}
 
 
 class ShaderManager {
@@ -197,7 +216,12 @@ public:
   /* The factory's shared entry for this object's id (see VdpPipelineShared).
      Set before createGraphicsPipeline(); NULL means "build your own", which is
      what the subclasses outside the factory (the back and window pipelines) do. */
-  void setShared(VdpPipelineShared * s) { shared = s; }
+  void setShared(VdpPipelineShared * s) {
+    if (shared == s) return;
+    if (shared != NULL) VdpPipelineSharedRelease(shared);
+    shared = s;
+    if (shared != NULL) shared->refs++;
+  }
 
 
   VkPipelineLayout getPipelineLayout() { return _pipelineLayout; }

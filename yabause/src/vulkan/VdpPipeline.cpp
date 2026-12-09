@@ -146,6 +146,14 @@ VdpPipeline::~VdpPipeline() {
 
   VkDevice device = vulkan->getDevice();
 
+  /* Whether this object owns its layouts/pipeline has to be captured before the
+     borrow is released: releasing the last reference also destroys them. */
+  const bool owns_own_objects = (shared == NULL);
+  if (shared != NULL) {
+    VdpPipelineSharedRelease(shared);
+    shared = NULL;
+  }
+
   /* Only the per-object state is destroyed here.  The descriptor set layout, the
      pipeline layout and the pipeline belong to the factory's shared entry (see
      VdpPipelineShared), which is what lets a whole field's worth of objects --
@@ -155,7 +163,7 @@ VdpPipeline::~VdpPipeline() {
     _descriptorPool = VK_NULL_HANDLE;
   }
 
-  if (shared == NULL) {
+  if (owns_own_objects) {
     /* Built for itself (the back pipeline and the ones outside the factory):
        this object still owns them. */
     if (_descriptorSetLayout != VK_NULL_HANDLE) {
