@@ -179,6 +179,20 @@ set(ENGINE_SOURCES
 
 )
 
+# Which OpenGL family the renderer is compiled for.  The shipped targets
+# (Android, H700) speak GLES3.  YAB_GL_DESKTOP builds the same renderer for a
+# desktop GL context: the host's system front end has no GLES3, and that build
+# is the GL side of the GLES3-vs-desktop-GL-vs-Vulkan comparison.  _OGL3_ is the
+# engine's own desktop switch (the standalone defines it for its desktop
+# context), _OGLES3_ its ES switch; YAB_GL_DESKTOP additionally tells the
+# libretro layer which context to request and which headers to use.
+option(YAB_GL_DESKTOP "Build the libretro core against desktop OpenGL instead of GLES3" OFF)
+if(YAB_GL_DESKTOP)
+   set(YAB_GL_DEFS _OGL3_ YAB_GL_DESKTOP)
+else()
+   set(YAB_GL_DEFS _OGLES3_)
+endif()
+
 # ---------------------------------------------------------------------------
 # The old Vulkan renderer (yabause/src/vulkan: devMiyax's standalone backend).
 # Stage 1: compile it into this build as its own object library, so the port can
@@ -221,6 +235,10 @@ if(YAB_LIBRETRO_VULKAN)
    set(YAB_VK_AOT_TEXTS_H ${ENGINE_DIR}/vulkan/VkShaderTexts.h)
    set(YAB_VK_AOT_OUT   ${YAB_VK_AOT_DIR}/VkShaderBlobs.h)
    set(YAB_HOST_CXX     "c++" CACHE STRING "host C++ compiler for build-time tools")
+   set(YAB_VK_AOT_GL_FLAGS "")
+   foreach(_def ${YAB_GL_DEFS})
+      list(APPEND YAB_VK_AOT_GL_FLAGS "-D${_def}")
+   endforeach()
    # The generator links host shaderc.  Ask the host compiler to resolve the
    # name: find_library() would search the target sysroot of a cross build, and
    # distributions ship the library under different names (the shared library on
@@ -244,9 +262,11 @@ if(YAB_LIBRETRO_VULKAN)
       COMMAND ${CMAKE_COMMAND} -E make_directory ${YAB_VK_AOT_DIR}
       COMMAND ${YAB_HOST_CXX} -O2 -std=c++17 -o ${YAB_VK_AOT_DIR}/gen_vk_shader_blobs
               ${YAB_VK_AOT_GEN} ${YAB_VK_HOST_SHADERC}
-      # -D_OGLES3_ picks the "#version 310 es" preludes, which is what the
-      # libretro core compiles (the desktop build uses the 430 branch).
-      COMMAND ${YAB_HOST_CXX} -O2 -std=c++17 -D_OGLES3_ -I ${ENGINE_DIR}/vulkan
+      # The table is keyed by a hash of the exact shader text, and the
+      # "#version" prelude depends on the GL switch the core is built with:
+      # compile the collector with the same one, or the keys of every shader
+      # with a prelude would miss in the table at run time.
+      COMMAND ${YAB_HOST_CXX} -O2 -std=c++17 ${YAB_VK_AOT_GL_FLAGS} -I ${ENGINE_DIR}/vulkan
               -o ${YAB_VK_AOT_DIR}/collect_vk_shader_texts
               ${YAB_VK_AOT_COLLECT} ${YAB_VK_AOT_TEXTS}
       # Regenerated from scratch: a text removed from the module must not stay
@@ -366,20 +386,6 @@ target_include_directories(yabasanshiro_libretro PRIVATE
    ${ZLIB_INSTALL}/include
    ${YAB_VENDOR_INCLUDES}
 )
-
-# Which OpenGL family the renderer is compiled for.  The shipped targets
-# (Android, H700) speak GLES3.  YAB_GL_DESKTOP builds the same renderer for a
-# desktop GL context: the host's system front end has no GLES3, and that build
-# is the GL side of the GLES3-vs-desktop-GL-vs-Vulkan comparison.  _OGL3_ is the
-# engine's own desktop switch (the standalone defines it for its desktop
-# context), _OGLES3_ its ES switch; YAB_GL_DESKTOP additionally tells the
-# libretro layer which context to request and which headers to use.
-option(YAB_GL_DESKTOP "Build the libretro core against desktop OpenGL instead of GLES3" OFF)
-if(YAB_GL_DESKTOP)
-   set(YAB_GL_DEFS _OGL3_ YAB_GL_DESKTOP)
-else()
-   set(YAB_GL_DEFS _OGLES3_)
-endif()
 
 target_compile_definitions(yabasanshiro_libretro PRIVATE
    ${YAB_DYN_BACKEND_DEFS} ARCH_IS_LINUX=1 DYNAREC_DEVMIYAX=1 GCC_VERSION=12
