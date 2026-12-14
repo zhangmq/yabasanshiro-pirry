@@ -40,6 +40,9 @@
 #include "log.h"
 #include "sndlibretro.h"
 #include "yui.h"
+#ifdef HAVE_VULKAN
+#include "vulkan/VIDVulkanCInterface.h"
+#endif
 #include "m68kcore.h"
 #include "sh2core.h"
 #include "sh2int.h"
@@ -82,7 +85,17 @@ CDInterface *CDCoreList[] = { &DummyCD, &ISOCD, NULL };
 
 SoundInterface_struct *SNDCoreList[] = { &SNDDummy, &SNDLibretro, NULL };
 
-VideoInterface_struct *VIDCoreList[] = { &VIDDummy, &VIDOGL, NULL };
+/* The Vulkan renderer (yabause/src/vulkan) is a VideoInterface too; the core
+   selects it by id, and engine/vdp2.cpp swaps its three draw hooks when the
+   active core is VIDCORE_VULKAN. */
+VideoInterface_struct *VIDCoreList[] = {
+   &VIDDummy,
+   &VIDOGL,
+#ifdef HAVE_VULKAN
+   &CVIDVulkan,
+#endif
+   NULL
+};
 
 #ifdef YAB_PORT_OSD
 OSD_struct *OSDCoreList[] = { &OSDNnovg, &OSDDummy, NULL };

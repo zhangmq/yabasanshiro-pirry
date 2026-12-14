@@ -36,6 +36,9 @@
 
 #include "libretro.h"
 #include "libretro_core_options.h"   /* core options v2 table */
+#ifdef HAVE_VULKAN
+#include "vulkan/VIDVulkanCInterface.h"   /* VIDCORE_VULKAN, CVIDVulkan */
+#endif
 #include "log.h"
 #include <pthread.h>
 #include <signal.h>
@@ -521,6 +524,10 @@ static unsigned msg_iface_version;
 #define GEOMETRY_MAX_W 704            /* Saturn native maximum */
 #define GEOMETRY_MAX_H 512
 
+/* Set when the front end prefers a Vulkan context: the engine then runs the
+   Vulkan renderer (yabause/src/vulkan) instead of the GL one. */
+static int hw_is_vulkan;
+
 void *LibretroFrontFbo(void);
 
 static int game_width  = 320;         /* size the engine was last reconciled to */
@@ -582,6 +589,21 @@ static void core_apply_resolution(void)
       return;
    g_mode_pending = 0;
 
+   if (hw_is_vulkan) {
+      /* The Vulkan renderer owns its targets: Resize() reaches
+         VIDVulkanResize -> VIDVulkan::resize -> Window::resize, which rebuilds
+         the renderer's offscreen targets and the images handed to the front end
+         at the new extent.  Nothing here is GL state, so the _Ygl part below is
+         skipped.  on = 1 / aspect = FULL are the values the GL path has always
+         used: the engine must not letterbox its own frame, the front end scales.
+         A mode change is applied before this field's draw, so it shows one field
+         later -- the same rule the GL path follows. */
+      VIDCore->Resize(0, 0, (unsigned)nw, (unsigned)nh, 1, FULL);
+      game_width  = nw;
+      game_height = nh;
+      return;
+   }
+
    /* on = 1, aspect = FULL: the engine must not letterbox its own frame (the
       front end scales), and screen_width/height follow the frame so that
       SetSaturnResolution() keeps GlWidth/GlHeight at the frame size. */
@@ -614,9 +636,17 @@ static unsigned drained_total, drained_none;
 /* Called by the platform layer (yui_libretro.c) at the engine's present point. */
 void LibretroPresentFrame(void)
 {
-   /* Called from YuiSwapBuffers(), i.e. inside the engine's YglRender stack.
-      Only record it here: video_cb must run outside the engine stack, where the
-      frontend can safely draw its own present/HUD/swap on this context. */
+   /* Called from YuiSwapBuffers(), i.e. inside the engine's render stack.  The
+      Vulkan renderer hands its picture over here -- the present point every host
+      of this renderer uses (the standalone and the Android port present from the
+      same hook) -- and video_cb still runs outside the engine stack, where the
+      frontend can safely draw its own present/HUD/swap. */
+   if (hw_is_vulkan) {
+#ifdef HAVE_VULKAN
+      extern int yabLibretroVkPresentFrame(void);
+      yabLibretroVkPresentFrame();
+#endif
+   }
    frame_ready++;
 }
 
@@ -658,6 +688,8 @@ void *LibretroFrontFbo(void)
 static void bind_frontend_fbo(void)
 {
    GLuint fb;
+   if (hw_is_vulkan)
+      return;   /* the Vulkan renderer binds its own per-slot images */
    if (_Ygl == NULL)
       return;
    fb = (GLuint)(uintptr_t)LibretroFrontFbo();
@@ -1147,26 +1179,55 @@ static void yab_osd(int level, unsigned priority, unsigned duration_ms,
 
 void LibretroEngineContextReset(void)
 {
-   /* The front end's context is current here, and its callback is the only
-      thing that knows where this context's entry points live: fill the table
-      before the first GL call, which is log_gl_state() right below.  Nothing
-      here links a GL library, so an unresolved name is a log line and a failed
-      draw instead of a load-time "undefined symbol" for the whole core. */
-   int gl_missing = YglGlProcResolve(hw.get_proc_address);
-   if (gl_missing != 0)
-      LOG_WARN("engine: %d GL entry point(s) unresolved, drawing will fail",
-               gl_missing);
+   if (hw_is_vulkan) {
+#ifdef HAVE_VULKAN
+      /* The front end created the device and the queue: hand them to the
+         renderer's Window and stop there.  The renderer's own init runs from
+         VideoInit() -> CVIDVulkan.Init() inside YabauseInit() below, exactly
+         where the GL core's does. */
+      extern int yabLibretroVkAttachRenderer(unsigned width, unsigned height);
+      const struct retro_hw_render_interface *iface = NULL;
+      if (environ_cb != NULL &&
+          environ_cb(RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE, &iface) &&
+          iface != NULL && iface->interface_type == RETRO_HW_RENDER_INTERFACE_VULKAN) {
+         extern void yabLibretroVkSetInterface(void *iface);
+         yabLibretroVkSetInterface((void *)iface);
+         if (yabLibretroVkAttachRenderer(320, 224) != 0) {
+            LOG_WARN("engine: the Vulkan render interface was not usable");
+            return;
+         }
+      } else {
+         LOG_WARN("engine: the front end gave no Vulkan render interface");
+         return;
+      }
+#endif
+   } else {
+      /* The front end's context is current here, and its callback is the only
+         thing that knows where this context's entry points live: fill the table
+         before the first GL call, which is log_gl_state() right below.  Nothing
+         here links a GL library, so an unresolved name is a log line and a failed
+         draw instead of a load-time "undefined symbol" for the whole core. */
+      int gl_missing = YglGlProcResolve(hw.get_proc_address);
+      if (gl_missing != 0)
+         LOG_WARN("engine: %d GL entry point(s) unresolved, drawing will fail",
+                  gl_missing);
+   }
    if (engine_up) return;
    LOG_INFO("engine: YabauseInit (frontend consumer)");
    LOG_INFO("option: polygon mode %d (0 perspective+subdiv, 1 CPU tess, 2 GPU tess, 3 plain perspective)", opt_polygon_mode);
-   log_gl_state("before-init");
+   if (!hw_is_vulkan)
+      log_gl_state("before-init");
 
    Vdp2SetFrontendConsumer(1);
    {
       static yabauseinit_struct yinit;
       memset(&yinit, 0, sizeof(yinit));
       yinit.sh2coretype     = opt_sh2coretype;   /* core option "SH2 Core" */
+#ifdef HAVE_VULKAN
+      yinit.vidcoretype     = hw_is_vulkan ? VIDCORE_VULKAN : VIDCORE_OGL;
+#else
       yinit.vidcoretype     = VIDCORE_OGL;
+#endif
       yinit.sndcoretype     = SNDCORE_LIBRETRO;   /* SCSP thread -> retro_run -> audio_batch_cb */
       yinit.m68kcoretype    = M68KCORE_MUSASHI;
       yinit.percoretype     = PERCORE_LIBRETRO;   /* pad on port 1, see PERLIBRETROJoy */
@@ -1359,12 +1420,13 @@ void LibretroEngineContextReset(void)
    }
    /* Render target: the FBO the frontend handed us.  ygles.c sets
       _Ygl->default_fbo = 0 when it initialises, which in a libretro hw core is
-      not the surface the frontend presents. */
-   {
+      not the surface the frontend presents.  The Vulkan renderer owns its own
+      images (one pair per front-end sync slot) and has no _Ygl state at all. */
+   if (!hw_is_vulkan) {
       extern void *LibretroFrontFbo(void);
       _Ygl->default_fbo = (GLuint)(uintptr_t)LibretroFrontFbo();
+      reset_gl_state_for_frontend("after-init");
    }
-   reset_gl_state_for_frontend("after-init");
    }
    /* Apply what the front end staged before the engine existed (see
       cheat_commit()); CheatInit() has run, so the table is there now. */
@@ -2283,8 +2345,10 @@ RETRO_API void retro_run(void)
                vertex attributes in render_finish, and it rebinds the texture
                it needs at the start of every draw, so only the texture unit
                is left to clear here. */
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, 0);
+            if (!hw_is_vulkan) {
+               glActiveTexture(GL_TEXTURE0);
+               glBindTexture(GL_TEXTURE_2D, 0);
+            }
             clock_gettime(CLOCK_MONOTONIC, &t1);
             frame_sent = frame_ready;
             video_cb(RETRO_HW_FRAME_BUFFER_VALID,
@@ -2974,6 +3038,31 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
       set_environment: the front end creates the context only once the content
       is accepted, and a front end that refuses GLES3 has to fail the load
       here -- this core has no software frame path to fall back to. */
+#ifdef HAVE_VULKAN
+   /* A front end that prefers Vulkan gets a Vulkan context and the Vulkan
+      renderer; every other front end keeps the GLES3 path unchanged. */
+   {
+      unsigned pref = RETRO_HW_CONTEXT_NONE;
+      if (environ_cb != NULL)
+         environ_cb(RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, &pref);
+      if (pref == RETRO_HW_CONTEXT_VULKAN) {
+         memset(&hw, 0, sizeof(hw));
+         hw.context_type    = RETRO_HW_CONTEXT_VULKAN;
+         hw.version_major   = 1;
+         hw.version_minor   = 1;
+         hw.context_reset   = LibretroEngineContextReset;
+         hw.context_destroy = LibretroEngineContextDestroy;
+         if (environ_cb == NULL || !environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw)) {
+            yab_osd(LOG_LVL_ERROR, 3, 5000,
+                    "front end refused SET_HW_RENDER(Vulkan); failing the load");
+            return false;
+         }
+         hw_is_vulkan = 1;
+         LOG_INFO("engine: Vulkan context requested");
+         goto hw_ready;
+      }
+   }
+#endif
    memset(&hw, 0, sizeof(hw));
    hw.context_type       = RETRO_HW_CONTEXT_OPENGLES3;
    hw.version_major      = 3;
@@ -2990,6 +3079,9 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
       return false;
    }
 
+#ifdef HAVE_VULKAN
+hw_ready:
+#endif
    /* The front end owns these two directories and may have changed them for
       this content: ask again before anything builds a path from them. */
    resolve_frontend_paths(environ_cb, 1);

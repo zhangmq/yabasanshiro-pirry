@@ -48,6 +48,14 @@ protected:
   unsigned int _height = 0;
   std::unordered_map<uint64_t, TextureCache> _texCache;
   VIDVulkan * vulkan;
+  /* updateTextureImage() records the field's uploads (atlas copy + the vertex
+     and index flushes) into one command buffer and remaps the staging buffers
+     right afterwards.  The next field's CPU writes must not touch that memory,
+     and the command buffer must not be re-begun, until the submission has
+     executed -- exactly the rule the GLES path keeps with a fence after the
+     atlas upload (see VIDOGLSync in ygles.c). */
+  VkFence _uploadFence = VK_NULL_HANDLE;
+  bool _uploadPending = false;
 public:
   TextureManager(VIDVulkan * vulkan) {
     this->vulkan = vulkan;
@@ -60,6 +68,11 @@ public:
   void allocate(CharTexture *, unsigned int, unsigned int, unsigned int *, unsigned int *);
   void push();
   void pull();
+  /* Blocks until the last updateTextureImage() submission has finished, so the
+     caller may remap/rewrite the staging buffers and record the command buffer
+     again.  Called once per field from VIDVulkan::Sync(); a no-op when nothing
+     is pending. */
+  void waitUploads();
 
   int isCached(uint64_t, TextureCache *);
   void addCache(uint64_t, TextureCache *);

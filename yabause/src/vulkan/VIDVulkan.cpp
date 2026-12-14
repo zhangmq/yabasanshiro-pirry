@@ -79,6 +79,14 @@ extern "C" {
 #include "yui.h"
 #include "frameprofile.h"
 
+  /* Window_libretro.cpp: submit on the front end's queue and hand the image
+     over.  Declared here (not in the function) because a linkage
+     specification is only allowed at namespace scope. */
+  /* The frame is recorded here and handed over in YuiSwapBuffers(). */
+  void yabLibretroVkFrameRecorded(VkCommandBuffer cmd, unsigned slot);
+  /* Optional YAB_VK_DUMP readback, recorded into the frame before it ends. */
+  void yabLibretroVkRecordFrameDump(VkCommandBuffer cmd, unsigned slot);
+
   int VIDVulkanInit(void) { return VIDVulkan::getInstance()->init(); }
   void VIDVulkanDeInit(void) { VIDVulkan::getInstance()->deInit(); }
   void VIDVulkanResize(int originx, int originy, unsigned int w, unsigned int h, int on, int aspect_rate_mode) { VIDVulkan::getInstance()->resize(originx, originy, w, h, on, aspect_rate_mode); }
@@ -172,8 +180,14 @@ extern "C" {
   extern Vdp2 * fixVdp2Regs;
 
 
-  PFN_vkCmdSetStencilTestEnableEXT vkCmdSetStencilTestEnable = 0;
-  PFN_vkCmdSetStencilOpEXT vkCmdSetStencilOp = 0;
+  // Do not name these after the entry points: vkCmdSetStencilTestEnable and
+  // vkCmdSetStencilOp are Vulkan 1.3 core functions exported by libvulkan, and a
+  // default-visibility global of that name is interposed by the loader as soon
+  // as the renderer lives in a shared object (the core).  The assignment below
+  // would then write into the loader's read-only text and fault.  Internal
+  // linkage plus a pfn- name keeps the storage private.
+  static PFN_vkCmdSetStencilTestEnableEXT pfnCmdSetStencilTestEnableEXT = 0;
+  static PFN_vkCmdSetStencilOpEXT pfnCmdSetStencilOpEXT = 0;
 
 }
 
@@ -255,8 +269,8 @@ int VIDVulkan::init(void)
   std::set<std::string> exts = get_supported_extensions();
 
   const VkDevice device = _renderer->GetVulkanDevice();
-  vkCmdSetStencilTestEnable = (PFN_vkCmdSetStencilTestEnableEXT)vkGetDeviceProcAddr(device, "vkCmdSetStencilTestEnableEXT");
-  vkCmdSetStencilOp = (PFN_vkCmdSetStencilOpEXT)vkGetDeviceProcAddr(device, "vkCmdSetStencilOpEXT");
+  pfnCmdSetStencilTestEnableEXT = (PFN_vkCmdSetStencilTestEnableEXT)vkGetDeviceProcAddr(device, "vkCmdSetStencilTestEnableEXT");
+  pfnCmdSetStencilOpEXT = (PFN_vkCmdSetStencilOpEXT)vkGetDeviceProcAddr(device, "vkCmdSetStencilOpEXT");
 
   generateOffscreenRenderer();
 
@@ -456,6 +470,12 @@ void VIDVulkan::Vdp2DrawStart(void)
   ::fixVdp2Regs = &_baseVdp2Regs;
   Vdp2SetResolution(fixVdp2Regs->TVMD);
   if (rebuildFrameBuffer) {
+    /* A Saturn mode change rebuilds the command pool, the offscreen targets and
+       the sub-render-target.  Both this field's predecessors may still be on the
+       GPU -- the front end does not fence our submits for us -- and freeing or
+       resetting pending objects is what "vkFreeCommandBuffers: ... is in use"
+       catches.  Once per mode change, not per frame. */
+    yabLibretroVkDeviceWaitIdle(getDevice());
     createCommandPool();
     vdp1->changeResolution(renderWidth, renderHeight);
     vdp1->setVdp2Resolution(vdp2width, vdp2height);
@@ -470,7 +490,13 @@ void VIDVulkan::Vdp2DrawStart(void)
     }
     rebuildFrameBuffer = 0;
   }
+#ifndef __LIBRETRO__
+  /* Standalone: the swapchain acquire paces this, and one pool holds every
+     slot's buffer.  A libretro core must not reset buffers it cannot prove are
+     finished (Window::BeginRender waits the slot's own fence first), so there
+     only the slot that is about to be recorded is reset, in Vdp2DrawEnd. */
   vkResetCommandPool(getDevice(), this->_command_pool, 0);
+#endif
   tm->reset();
   tm->resetCache();
   vm->reset();
@@ -566,6 +592,12 @@ void VIDVulkan::Vdp2DrawEnd(void)
   render_pass_begin_info.pClearValues = clear_values.data();
 
 
+#ifdef __LIBRETRO__
+  /* This slot's buffer was handed to the front end (or submitted by us and its
+     fence waited in BeginRender above), so it is finished and can be re-recorded
+     on its own -- no pool-wide reset, which would touch the other two slots. */
+  vkResetCommandBuffer(_command_buffers[fi], 0);
+#endif
   vkBeginCommandBuffer(_command_buffers[fi], &command_buffer_begin_info);
 
   if ((Vdp2Regs->TVMD & 0x8000) == 0) {
@@ -896,9 +928,22 @@ void VIDVulkan::Vdp2DrawEnd(void)
   }
 
 
+#ifdef __LIBRETRO__
+  /* Optional readback (YAB_VK_DUMP): recorded into the frame so it is ordered
+     with it whichever model submits the buffer. */
+  yabLibretroVkRecordFrameDump(_command_buffers[fi], (unsigned)fi);
+#endif
   vkEndCommandBuffer(_command_buffers[fi]);
 
-
+#ifdef __LIBRETRO__
+  /* libretro: nothing is submitted here.  The field's command buffer is handed
+     to the front end at the engine's present point, YuiSwapBuffers() below --
+     the same hook the standalone and the Android host present from, and the same
+     one the reference libretro core hands its image over in.  Everything between
+     here and there is the standalone renderer's own submission, which has no
+     swapchain to present to under a libretro front end. */
+  yabLibretroVkFrameRecorded(_command_buffers[fi], (unsigned)fi);
+#else
   vector<VkSemaphore> waitSem;
 
   VkSemaphore texSem = tm->getCompleteSemaphore();
@@ -930,7 +975,7 @@ void VIDVulkan::Vdp2DrawEnd(void)
   submit_info.pCommandBuffers = &_command_buffers[fi];
   submit_info.signalSemaphoreCount = 1;
   submit_info.pSignalSemaphores = &_render_complete_semaphore;
-  ErrorCheck(vkQueueSubmit(_renderer->GetVulkanQueue(), 1, &submit_info, VK_NULL_HANDLE));
+  ErrorCheck(yabLibretroVkQueueSubmit(_renderer->GetVulkanQueue(), 1, &submit_info, VK_NULL_HANDLE));
 
   //vkQueueWaitIdle(getVulkanQueue());
   //vkDeviceWaitIdle(device);
@@ -977,13 +1022,16 @@ void VIDVulkan::Vdp2DrawEnd(void)
     VkFence fence;
     VK_CHECK_RESULT(vkCreateFence(device, &fenceInfo, nullptr, &fence));
     // Submit to the queue
-    VK_CHECK_RESULT(vkQueueSubmit(getVulkanQueue(), 1, &submitInfo, fence));
+    VK_CHECK_RESULT(yabLibretroVkQueueSubmit(getVulkanQueue(), 1, &submitInfo, fence));
     // Wait for the fence to signal that command buffer has finished executing
     VK_CHECK_RESULT(vkWaitForFences(device, 1, &fence, VK_TRUE, DEFAULT_FENCE_TIMEOUT));
     vkDestroyFence(device, fence, nullptr);
     vkFreeCommandBuffers(device, _command_pool, 1, &cmdBuffer);
   }
-#endif
+#endif /* 0 */
+
+  (void)submit_info;
+#endif /* !__LIBRETRO__ */
 
   YuiSwapBuffers();
   fbRender->onEndFrame();
@@ -1210,6 +1258,7 @@ void VIDVulkan::Vdp2SetResolution(u16 TVMD)
   }
 
   hratio = 1;
+  _mode_known = true;
 
   // Check for interlace
   switch ((TVMD >> 6) & 0x3)
@@ -1227,6 +1276,17 @@ void VIDVulkan::Vdp2SetResolution(u16 TVMD)
   }
 
   SetSaturnResolution(width, height);
+#ifdef __LIBRETRO__
+  /* Same hook the GL core fires at this point (vidogl.c: Vdp2SetResolution):
+     the port records this field's mode, publishes it with SET_GEOMETRY and
+     reconfigures the renderer's targets.  The weak symbol keeps the standalone
+     linkable -- only the libretro build defines it. */
+  {
+    extern void Vdp2ModeChanged(int w, int h) __attribute__((weak));
+    if (Vdp2ModeChanged)
+      Vdp2ModeChanged(width, height);
+  }
+#endif
   vdp1->setTextureRatio(wratio, hratio);
 }
 
@@ -1247,6 +1307,23 @@ void VIDVulkan::SetFilterMode(int type)
 
 void VIDVulkan::Sync()
 {
+#ifdef __LIBRETRO__
+  /* Field boundary.  Both texture managers record this field's uploads into one
+     command buffer and remap their staging buffers straight after submitting it
+     (TextureManager::updateTextureImage), so by the time the engine calls Sync()
+     -- after present, before the next field touches those buffers -- the GPU
+     must have executed those copies.  Without this wait the next field's CPU
+     writes race the pending copies and the command buffer is re-begun while
+     still pending (the validation layer reports both as VUID violations).
+
+     This is the same rule the GLES path keeps in VIDOGLSync(): it waits for its
+     atlas upload fence before the atlas may be mapped again.  It waits that one
+     submission only -- not the frame, which under a libretro front end is the
+     front end's to submit and fence. */
+  if (vdp1 != nullptr) vdp1->waitUploads();
+  if (tm != nullptr) tm->waitUploads();
+
+#endif
 }
 
 void VIDVulkan::Vdp1WriteFrameBuffer(u32 type, u32 addr, u32 val)
@@ -1311,6 +1388,21 @@ void VIDVulkan::SetSettingValue(int type, int value)
 
 void VIDVulkan::GetNativeResolution(int * width, int * height, int * interlace)
 {
+  /* The port polls this once per field to decide whether the front end's
+     geometry has to change (it is the GL core's contract, see
+     VIDOGLGetNativeResolution).  It used to be an empty stub, so a mode change
+     never reached either the front end or VIDVulkan::resize(). */
+  if (!_mode_known) {
+     /* Nothing has been drawn yet; the GL core reports the same (its vdp2width
+        starts at 0), and the port then keeps its base geometry for this field. */
+     if (width != NULL) *width = 0;
+     if (height != NULL) *height = 0;
+     if (interlace != NULL) *interlace = 0;
+     return;
+  }
+  if (width != NULL) *width = vdp2width;
+  if (height != NULL) *height = vdp2height;
+  if (interlace != NULL) *interlace = _vdp2_interlace;
 }
 
 void VIDVulkan::Vdp2DispOff(void)

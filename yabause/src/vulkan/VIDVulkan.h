@@ -232,6 +232,9 @@ protected:
   bool rotate_screen = false;
 
   int _vdp2_interlace = 0;
+  /* False until Vdp2SetResolution() has seen a real TVMD: the port's geometry
+     poll must not publish the constructor's provisional 320x240. */
+  bool _mode_known = false;
   int _nbg0priority = 0;
   int _nbg1priority = 0;
   int _nbg2priority = 0;

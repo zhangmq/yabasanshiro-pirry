@@ -122,6 +122,10 @@ public:
 
   void readFrameBuffer(u32 type, u32 addr, void * out);
 
+  /* The field's vertex/texture uploads are submitted from tm->updateTextureImage()
+     at drawEnd; waiting them is part of the field boundary (VIDVulkan::Sync). */
+  void waitUploads();
+
   void writeFrameBuffer(u32 type, u32 addr, u32 val);
 
   int getMsbShadowCount() {

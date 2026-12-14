@@ -447,6 +447,14 @@ void Vdp1Renderer::drawStart(void) {
   piplelines.clear();
   currentPipeLine = nullptr;
 
+#ifdef __LIBRETRO__
+  /* Every field recycles the pool, the descriptor sets and the staging buffers
+     this renderer wrote while recording the previous one.  The front end owns
+     the submission, so there is no fence to wait on for that frame; draining
+     the queue is what makes the reset below legal ("All VkCommandBuffer
+     objects allocated from commandPool must not be in the pending state"). */
+  yabLibretroVkQueueWaitIdle();
+#endif
   vkResetCommandPool(vulkan->getDevice(),this->_command_pool,0);
   tm->reset();
   vm->reset();
@@ -625,7 +633,7 @@ void Vdp1Renderer::erase() {
   submit_info.pWaitDstStageMask = nullptr;
   submit_info.commandBufferCount = 1;
   submit_info.pCommandBuffers = &cb;
-  vkQueueSubmit(vulkan->getVulkanQueue(), 1, &submit_info, VK_NULL_HANDLE);
+  yabLibretroVkQueueSubmit(vulkan->getVulkanQueue(), 1, &submit_info, VK_NULL_HANDLE);
   //vkQueueWaitIdle(vulkan->getVulkanQueue());
   //vkDeviceWaitIdle(device);
 }
@@ -797,7 +805,7 @@ void Vdp1Renderer::drawEnd(void) {
   submit_info.pCommandBuffers = &cb;
   submit_info.signalSemaphoreCount = 0; //1;
   submit_info.pSignalSemaphores = nullptr; // &offscreenPass.color[fi]._render_complete_semaphore;
-  vkQueueSubmit(vulkan->getVulkanQueue(), 1, &submit_info, VK_NULL_HANDLE);
+  yabLibretroVkQueueSubmit(vulkan->getVulkanQueue(), 1, &submit_info, VK_NULL_HANDLE);
   offscreenPass.color[drawframe].updated = true;
   offscreenPass.color[drawframe].readed = false;
 
@@ -1916,6 +1924,14 @@ void Vdp1Renderer::genClearPipeline() {
   Compiler compiler;
   CompileOptions options;
   options.SetOptimizationLevel(shaderc_optimization_level_performance);
+#ifdef HAVE_VULKAN
+/* SPIR-V for Vulkan from sources that say "#version 310 es": without a target
+   environment glslang parses them with profile "none" and rejects the ES
+   built-ins ("'double' : not supported with this profile: none"). */
+options.SetTargetEnvironment(shaderc_target_env_vulkan,
+                               shaderc_env_version_vulkan_1_0);
+#endif
+
 
   SpvCompilationResult result = compiler.CompileGlslToSpv(
     get_shader_header() + vertexShaderName,
@@ -3716,6 +3732,10 @@ extern "C" {
   extern u8 * Vdp1FrameBuffer[2];
 }
 
+void Vdp1Renderer::waitUploads() {
+  if (tm != nullptr) tm->waitUploads();
+}
+
 void Vdp1Renderer::readFrameBuffer(u32 type, u32 addr, void * out) {
 
   u32 x = 0;
@@ -3972,7 +3992,7 @@ void Vdp1Renderer::readFrameBuffer(u32 type, u32 addr, void * out) {
     VkFence fence;
     VK_CHECK_RESULT(vkCreateFence(device, &fenceInfo, nullptr, &fence));
     // Submit to the queue
-    VK_CHECK_RESULT(vkQueueSubmit(vulkan->getVulkanQueue(), 1, &submitInfo, fence));
+    VK_CHECK_RESULT(yabLibretroVkQueueSubmit(vulkan->getVulkanQueue(), 1, &submitInfo, fence));
     // Wait for the fence to signal that command buffer has finished executing
     VK_CHECK_RESULT(vkWaitForFences(device, 1, &fence, VK_TRUE, DEFAULT_FENCE_TIMEOUT));
     vkDestroyFence(device, fence, nullptr);
@@ -4227,7 +4247,7 @@ void Vdp1Renderer::blitCpuWrittenFramebuffer(int target) {
   VkFence fence;
   VK_CHECK_RESULT(vkCreateFence(device, &fenceInfo, nullptr, &fence));
   // Submit to the queue
-  VK_CHECK_RESULT(vkQueueSubmit(vulkan->getVulkanQueue(), 1, &submitInfo, fence));
+  VK_CHECK_RESULT(yabLibretroVkQueueSubmit(vulkan->getVulkanQueue(), 1, &submitInfo, fence));
   // Wait for the fence to signal that command buffer has finished executing
   VK_CHECK_RESULT(vkWaitForFences(device, 1, &fence, VK_TRUE, DEFAULT_FENCE_TIMEOUT));
   vkDestroyFence(device, fence, nullptr);
