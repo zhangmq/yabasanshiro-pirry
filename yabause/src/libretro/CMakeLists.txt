@@ -32,6 +32,13 @@ if(NOT DEFINED H700_DEPS)
   endif()
 endif()
 set(ENGINE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/..)
+# Android (bionic) builds take GLES3/EGL from the NDK; the H700 vendor sysroot
+# must stay out of the include path there (toolchains/aarch64-android.cmake).
+if(YAB_ANDROID)
+  set(YAB_VENDOR_INCLUDES "")
+else()
+  set(YAB_VENDOR_INCLUDES ${H700_DEPS}/include)
+endif()
 # Build both dependencies from source in this tree: the core is a shared object,
 # so everything it links must be PIC (the standalone's archives are not).
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -55,6 +62,15 @@ else()
   set(YAB_EP_TOOLCHAIN "")
 endif()
 set(ZLIB_INSTALL ${CMAKE_BINARY_DIR}/zlib/install)
+# zlib 1.2.8's shared library carries a version script that lists gz_intmax,
+# which this build does not define.  glibc's ld tolerates that, Android's lld
+# does not; only the static archive is linked into the core, so tell the linker
+# to ignore the stale entry.
+if(YAB_ANDROID)
+  set(YAB_EP_EXTRA_ARGS -DCMAKE_SHARED_LINKER_FLAGS=-Wl,--undefined-version)
+else()
+  set(YAB_EP_EXTRA_ARGS "")
+endif()
 ExternalProject_Add(zlib_ep
   NAME zlib   # libchdr already owns a "zlib" target
   SOURCE_DIR ${ZLIB_ROOT}
@@ -63,6 +79,7 @@ ExternalProject_Add(zlib_ep
   CMAKE_ARGS -DCMAKE_INSTALL_PREFIX=${ZLIB_INSTALL}
              -DCMAKE_BUILD_TYPE=Release
              -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+             ${YAB_EP_EXTRA_ARGS}
              ${YAB_EP_TOOLCHAIN}
   BUILD_BYPRODUCTS ${ZLIB_INSTALL}/lib/libz.a)
 
@@ -310,6 +327,14 @@ if(YAB_LIBRETRO_VULKAN)
    # VK_NO_PROTOTYPES alone would leave those calls undeclared.  volk.h defines
    # VK_NO_PROTOTYPES itself, so a later #include "vulkan/vulkan.h" is a no-op.
    target_compile_options(yab_vk_old PRIVATE -include YabVkPreinclude.h)
+   if(YAB_ANDROID)
+      # Same reason as the core target: ANDROID (defined by CMake's NDK
+      # toolchain) selects the standalone app's GLSL prelude ("#version 310
+      # es ..."), and the prebuilt table is generated with the pipeline's
+      # Vulkan prelude ("#version 450").  A mismatching prelude makes every
+      # shader lookup miss.
+      target_compile_options(yab_vk_old PRIVATE -UANDROID)
+   endif()
    # Hidden visibility: the renderer defines globals that share their names with
    # Vulkan entry points (volk's dispatch table above all), and a preemptible
    # global of that name is resolved to the front end's loader instead of ours.
@@ -339,7 +364,7 @@ target_include_directories(yabasanshiro_libretro PRIVATE
    ${LIBCHDR_SRC}
    ${ZLIB_ROOT}
    ${ZLIB_INSTALL}/include
-   ${H700_DEPS}/include
+   ${YAB_VENDOR_INCLUDES}
 )
 
 # Which OpenGL family the renderer is compiled for.  The shipped targets
@@ -370,12 +395,34 @@ if(RAX_PROF_DIAG)
    target_compile_definitions(yabasanshiro_libretro PRIVATE RAX_PROF)
 endif()
 target_compile_options(yabasanshiro_libretro PRIVATE -O3 -fomit-frame-pointer -fno-strict-aliasing -Wno-format-truncation -Wno-format-overflow -Wno-stringop-overflow)
+if(YAB_ANDROID)
+  # clang 16+ made these errors; the code was written for compilers that only
+  # warned (a thread helper declared void(void*) is handed to pthread_create,
+  # and a few calls omit prototypes).
+  target_compile_options(yabasanshiro_libretro PRIVATE
+     -Wno-incompatible-function-pointer-types
+     -Wno-implicit-function-declaration
+     -Wno-int-conversion
+     -Wno-implicit-int)
+  # CMake's Android toolchain defines ANDROID for the standalone app's benefit.
+  # The engine's "#if defined(ANDROID)" branches are that app's (its own GL
+  # entry-point table, its own logging): a libretro core on Android must compile
+  # the same paths as the Linux core, so drop the macro.
+  target_compile_options(yabasanshiro_libretro PRIVATE -UANDROID)
+endif()
 set_target_properties(yabasanshiro_libretro PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_dependencies(yabasanshiro_libretro zlib_ep)
 
+# bionic keeps pthread/dl/m in libc (and has no libpthread at all); the
+# Android log library is what the platform logging macros need.
+if(YAB_ANDROID)
+  set(YAB_SYSTEM_LIBS log)
+else()
+  set(YAB_SYSTEM_LIBS pthread dl m)
+endif()
 target_link_libraries(yabasanshiro_libretro PRIVATE
    chdr-static flac-static lzma-static crypto-static ${ZLIB_INSTALL}/lib/libz.a
-   pthread dl m)
+   ${YAB_SYSTEM_LIBS})
 
 if(YAB_LIBRETRO_VULKAN)
    # Link the Vulkan renderer into this build only: the default lines stay as

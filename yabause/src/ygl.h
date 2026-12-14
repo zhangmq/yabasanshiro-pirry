@@ -95,8 +95,14 @@ extern "C" {
 #define GL_TESS_CONTROL_SHADER            0x8E88
 #endif
 
+#if !(defined(__ANDROID__) && defined(__LIBRETRO__))
 typedef void(*PFNGLPATCHPARAMETERIPROC) (GLenum pname, GLint value);
 extern PFNGLPATCHPARAMETERIPROC glPatchParameteri;
+#endif
+/* Android+libretro: the NDK's <GLES3/gl32.h> declares glPatchParameteri() as a
+   function and also defines the PFN type, so no variable of that name may be
+   declared here.  The core's GL loader (libretro/ygl_glproc.h) maps the name to
+   the resolved pointer the core actually calls, like every other entry point. */
 
 #define GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT 0x00000001
 #define GL_ELEMENT_ARRAY_BARRIER_BIT      0x00000002
@@ -174,8 +180,14 @@ extern PFNGLPATCHPARAMETERIPROC glPatchParameteri;
 #define GL_TESS_CONTROL_SHADER            0x8E88
 #endif
 
+#if !(defined(__ANDROID__) && defined(__LIBRETRO__))
 typedef void(*PFNGLPATCHPARAMETERIPROC) (GLenum pname, GLint value);
 extern PFNGLPATCHPARAMETERIPROC glPatchParameteri;
+#endif
+/* Android+libretro: the NDK's <GLES3/gl32.h> declares glPatchParameteri() as a
+   function and also defines the PFN type, so no variable of that name may be
+   declared here.  The core's GL loader (libretro/ygl_glproc.h) maps the name to
+   the resolved pointer the core actually calls, like every other entry point. */
 
 #define GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT 0x00000001
 #define GL_ELEMENT_ARRAY_BARRIER_BIT      0x00000002
