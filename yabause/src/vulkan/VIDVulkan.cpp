@@ -84,14 +84,20 @@ extern "C" {
      way.  Its state is written by Vdp2SetInterlaceHalf() from the front end. */
   int InterlaceHalfActive(void);
 
+  /* vdp2.cpp: TVMD as of VBlank-IN, before the game's VBlank routine.  With the
+     decoupled VBlank-IN the renderer runs after ScuSendVBlankIN, so the live
+     TVMD can already be the next scene's.  The GLES path (ygles.c YglRender)
+     takes its display on/off decision from this latch; the Vulkan path used the
+     live register and therefore rendered one field the GL path blanks (a
+     stale layer list composited with the next scene's palette). */
+  u16 Vdp2TvmdForRender(void);
+
   /* Window_libretro.cpp: submit on the front end's queue and hand the image
      over.  Declared here (not in the function) because a linkage
      specification is only allowed at namespace scope. */
   /* The frame is recorded here and handed over in YuiSwapBuffers(). */
   void yabLibretroVkFrameRecorded(VkCommandBuffer cmd, unsigned slot);
   extern "C" VkSemaphore yabLibretroVkSlotSemaphore(unsigned slot);
-  /* Optional YAB_VK_DUMP readback, recorded into the frame before it ends. */
-  void yabLibretroVkRecordFrameDump(VkCommandBuffer cmd, unsigned slot);
 
   int VIDVulkanInit(void) { return VIDVulkan::getInstance()->init(); }
   void VIDVulkanDeInit(void) { VIDVulkan::getInstance()->deInit(); }
@@ -627,7 +633,13 @@ void VIDVulkan::Vdp2DrawEnd(void)
 #endif
   vkBeginCommandBuffer(_command_buffers[fi], &command_buffer_begin_info);
 
-  if ((Vdp2Regs->TVMD & 0x8000) == 0) {
+  /* Display on/off for this field comes from the VBlank-IN latch, not the live
+     register: with the decoupled VBlank-IN the game's own VBlank routine runs
+     before the renderer, so the live TVMD can already be the next scene's.
+     Reading it live rendered one field with the previous scene's layer list and
+     the new scene's palette (a one-frame flash at scene changes); the GLES path
+     takes the same decision from Vdp2TvmdForRender() in YglRender. */
+  if ((Vdp2TvmdForRender() & 0x8000) == 0) {
 
     VkRenderPassBeginInfo render_pass_begin_info{};
     render_pass_begin_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -954,12 +966,6 @@ void VIDVulkan::Vdp2DrawEnd(void)
     }
   }
 
-
-#ifdef __LIBRETRO__
-  /* Optional readback (YAB_VK_DUMP): recorded into the frame so it is ordered
-     with it whichever model submits the buffer. */
-  yabLibretroVkRecordFrameDump(_command_buffers[fi], (unsigned)fi);
-#endif
   vkEndCommandBuffer(_command_buffers[fi]);
 
 #ifdef __LIBRETRO__
@@ -2743,7 +2749,14 @@ void VIDVulkan::drawNBG0() {
     }
     else
     {
-      if (info.islinescroll) {
+      /* If the line scroll table is an identity ramp (constant H, unit line zoom,
+         V[i] - V[0] == i) the tiled path computes the same picture; redirect there
+         like the GLES path does.  On redirection the constant offset of the ramp,
+         which the pixel path would fold into sh/sv, belongs to x/y. */
+      int pli_h0 = 0, pli_v0 = 0;
+      const int pli_um = (info.islinescroll &&
+                          PerLineIsIdentity(&info, vdp2height, &pli_h0, &pli_v0));
+      if (info.islinescroll && !pli_um) {
         info.sh = (fixVdp2Regs->SCXIN0 & 0x7FF);
         info.sv = (fixVdp2Regs->SCYIN0 & 0x7FF);
         info.x = 0;
@@ -2766,8 +2779,8 @@ void VIDVulkan::drawNBG0() {
         genSlotPerLine(&pipleLineNBG0, &infotmp, &info, &texture, SLOT_KEY_NBG0_PERLINE, 3);
       }
       else {
-        info.x = fixVdp2Regs->SCXIN0 & 0x7FF;
-        info.y = fixVdp2Regs->SCYIN0 & 0x7FF;
+        info.x = (fixVdp2Regs->SCXIN0 & 0x7FF) + pli_h0;
+        info.y = (fixVdp2Regs->SCYIN0 & 0x7FF) + pli_v0;
         drawMap(&info, &texture);
       }
     }
@@ -3072,7 +3085,11 @@ void VIDVulkan::drawNBG1() {
     }
   }
   else {
-    if (info.islinescroll) {
+    /* identity line scroll ramp: see the NBG0 site */
+    int pli_h0 = 0, pli_v0 = 0;
+    const int pli_um = (info.islinescroll &&
+                        PerLineIsIdentity(&info, vdp2height, &pli_h0, &pli_v0));
+    if (info.islinescroll && !pli_um) {
       info.sh = (fixVdp2Regs->SCXIN1 & 0x7FF);
       info.sv = (fixVdp2Regs->SCYIN1 & 0x7FF);
       info.x = 0;
@@ -3093,9 +3110,8 @@ void VIDVulkan::drawNBG1() {
       genSlotPerLine(&pipleLineNBG1, &infotmp, &info, &texture, SLOT_KEY_NBG1_PERLINE, 6);
     }
     else {
-      //Vdp2DrawMap(&info, &texture);
-      info.x = fixVdp2Regs->SCXIN1 & 0x7FF;
-      info.y = fixVdp2Regs->SCYIN1 & 0x7FF;
+      info.x = (fixVdp2Regs->SCXIN1 & 0x7FF) + pli_h0;
+      info.y = (fixVdp2Regs->SCYIN1 & 0x7FF) + pli_v0;
       drawMap(&info, &texture);
     }
   }
@@ -6399,7 +6415,13 @@ u32 VIDVulkan::getAlpha(vdp2draw_struct *info, u8 dot, u32 cramindex) {
       else { if ((info->specialcode & (1 << ((dot & 0xF) >> 1))) == 0) { alpha = 0xFF; } }
       break;
     case 3:
-      if (((getRawColor(cramindex) & 0x8000) == 0)) { alpha = 0xFF; }
+      /* With no color calculation on this layer the alpha is only the value the
+         framebuffer carries into the next layer's destination-alpha blend; the
+         "no calculation" 0xFF of mode 3 would make that next layer fully opaque
+         (the Decathlete title logo band), so keep the layer's own ratio. */
+      if (((getRawColor(cramindex) & 0x8000) == 0)) {
+        alpha = ((info->blendmode & 0x03) == VDP2_CC_NONE) ? info->alpha : 0xFF;
+      }
       break;
     }
   }
@@ -6415,7 +6437,9 @@ u32 VIDVulkan::getAlpha(vdp2draw_struct *info, u8 dot, u32 cramindex) {
       else { if ((info->specialcode & (1 << ((dot & 0xF) >> 1))) == 0) { alpha = 0x40; } }
       break;
     case 3:
-      if (((getRawColor(cramindex) & 0x8000) == 0)) { alpha = 0x40; }
+      if (((getRawColor(cramindex) & 0x8000) == 0)) {
+        alpha = ((info->blendmode & 0x03) == VDP2_CC_NONE) ? info->alpha : 0x40;
+      }
       break;
     }
   }

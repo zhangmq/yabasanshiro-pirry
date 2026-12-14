@@ -1247,8 +1247,16 @@ void LibretroEngineContextReset(void)
          divergence (e.g. scsp_main_mode 0 = CpuTime changes the SCSP thread and
          makes SyncCPUtoSCSP wait every field).  See CONFIG-ALIGN-20261109.md. */
       /* Upstream timing: the SCSP thread paces the 68k on the wall clock (the
-         value the standalone and the upstream libretro front end pass). */
-      yinit.scsp_main_mode  = SCSP_MAIN_MODE_REALTIME;
+         value the standalone and the upstream libretro front end pass).
+         YAB_SCSP_CPUTIME=1 pins it to the emulated clock instead: on the wall
+         clock two runs of the same build differ by a field now and then, so a
+         field-by-field GL-against-Vulkan comparison has to be done with this
+         set (a test knob only; the default stays upstream's). */
+      {
+         const char *scsp_cpu_time = getenv("YAB_SCSP_CPUTIME");
+         yinit.scsp_main_mode = (scsp_cpu_time != NULL && scsp_cpu_time[0] == '1')
+                                ? SCSP_MAIN_MODE_CPUTIME : SCSP_MAIN_MODE_REALTIME;
+      }
       yinit.scsp_sync_count_per_frame = 1;    /* g_scsp_sync */
       yinit.rotate_screen   = 0;
       yinit.rbg_resolution_mode = opt_rbg_resolution_mode;
