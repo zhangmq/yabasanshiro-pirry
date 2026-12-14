@@ -355,6 +355,8 @@ void YglTMDirtyRect(YglTextureManager * tm, int y, int h);
 void YglTMRequestFlush(void);
 int  YglTMFlushRequested(void);
 extern int g_texcache_persist;
+void YabSetTexcachePersist(int on);
+int  YabGetTexcachePersist(void);
 
 #define VDP1_COLOR_CL_REPLACE 0x00
 #define VDP1_COLOR_CL_SHADOW 0x10

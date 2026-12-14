@@ -546,7 +546,12 @@ void Vdp1Renderer::drawStart(void) {
   genPolygon(&sprite, NULL, NULL, NULL, 0);
 
 
-  Vdp1DrawCommands(Vdp1Ram, Vdp1Regs, NULL);
+  /* Decode the list from the render snapshot, not from the live Vdp1Ram the SH2
+     is already rewriting for the next field: the snapshot is taken at the
+     dispatch under the render join (vdp1.cpp), and the GLES renderer decodes
+     from the same pointer (VIDOGLVdp1DrawStart).  Passing live RAM here made the
+     two renderers read different command streams. */
+  Vdp1DrawCommands(Vdp1RamRender, Vdp1Regs, NULL);
 
 }
 
@@ -925,7 +930,7 @@ void Vdp1Renderer::NormalSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
   short CMDYA;
 
 
-  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1Ram);
+  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1RamRender);
   if ((cmd.CMDSIZE & 0x8000)) {
     regs->EDSR |= 2;
     return; // BAD Command
@@ -941,8 +946,8 @@ void Vdp1Renderer::NormalSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
   if ((CMDXA & 0x1000)) CMDXA |= 0xE000; else CMDXA &= ~(0xE000);
   if ((CMDYA & 0x1000)) CMDYA |= 0xE000; else CMDYA &= ~(0xE000);
 
-  x = CMDXA + localX;
-  y = CMDYA + localY;
+  x = CMDXA + Vdp1Regs->localX;
+  y = CMDYA + Vdp1Regs->localY;
   sprite.w = ((cmd.CMDSIZE >> 8) & 0x3F) * 8;
   sprite.h = cmd.CMDSIZE & 0xFF;
   if (sprite.w == 0 || sprite.h == 0) {
@@ -970,7 +975,7 @@ void Vdp1Renderer::NormalSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
 
   sprite.priority = 8;
 
-  CMDPMOD = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x4);
+  CMDPMOD = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x4);
   // damaged data
   if (((cmd.CMDPMOD >> 3) & 0x7) > 5) {
     return;
@@ -1005,7 +1010,7 @@ void Vdp1Renderer::NormalSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
   {
     for (i = 0; i < 4; i++)
     {
-      color2 = T1ReadWord(Vdp1Ram, (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
+      color2 = T1ReadWord(Vdp1RamRender, (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
       col[(i << 2) + 0] = (float)((color2 & 0x001F)) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 1] = (float)((color2 & 0x03E0) >> 5) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 2] = (float)((color2 & 0x7C00) >> 10) / (float)(0x1F) - 0.5f;
@@ -1056,7 +1061,7 @@ void Vdp1Renderer::ScaledSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
   float col[4 * 4];
   int i;
 
-  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1Ram);
+  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1RamRender);
   if (cmd.CMDSIZE == 0) {
     return; // BAD Command
   }
@@ -1070,8 +1075,8 @@ void Vdp1Renderer::ScaledSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
   if ((cmd.CMDYB & 0x1000)) cmd.CMDYB |= 0xE000; else cmd.CMDYB &= ~(0xE000);
   if ((cmd.CMDYD & 0x1000)) cmd.CMDYD |= 0xE000; else cmd.CMDYD &= ~(0xE000);
 
-  x = cmd.CMDXA + localX;
-  y = cmd.CMDYA + localY;
+  x = cmd.CMDXA + Vdp1Regs->localX;
+  y = cmd.CMDYA + Vdp1Regs->localY;
   sprite.w = ((cmd.CMDSIZE >> 8) & 0x3F) * 8;
   sprite.h = cmd.CMDSIZE & 0xFF;
   sprite.flip = (cmd.CMDCTRL & 0x30) >> 4;
@@ -1080,8 +1085,8 @@ void Vdp1Renderer::ScaledSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
   switch ((cmd.CMDCTRL & 0xF00) >> 8)
   {
   case 0x0: // Only two coordinates
-    rw = cmd.CMDXC - x + localX;
-    rh = cmd.CMDYC - y + localY;
+    rw = cmd.CMDXC - x + Vdp1Regs->localX;
+    rh = cmd.CMDYC - y + Vdp1Regs->localY;
     if (rw > 0) { rw += 1; }
     else { x += 1; }
     if (rh > 0) { rh += 1; }
@@ -1171,7 +1176,7 @@ void Vdp1Renderer::ScaledSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
   tmp <<= 16;
   tmp |= cmd.CMDPMOD;
 
-  CMDPMOD = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x4);
+  CMDPMOD = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x4);
   sprite.uclipmode = (CMDPMOD >> 9) & 0x03;
 
   sprite.priority = 8;
@@ -1216,7 +1221,7 @@ void Vdp1Renderer::ScaledSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
   {
     for (i = 0; i < 4; i++)
     {
-      color2 = T1ReadWord(Vdp1Ram, (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
+      color2 = T1ReadWord(Vdp1RamRender, (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
       col[(i << 2) + 0] = (float)((color2 & 0x001F)) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 1] = (float)((color2 & 0x03E0) >> 5) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 2] = (float)((color2 & 0x7C00) >> 10) / (float)(0x1F) - 0.5f;
@@ -1296,7 +1301,7 @@ void Vdp1Renderer::DistortedSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuf
   float col[4 * 4];
   int isSquare;
 
-  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1Ram);
+  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1RamRender);
   if (cmd.CMDSIZE == 0) {
     return; // BAD Command
   }
@@ -1437,14 +1442,14 @@ void Vdp1Renderer::DistortedSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuf
 #endif
 
 
-  sprite.vertices[0] = (sprite.vertices[0] + localX) * vdp1wratio;
-  sprite.vertices[1] = (sprite.vertices[1] + localY) * vdp1hratio;
-  sprite.vertices[2] = (sprite.vertices[2] + localX) * vdp1wratio;
-  sprite.vertices[3] = (sprite.vertices[3] + localY) * vdp1hratio;
-  sprite.vertices[4] = (sprite.vertices[4] + localX) * vdp1wratio;
-  sprite.vertices[5] = (sprite.vertices[5] + localY) * vdp1hratio;
-  sprite.vertices[6] = (sprite.vertices[6] + localX) * vdp1wratio;
-  sprite.vertices[7] = (sprite.vertices[7] + localY) * vdp1hratio;
+  sprite.vertices[0] = (sprite.vertices[0] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[1] = (sprite.vertices[1] + Vdp1Regs->localY) * vdp1hratio;
+  sprite.vertices[2] = (sprite.vertices[2] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[3] = (sprite.vertices[3] + Vdp1Regs->localY) * vdp1hratio;
+  sprite.vertices[4] = (sprite.vertices[4] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[5] = (sprite.vertices[5] + Vdp1Regs->localY) * vdp1hratio;
+  sprite.vertices[6] = (sprite.vertices[6] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[7] = (sprite.vertices[7] + Vdp1Regs->localY) * vdp1hratio;
 
 
   tmp = cmd.CMDSRCA;
@@ -1494,7 +1499,7 @@ void Vdp1Renderer::DistortedSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuf
   {
     for (i = 0; i < 4; i++)
     {
-      color2 = T1ReadWord(Vdp1Ram, (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
+      color2 = T1ReadWord(Vdp1RamRender, (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
       col[(i << 2) + 0] = (float)((color2 & 0x001F)) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 1] = (float)((color2 & 0x03E0) >> 5) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 2] = (float)((color2 & 0x7C00) >> 10) / (float)(0x1F) - 0.5f;
@@ -1533,8 +1538,8 @@ void Vdp1Renderer::SystemClipping(u8 * ram, Vdp1 * regs) {
 
   Vdp1Regs->systemclipX1 = 0;
   Vdp1Regs->systemclipY1 = 0;
-  Vdp1Regs->systemclipX2 = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x14);
-  Vdp1Regs->systemclipY2 = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x16);
+  Vdp1Regs->systemclipX2 = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x14);
+  Vdp1Regs->systemclipY2 = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x16);
 
   sprite.vertices[0] = (s16)(Vdp1Regs->systemclipX1) * vdp1wratio;
   sprite.vertices[1] = (s16)(Vdp1Regs->systemclipY1) * vdp1hratio;
@@ -1564,10 +1569,10 @@ void Vdp1Renderer::UserClipping(u8 * ram, Vdp1 * regs) {
 
   YglSprite sprite = {};
 
-  Vdp1Regs->userclipX1 = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0xC);
-  Vdp1Regs->userclipY1 = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0xE);
-  Vdp1Regs->userclipX2 = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x14);
-  Vdp1Regs->userclipY2 = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x16);
+  Vdp1Regs->userclipX1 = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0xC);
+  Vdp1Regs->userclipY1 = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0xE);
+  Vdp1Regs->userclipX2 = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x14);
+  Vdp1Regs->userclipY2 = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x16);
 
   sprite.vertices[0] = (s16)(Vdp1Regs->systemclipX1) * vdp1wratio;
   sprite.vertices[1] = (s16)(Vdp1Regs->systemclipY1) * vdp1hratio;
@@ -1615,7 +1620,7 @@ void Vdp1Renderer::PolygonDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
 
   sprite.linescreen = 0;
 
-  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1Ram);
+  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1RamRender);
 
   if ((cmd.CMDYA & 0x1000)) cmd.CMDYA |= 0xE000; else cmd.CMDYA &= ~(0xE000);
   if ((cmd.CMDYC & 0x1000)) cmd.CMDYC |= 0xE000; else cmd.CMDYC &= ~(0xE000);
@@ -1717,17 +1722,17 @@ void Vdp1Renderer::PolygonDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
 
   }
 
-  sprite.vertices[0] = (sprite.vertices[0] + localX) * vdp1wratio;
-  sprite.vertices[1] = (sprite.vertices[1] + localY) * vdp1hratio;
-  sprite.vertices[2] = (sprite.vertices[2] + localX) * vdp1wratio;
-  sprite.vertices[3] = (sprite.vertices[3] + localY) * vdp1hratio;
-  sprite.vertices[4] = (sprite.vertices[4] + localX) * vdp1wratio;
-  sprite.vertices[5] = (sprite.vertices[5] + localY) * vdp1hratio;
-  sprite.vertices[6] = (sprite.vertices[6] + localX) * vdp1wratio;
-  sprite.vertices[7] = (sprite.vertices[7] + localY) * vdp1hratio;
+  sprite.vertices[0] = (sprite.vertices[0] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[1] = (sprite.vertices[1] + Vdp1Regs->localY) * vdp1hratio;
+  sprite.vertices[2] = (sprite.vertices[2] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[3] = (sprite.vertices[3] + Vdp1Regs->localY) * vdp1hratio;
+  sprite.vertices[4] = (sprite.vertices[4] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[5] = (sprite.vertices[5] + Vdp1Regs->localY) * vdp1hratio;
+  sprite.vertices[6] = (sprite.vertices[6] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[7] = (sprite.vertices[7] + Vdp1Regs->localY) * vdp1hratio;
 
-  color = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x6);
-  CMDPMOD = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x4);
+  color = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x6);
+  CMDPMOD = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x4);
   sprite.uclipmode = (CMDPMOD >> 9) & 0x03;
 
   // Check if the Gouraud shading bit is set and the color mode is RGB
@@ -1735,7 +1740,7 @@ void Vdp1Renderer::PolygonDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
   {
     for (i = 0; i < 4; i++)
     {
-      color2 = T1ReadWord(Vdp1Ram, (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
+      color2 = T1ReadWord(Vdp1RamRender, (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
       col[(i << 2) + 0] = (float)((color2 & 0x001F)) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 1] = (float)((color2 & 0x03E0) >> 5) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 2] = (float)((color2 & 0x7C00) >> 10) / (float)(0x1F) - 0.5f;
@@ -1839,7 +1844,7 @@ void Vdp1Renderer::PolygonDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
     genPolygon(&sprite, &texture, NULL, NULL, 0);
   }
 
-  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1Ram);
+  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1RamRender);
   *texture.textdata = readPolygonColor(&cmd);
 
 }
@@ -2327,17 +2332,17 @@ void Vdp1Renderer::PolylineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
   polygon.blendmode = VDP1_COLOR_CL_REPLACE;
   polygon.linescreen = 0;
   polygon.dst = 0;
-  v[0] = localX + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x0C));
-  v[1] = localY + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x0E));
-  v[2] = localX + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x10));
-  v[3] = localY + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x12));
-  v[4] = localX + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x14));
-  v[5] = localY + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x16));
-  v[6] = localX + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x18));
-  v[7] = localY + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x1A));
+  v[0] = Vdp1Regs->localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x0C));
+  v[1] = Vdp1Regs->localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x0E));
+  v[2] = Vdp1Regs->localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x10));
+  v[3] = Vdp1Regs->localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x12));
+  v[4] = Vdp1Regs->localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x14));
+  v[5] = Vdp1Regs->localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x16));
+  v[6] = Vdp1Regs->localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x18));
+  v[7] = Vdp1Regs->localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x1A));
 
-  color = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x6);
-  CMDPMOD = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x4);
+  color = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x6);
+  CMDPMOD = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x4);
   polygon.uclipmode = (CMDPMOD >> 9) & 0x03;
   polygon.cor = 0x00;
   polygon.cog = 0x00;
@@ -2365,7 +2370,7 @@ void Vdp1Renderer::PolylineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
     int i;
     for (i = 0; i < 4; i++)
     {
-      color2 = T1ReadWord(Vdp1Ram, (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
+      color2 = T1ReadWord(Vdp1RamRender, (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
       col[(i << 2) + 0] = (float)((color2 & 0x001F)) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 1] = (float)((color2 & 0x03E0) >> 5) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 2] = (float)((color2 & 0x7C00) >> 10) / (float)(0x1F) - 0.5f;
@@ -2425,7 +2430,7 @@ void Vdp1Renderer::PolylineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
     genPolygon(&polygon, &texture, NULL, &c, 1);
   }
 
-  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1Ram);
+  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1RamRender);
   *texture.textdata = readPolygonColor(&cmd);
 
   /*
@@ -2460,7 +2465,7 @@ void Vdp1Renderer::PolylineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
       }
     }
     else {
-      Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1Ram);
+      Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1RamRender);
       *texture.textdata = Vdp1ReadPolygonColor(&cmd);
     }
   */
@@ -2601,13 +2606,13 @@ void Vdp1Renderer::LineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
   polygon.blendmode = VDP1_COLOR_CL_REPLACE;
   polygon.linescreen = 0;
   polygon.dst = 0;
-  v[0] = localX + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x0C));
-  v[1] = localY + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x0E));
-  v[2] = localX + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x10));
-  v[3] = localY + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x12));
+  v[0] = Vdp1Regs->localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x0C));
+  v[1] = Vdp1Regs->localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x0E));
+  v[2] = Vdp1Regs->localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x10));
+  v[3] = Vdp1Regs->localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x12));
 
-  color = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x6);
-  CMDPMOD = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x4);
+  color = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x6);
+  CMDPMOD = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x4);
   polygon.uclipmode = (CMDPMOD >> 9) & 0x03;
 
   if (color & 0x8000)
@@ -2630,7 +2635,7 @@ void Vdp1Renderer::LineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
     int i;
     for (i = 0; i < 4; i += 2)
     {
-      color2 = T1ReadWord(Vdp1Ram, (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
+      color2 = T1ReadWord(Vdp1RamRender, (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
       col[(i << 2) + 0] = (float)((color2 & 0x001F)) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 1] = (float)((color2 & 0x03E0) >> 5) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 2] = (float)((color2 & 0x7C00) >> 10) / (float)(0x1F) - 0.5f;
@@ -2682,14 +2687,14 @@ void Vdp1Renderer::LineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
     genPolygon(&polygon, &texture, NULL, NULL, 0);
   }
 
-  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1Ram);
+  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1RamRender);
   *texture.textdata = readPolygonColor(&cmd);
 
 }
 
 void Vdp1Renderer::LocalCoordinate(u8 * ram, Vdp1 * regs) {
-  localX = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0xC);
-  localY = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0xE);
+  Vdp1Regs->localX = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0xC);
+  Vdp1Regs->localY = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0xE);
 }
 
 void Vdp1Renderer::readPriority(vdp1cmd_struct *cmd, int * priority, int * colorcl, int * normal_shadow)
@@ -2717,9 +2722,9 @@ void Vdp1Renderer::readPriority(vdp1cmd_struct *cmd, int * priority, int * color
     *priority = 0;
 
     charAddr = cmd->CMDSRCA * 8;
-    dot = T1ReadByte(Vdp1Ram, charAddr & 0x7FFFF);
+    dot = T1ReadByte(Vdp1RamRender, charAddr & 0x7FFFF);
     colorLut = cmd->CMDCOLR * 8;
-    lutPri = T1ReadWord(Vdp1Ram, (dot >> 4) * 2 + colorLut);
+    lutPri = T1ReadWord(Vdp1RamRender, (dot >> 4) * 2 + colorLut);
     if (!(lutPri & 0x8000)) {
       not_lut = 0;
       reg_src = &lutPri;
@@ -3022,7 +3027,7 @@ void Vdp1Renderer::readTexture(vdp1cmd_struct *cmd, YglSprite *sprite, CharTextu
       j = 0;
       endcnt = 0;
       while (j < sprite->w) {
-        dot = T1ReadByte(Vdp1Ram, charAddr & 0x7FFFF);
+        dot = T1ReadByte(Vdp1RamRender, charAddr & 0x7FFFF);
 
         // Pixel 1
         if (endcnt >= 2) {
@@ -3094,7 +3099,7 @@ void Vdp1Renderer::readTexture(vdp1cmd_struct *cmd, YglSprite *sprite, CharTextu
       endcnt = 0;
       while (j < sprite->w)
       {
-        dot = T1ReadByte(Vdp1Ram, charAddr & 0x7FFFF);
+        dot = T1ReadByte(Vdp1RamRender, charAddr & 0x7FFFF);
 
         if (!END && endcnt >= 2) {
           *texture->textdata++ = 0;
@@ -3109,7 +3114,7 @@ void Vdp1Renderer::readTexture(vdp1cmd_struct *cmd, YglSprite *sprite, CharTextu
           endcnt++;
         }
         else {
-          const int colorindex = T1ReadWord(Vdp1Ram, ((dot >> 4) * 2 + colorLut) & 0x7FFFF);
+          const int colorindex = T1ReadWord(Vdp1RamRender, ((dot >> 4) * 2 + colorLut) & 0x7FFFF);
           if ((colorindex & 0x8000) && MSB_SHADOW) {
             *texture->textdata++ = VDP1COLOR(1, 0, priority, 1, 0);
           }
@@ -3149,7 +3154,7 @@ void Vdp1Renderer::readTexture(vdp1cmd_struct *cmd, YglSprite *sprite, CharTextu
           endcnt++;
         }
         else {
-          const int colorindex = T1ReadWord(Vdp1Ram, ((dot & 0xF) * 2 + colorLut) & 0x7FFFF);
+          const int colorindex = T1ReadWord(Vdp1RamRender, ((dot & 0xF) * 2 + colorLut) & 0x7FFFF);
           if ((colorindex & 0x8000) && MSB_SHADOW)
           {
             *texture->textdata++ = VDP1COLOR(1, 0, priority, 1, 0);
@@ -3191,7 +3196,7 @@ void Vdp1Renderer::readTexture(vdp1cmd_struct *cmd, YglSprite *sprite, CharTextu
       endcnt = 0;
       for (j = 0; j < sprite->w; j++)
       {
-        dot = T1ReadByte(Vdp1Ram, charAddr & 0x7FFFF);
+        dot = T1ReadByte(Vdp1RamRender, charAddr & 0x7FFFF);
         charAddr++;
         if (endcnt >= 2) {
           *texture->textdata++ = 0x0;
@@ -3231,7 +3236,7 @@ void Vdp1Renderer::readTexture(vdp1cmd_struct *cmd, YglSprite *sprite, CharTextu
       endcnt = 0;
       for (j = 0; j < sprite->w; j++)
       {
-        dot = T1ReadByte(Vdp1Ram, charAddr & 0x7FFFF);
+        dot = T1ReadByte(Vdp1RamRender, charAddr & 0x7FFFF);
         charAddr++;
         if (endcnt >= 2) {
           *texture->textdata++ = 0x0;
@@ -3271,7 +3276,7 @@ void Vdp1Renderer::readTexture(vdp1cmd_struct *cmd, YglSprite *sprite, CharTextu
     for (i = 0; i < sprite->h; i++) {
       endcnt = 0;
       for (j = 0; j < sprite->w; j++) {
-        dot = T1ReadByte(Vdp1Ram, charAddr & 0x7FFFF);
+        dot = T1ReadByte(Vdp1RamRender, charAddr & 0x7FFFF);
         charAddr++;
         if (endcnt >= 2) {
           *texture->textdata++ = 0x0;
@@ -3320,7 +3325,7 @@ void Vdp1Renderer::readTexture(vdp1cmd_struct *cmd, YglSprite *sprite, CharTextu
       endcnt = 0;
       for (j = 0; j < sprite->w; j++)
       {
-        dot = T1ReadWord(Vdp1Ram, charAddr & 0x7FFFF);
+        dot = T1ReadWord(Vdp1RamRender, charAddr & 0x7FFFF);
         charAddr += 2;
 
         if (endcnt == 2) {
@@ -3414,7 +3419,7 @@ u32 Vdp1Renderer::readPolygonColor(vdp1cmd_struct *cmd)
       return VDP1COLOR(0, colorcl, priority, 0, VDP1COLOR16TO24(cmd->CMDCOLR));
     }
 
-    temp = T1ReadWord(Vdp1Ram, colorLut & 0x7FFFF);
+    temp = T1ReadWord(Vdp1RamRender, colorLut & 0x7FFFF);
     if (temp & 0x8000) {
       if (MSB) color = VDP1COLOR(0, 1, priority, 1, 0);
       else color = VDP1COLOR(0, colorcl, priority, 0, VDP1COLOR16TO24(temp));
@@ -3539,9 +3544,85 @@ u32 Vdp1Renderer::readPolygonColor(vdp1cmd_struct *cmd)
   return color;
 }
 
+/* ---- Degenerate (zero-area-corner) quads -------------------------------------
+   Split into two triangles a quad whose two neighbouring corners coincide loses
+   the texture half carried by that corner -- one of the two triangles has no
+   area -- and the other triangle is stretched over the whole area, so the
+   texture comes out wrong (not merely imprecise).  The GLES renderer handles
+   this in YglTriangleGrowShading_in (ygles.c): it draws such a quad as a
+   tess x tess grid with positions interpolated between the two opposite edges
+   and texture coordinates linear along u and v, which is what VDP1 hardware
+   interpolation looks like.  The helpers below are a copy of the GLES ones
+   (YglCheckTriangle, YglGetOptimalTessCount and the tmin rule in
+   YglTriangleGrowShading_in) so both renderers pick the same subdivision;
+   keep them in step with ygles.c.  The distortion-driven subdivision of the
+   "perspective_correction_tess" option is a separate thing and is still
+   missing here. */
+static int Vdp1QuadIsDegenerate(const float * p)
+{
+  if ((p[0] == p[2]) && (p[1] == p[3])) return 1;
+  if ((p[2] == p[4]) && (p[3] == p[5])) return 1;
+  if ((p[4] == p[6]) && (p[5] == p[7])) return 1;
+  if ((p[6] == p[0]) && (p[7] == p[1])) return 1;
+  return 0;
+}
+
+/* area of the quad, Gauss trapezoid formula (ygles.c YglCalculatePolygonArea) */
+static float Vdp1QuadArea(const float * vertices)
+{
+  float area = 0.0f;
+  int j = 3;
+  for (int i = 0; i < 4; i++) {
+    area += (vertices[j * 2] + vertices[i * 2]) * (vertices[j * 2 + 1] - vertices[i * 2 + 1]);
+    j = i;
+  }
+  return fabsf(area) * 0.5f;
+}
+
+/* longest edge of the quad (ygles.c YglCalculateMaxEdgeLength) */
+static float Vdp1QuadMaxEdge(const float * vertices)
+{
+  float maxLength = 0.0f;
+  for (int i = 0; i < 4; i++) {
+    int next = (i + 1) % 4;
+    float dx = vertices[next * 2] - vertices[i * 2];
+    float dy = vertices[next * 2 + 1] - vertices[i * 2 + 1];
+    float length = sqrtf(dx * dx + dy * dy);
+    if (length > maxLength) maxLength = length;
+  }
+  return maxLength;
+}
+
+/* 1 / 2 / 4 / 8 subdivisions depending on size (ygles.c YglGetOptimalTessCount) */
+static int Vdp1QuadOptimalTess(const float * vertices)
+{
+  const float area    = Vdp1QuadArea(vertices);
+  const float maxEdge = Vdp1QuadMaxEdge(vertices);
+  int tessCount;
+
+  if (area > 10000.0f || maxEdge > 256.0f)      tessCount = 8;
+  else if (area > 1000.0f || maxEdge > 64.0f)   tessCount = 4;
+  else if (area > 100.0f || maxEdge > 16.0f)    tessCount = 2;
+  else                                          tessCount = 1;
+  if (tessCount < 1) tessCount = 1;
+  return tessCount;
+}
+
+/* Grid size for this quad, 1 = draw it as the plain two-triangle quad.  Only
+   degenerate quads are subdivided here, with the GLES minimum of two cells for
+   a textured one; a flat-colour 1x1 tile stays a quad because any subdivision
+   of a constant texture is wasted work. */
+static int Vdp1QuadTessCount(const YglSprite * input, int textured)
+{
+  int tess;
+  if (!Vdp1QuadIsDegenerate(input->vertices)) return 1;
+  if (input->w <= 1 && input->h <= 1) return textured ? 2 : 1;
+  tess = Vdp1QuadOptimalTess(input->vertices);
+  if (tess < 2) tess = 2;
+  return tess;
+}
 
 int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * colors, TextureCache * c, int cash_flg) {
-
   unsigned int x, y;
   VdpPipeline *program;
   float * vtxa;
@@ -3735,6 +3816,76 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
     program->vertices.push_back(tmp[3]);
 
   }else{
+
+    /* Degenerate quad: draw the subdivision grid the GLES renderer uses (see
+       Vdp1QuadTessCount above) instead of two triangles, one of which would
+       have no area.  Texture coordinates stay in atlas texel units here (the
+       vertex shader divides by u_texsize) and q is 1, exactly like
+       YglTriangleGrowShading_in. */
+    {
+      int qtess = Vdp1QuadTessCount(input, colors != NULL);
+      while (qtess > 2 && program->vertices.size() + (size_t)6 * qtess * qtess > 60000u)
+        qtess >>= 1;         /* uint16 indices: keep the pass inside one block */
+      if (qtess > 1) {
+        const float * v = input->vertices;
+        const int T = qtess;
+        const float s_step = (tmp[2].texCoord[0] - tmp[0].texCoord[0]) / (float)T;
+        const float t_step = (tmp[2].texCoord[1] - tmp[0].texCoord[1]) / (float)T;
+        const float adx = (v[6] - v[0]) / (float)T, ady = (v[7] - v[1]) / (float)T;
+        const float bcx = (v[4] - v[2]) / (float)T, bcy = (v[5] - v[3]) / (float)T;
+
+        for (int tv = 0; tv < T; tv++) {
+          const float ax = v[0] + adx * tv, ay = v[1] + ady * tv;
+          const float bx = v[2] + bcx * tv, by = v[3] + bcy * tv;
+          const float abx = (bx - ax) / (float)T, aby = (by - ay) / (float)T;
+          const float cx = v[2] + bcx * (tv + 1), cy = v[3] + bcy * (tv + 1);
+          const float dx = v[0] + adx * (tv + 1), dy = v[1] + ady * (tv + 1);
+          const float dcx = (cx - dx) / (float)T, dcy = (cy - dy) / (float)T;
+
+          for (int tu = 0; tu < T; tu++) {
+            const float dax = ax + abx * tu, day = ay + aby * tu;
+            const float dbx = dax + abx,     dby = day + aby;
+            const float ddx = dx + dcx * tu, ddy = dy + dcy * tu;
+            const float dcx2 = ddx + dcx,    dcy2 = ddy + dcy;
+            /* cell corners: lower left, lower right, upper right, then the two
+               shared ones for the second triangle (same order as ygles.c) */
+            const float cpx[6] = { dax, dbx, dcx2, dax, dcx2, ddx };
+            const float cpy[6] = { day, dby, dcy2, day, dcy2, ddy };
+            const int   cpu2[6] = { 0, 1, 1, 0, 1, 0 };
+            const int   cpv2[6] = { 0, 0, 1, 0, 1, 1 };
+            const float s0 = tmp[0].texCoord[0] + s_step * tu;
+            const float t0 = tmp[0].texCoord[1] + t_step * tv;
+            const int base = (int)program->vertices.size();
+
+            for (int k = 0; k < 6; k++) {
+              Vertex nv;
+              nv.pos[0] = cpx[k];  nv.pos[1] = cpy[k];
+              nv.pos[2] = 0.0f;    nv.pos[3] = 1.0f;
+              nv.texCoord[0] = s0 + s_step * cpu2[k];
+              nv.texCoord[1] = t0 + t_step * cpv2[k];
+              nv.texCoord[2] = 0.0f;
+              nv.texCoord[3] = 1.0f;
+              if (colors != NULL) {
+                const float uu = (float)(tu + cpu2[k]), vv = (float)(tv + cpv2[k]);
+                for (int ch = 0; ch < 4; ch++) {
+                  /* bilinear vertex colour, same weights as ygles.c */
+                  nv.color[ch] = (((tmp[0].color[ch] * (T - uu) + tmp[1].color[ch] * uu) / (float)T * (T - vv))
+                                + ((tmp[3].color[ch] * (T - uu) + tmp[2].color[ch] * uu) / (float)T * vv)) / (float)T;
+                }
+              }
+              program->vertices.push_back(nv);
+            }
+            program->indices.push_back((uint16_t)(base + 0));
+            program->indices.push_back((uint16_t)(base + 1));
+            program->indices.push_back((uint16_t)(base + 2));
+            program->indices.push_back((uint16_t)(base + 3));
+            program->indices.push_back((uint16_t)(base + 4));
+            program->indices.push_back((uint16_t)(base + 5));
+          }
+        }
+        return 0;
+      }
+    }
 
     if (input->dst == 1)
     {

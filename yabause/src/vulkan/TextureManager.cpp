@@ -26,8 +26,9 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 
 /* The page stamps and the option live in the emulation side (yglcache.c, vdp1.cpp,
    libretro/engine/vdp2.cpp): the same bookkeeping the GLES renderer uses, so both
-   paths agree on what "the source data did not change" means. */
-extern "C" int g_texcache_persist;
+   paths agree on what "the source data did not change" means.  The option itself
+   is parsed by the front end, which hands the value to YabSetTexcachePersist(). */
+extern "C" int YabGetTexcachePersist(void);
 extern "C" int YglRangeCleanFor(int unit, u32 srcaddr, u32 srclen, u32 gen);
 extern u32 v1_wseq;
 extern u32 v2_wseq;
@@ -110,7 +111,7 @@ void TextureManager::waitUploads() {
 
 bool TextureManager::persist() const {
 #ifdef __LIBRETRO__
-  return g_texcache_persist != 0;
+  return YabGetTexcachePersist() != 0;
 #else
   /* The standalone keeps devMiyax's per-field behaviour: its own option means
      nothing to this renderer. */
@@ -218,14 +219,14 @@ void TextureManager::markDirty(unsigned int y, unsigned int h) {
   }
 }
 
-int TextureManager::slotLookup(uint64_t key, unsigned int w, unsigned int h, unsigned int * x, unsigned int * y) {
+int TextureManager::slotLookup(uint64_t key, unsigned int w, unsigned int h, unsigned int * x, unsigned int * y, int mark_dirty) {
   TextureCache c;
   if (!persist()) return -1;
   setSource(0, ((uint32_t)w << 16) | ((uint32_t)h & 0xFFFF), 0, 0, YGL_TEXSRC_SLOT);
   if (1 == isCached(key, &c)) {
     *x = (unsigned int)c.x;
     *y = (unsigned int)c.y;
-    markDirty(*y, h);
+    if (mark_dirty) markDirty(*y, h);
     return 1;
   }
   return 0;

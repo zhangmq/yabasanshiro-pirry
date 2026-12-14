@@ -187,8 +187,11 @@ protected:
 
   VkSubmitInfo submitInfo;
 
-  s16 localX;
-  s16 localY;
+  /* The VDP1 local coordinate lives in Vdp1Regs (localX/localY), the same place
+     the GLES renderer keeps it and the state file carries it.  A private copy
+     here would be written by LocalCoordinate() and read by the draw calls, but
+     Vdp1SaveState() only writes Vdp1Regs, so a state saved by this backend
+     would hand the next loader a stale origin and shift every sprite. */
 
   void createUniformBuffer();
   void prepareOffscreen();

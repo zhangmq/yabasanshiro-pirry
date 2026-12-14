@@ -142,12 +142,24 @@ public:
     float * colors, TextureCache * c, int cash_flg);
 
   /* Fixed atlas position for full-frame content that is rewritten every field
-     (port of YglQuadSlot): see the definition in VIDVulkan.cpp. */
+     (port of YglQuadSlot): see the definition in VIDVulkan.cpp.  Returns 1 when
+     the caller has to raster into *texture, 0 when the stored slot content was
+     still valid and only the quad was emitted (quad_only). */
   int genSlotPolygon(
     VdpPipeline ** pipleLine,
     vdp2draw_struct * input,
     CharTexture * texture,
-    uint64_t key);
+    uint64_t key,
+    int quad_only = 0);
+
+  /* NBG0/NBG1 per-line sites: signature check + quad + raster (or skip). */
+  int genSlotPerLine(
+    VdpPipeline ** pipleLine,
+    vdp2draw_struct * slot_info,
+    vdp2draw_struct * raster_info,
+    CharTexture * texture,
+    uint64_t key,
+    int site);
 
   void onUpdateColorRamWord(u32 addr);
 
