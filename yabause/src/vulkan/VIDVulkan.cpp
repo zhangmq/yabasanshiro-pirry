@@ -681,6 +681,24 @@ void VIDVulkan::Vdp2DrawEnd(void)
     skip_fb = has_fb;
     skip_shadow = has_shadow || (has_fb && !has_fbc && !has_shadow);
     skip_layers = (e != NULL && strstr(e, "layers") != NULL);
+#if defined(YAB_VK_SKIP_FBC) || defined(YAB_VK_SKIP_SHADOW) || defined(YAB_VK_SKIP_LAYERS)
+    /* Build-time form for front ends that cannot set the environment (an Android
+       app).  The three are independent, so a build can combine them. */
+    if (e == NULL) {
+      skip_fb = 0;
+      skip_shadow = 0;
+      skip_layers = 0;
+#if defined(YAB_VK_SKIP_FBC)
+      skip_fb = 1;
+#endif
+#if defined(YAB_VK_SKIP_SHADOW)
+      skip_shadow = 1;
+#endif
+#if defined(YAB_VK_SKIP_LAYERS)
+      skip_layers = 1;
+#endif
+    }
+#endif
   }
 
   /* Fill the per-line buffer before the upload command buffer below: its
@@ -776,10 +794,51 @@ void VIDVulkan::Vdp2DrawEnd(void)
   clear_values[0].color.float32[2] = 0.0;
   clear_values[0].color.float32[3] = 0.0f;
 
+  /* A VDP2 effect layer ends this pass in the middle of the field and resumes
+     it with a pass that loads the depth (that is how the priority staircase
+     crosses an effect), so only such a field needs the depth stored.  Every
+     other field renders through the same pass with depth storeOp = DONT_CARE:
+     same attachments, same subpass, so the pipelines stay compatible. */
+  bool field_needs_depth_store = false;
+#ifdef YAB_VK_FORCE_NO_DEPTH_STORE
+  /* TEMPORARY probe: negative control -- always take the pass that does not
+     store the depth, so an effect field shows what the wrong choice looks like. */
+  const bool force_no_depth_store = true;
+#else
+  const bool force_no_depth_store = false;
+#endif
+  for (size_t bi = 0; bi < layers.size() && !field_needs_depth_store; bi++)
+    for (size_t li = 0; li < layers[bi].size(); li++)
+      if (layers[bi][li] != NULL && layers[bi][li]->effect != VdpPipeline::LAYER_EFFECT_NONE) {
+        field_needs_depth_store = true;
+        break;
+      }
+
+  /* TEMPORARY probe: which pass a field takes, so a test disc can tell whether
+     its content reaches the effect-layer path at all.  One line per 240 fields. */
+  {
+    static unsigned eff_n, eff_fields, eff_prev;
+    eff_fields++;
+    if (field_needs_depth_store) eff_n++;
+    if ((eff_fields % 240) == 0) {
+      if (eff_n != eff_prev) {
+        LOG_INFO("vkr: effect fields %u/%u of the last 240", eff_n, 240u);
+        eff_prev = eff_n;
+      }
+      eff_n = 0;
+    }
+  }
+
+  if (force_no_depth_store) field_needs_depth_store = false;
+
   VkRenderPassBeginInfo render_pass_begin_info{};
   render_pass_begin_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-  render_pass_begin_info.renderPass = _renderer->getWindow()->GetVulkanRenderPass();
-  render_pass_begin_info.framebuffer = _renderer->getWindow()->GetVulkanActiveFramebuffer();
+  render_pass_begin_info.renderPass = field_needs_depth_store
+      ? _renderer->getWindow()->GetVulkanRenderPass()
+      : _renderer->getWindow()->GetVulkanRenderPassNoDepthStore();
+  render_pass_begin_info.framebuffer = field_needs_depth_store
+      ? _renderer->getWindow()->GetVulkanActiveFramebuffer()
+      : _renderer->getWindow()->GetVulkanActiveFramebufferNoDepthStore();
   render_pass_begin_info.renderArea = render_area;
   render_pass_begin_info.clearValueCount = clear_values.size();
   render_pass_begin_info.pClearValues = clear_values.data();
@@ -846,6 +905,7 @@ void VIDVulkan::Vdp2DrawEnd(void)
       vkCmdBeginRenderPass(_command_buffers[fi], &render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
     }
     if (vk_area_on()) g_vk_area.passes += 1.0;
+    VkGpuProf::mark(_command_buffers[fi], VkGpuProf::SEG_PASS_BEGIN);
 
     auto c = vk::CommandBuffer(_command_buffers[fi]);
     /* Plain Vulkan structs: an effect layer hands them to its helper, which
@@ -1029,6 +1089,9 @@ void VIDVulkan::Vdp2DrawEnd(void)
             if (force_nowin < 0) {
               const char *e = getenv("YAB_VK_FORCE_NOWINDOW");
               force_nowin = (e != NULL && e[0] == '1');
+#ifdef YAB_VK_NOWINDOW_BUILD
+              force_nowin = 1;   /* build-time form for front ends without env */
+#endif
             }
             if (force_nowin) ubo.winmode = -1; }
 
@@ -2226,6 +2289,11 @@ int VIDVulkan::genPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, Cha
       effect = VdpPipeline::LAYER_EFFECT_MOSAIC;
     }
   }
+#ifdef YAB_VK_FORCE_EFFECT
+  /* TEMPORARY probe: hand a layer the effect path so the "does an effect layer
+     keep its depth across the resume" case can be exercised on any content. */
+  if (effect == VdpPipeline::LAYER_EFFECT_NONE) effect = VdpPipeline::LAYER_EFFECT_MOSAIC;
+#endif
 
   if (*pipleLine == NULL) {
     *pipleLine = pipleLineFactory->getPipeline(prg, this, this->tm, this->vm);
@@ -2531,6 +2599,9 @@ int VIDVulkan::genPolygonRbg0(
       else if (input->linescreen == 2 && input->specialprimode != 2) {
         effect = VdpPipeline::LAYER_EFFECT_PER_LINE;
       }
+#ifdef YAB_VK_FORCE_EFFECT
+      if (effect == VdpPipeline::LAYER_EFFECT_NONE) effect = VdpPipeline::LAYER_EFFECT_MOSAIC;
+#endif
     }
   }
 

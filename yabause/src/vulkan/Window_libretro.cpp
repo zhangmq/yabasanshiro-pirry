@@ -55,6 +55,9 @@ struct Slot {
    VkImage        depth;
    VkDeviceMemory depth_memory;
    VkFramebuffer  framebuffer;
+   /* Same attachments, pass without the depth store: used on the fields that no
+      effect layer splits. */
+   VkFramebuffer  framebuffer_nods;
 };
 
 Slot g_slot[8];
@@ -85,7 +88,7 @@ VkFormat color_format(void)
 /* The render pass every slot's framebuffer is built from.  It is created once
    and kept: the renderer builds its pipelines against it during init, and a new
    pass object would make those pipelines incompatible. */
-VkRenderPass make_window_pass(VkFormat depth_format)
+VkRenderPass make_window_pass(VkFormat depth_format, bool store_depth)
 {
    VkAttachmentDescription attachments[2];
    VkAttachmentReference color_ref, depth_ref;
@@ -114,7 +117,14 @@ VkRenderPass make_window_pass(VkFormat depth_format)
       that loads the depth.  With DONT_CARE the priority staircase the layers
       wrote is gone at that point and the remaining layers test against
       undefined values. */
-   attachments[1].storeOp       = VK_ATTACHMENT_STORE_OP_STORE;
+   /* STORE only for the fields an effect layer resumes: that pass loads the
+      depth to continue the priority staircase, and with DONT_CARE the layers
+      drawn after the resume would test against undefined values.  Every other
+      field never reads this depth again, so storing it is bandwidth for
+      nothing.  Both passes have the same formats and subpass, so the pipelines
+      built for one are compatible with the other. */
+   attachments[1].storeOp       = store_depth ? VK_ATTACHMENT_STORE_OP_STORE
+                                              : VK_ATTACHMENT_STORE_OP_DONT_CARE;
    attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
    attachments[1].stencilStoreOp= VK_ATTACHMENT_STORE_OP_DONT_CARE;
    attachments[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -157,6 +167,8 @@ void destroy_slot(Slot *s)
 {
    if (s->framebuffer != VK_NULL_HANDLE)
       vkDestroyFramebuffer(g_iface->device, s->framebuffer, NULL);
+   if (s->framebuffer_nods != VK_NULL_HANDLE)
+      vkDestroyFramebuffer(g_iface->device, s->framebuffer_nods, NULL);
    if (s->view != VK_NULL_HANDLE)
       vkDestroyImageView(g_iface->device, s->view, NULL);
    if (s->depth_view != VK_NULL_HANDLE)
@@ -254,7 +266,7 @@ bool make_image(VkFormat format, VkImageCreateFlags flags, VkImageUsageFlags usa
    framebuffer the window pass renders into.  Split out so a resize can rebuild
    the slots without touching the pass (the pipelines the renderer built at init
    have to stay compatible with it). */
-bool create_slot(uint32_t i, VkRenderPass pass)
+bool create_slot(uint32_t i, VkRenderPass pass, VkRenderPass pass_nods)
 {
    VkFramebufferCreateInfo fb;
    VkImageView views[2];
@@ -313,6 +325,11 @@ bool create_slot(uint32_t i, VkRenderPass pass)
    fb.layers          = 1;
    if (vkCreateFramebuffer(g_iface->device, &fb, NULL, &s->framebuffer) != VK_SUCCESS) {
       LOG_WARN("vkr: window framebuffer %u failed", i);
+      return false;
+   }
+   fb.renderPass = pass_nods;
+   if (vkCreateFramebuffer(g_iface->device, &fb, NULL, &s->framebuffer_nods) != VK_SUCCESS) {
+      LOG_WARN("vkr: window framebuffer (no depth store) %u failed", i);
       return false;
    }
    return true;
@@ -574,6 +591,7 @@ Window::Window(Renderer *renderer, uint32_t size_x, uint32_t size_y,
    g_width  = size_x;
    g_height = size_y;
    g_up     = false;
+   LOG_INFO("vulkan: window render target %ux%u", (unsigned)size_x, (unsigned)size_y);
 }
 
 Window::~Window()
@@ -626,7 +644,7 @@ void Window::resize(int width, int height)
    for (uint32_t i = 0; i < g_slot_count; i++)
       destroy_slot(&g_slot[i]);
    for (uint32_t i = 0; i < g_slot_count; i++) {
-      if (!create_slot(i, _render_pass))
+      if (!create_slot(i, _render_pass, _render_pass_nods))
          break;
       _swapchain_images[i] = g_slot[i].image;
    }
@@ -665,7 +683,8 @@ int Window::BeginRender()
          g_slot_count = 1;
 
       if (_render_pass == VK_NULL_HANDLE) {
-         _render_pass = make_window_pass(_depth_stencil_format);
+         _render_pass = make_window_pass(_depth_stencil_format, true);
+         _render_pass_nods = make_window_pass(_depth_stencil_format, false);
          if (_render_pass == VK_NULL_HANDLE) {
             LOG_WARN("vkr: window render pass failed");
             return -1;
@@ -673,7 +692,7 @@ int Window::BeginRender()
       }
 
       for (uint32_t i = 0; i < g_slot_count; i++)
-         if (!create_slot(i, _render_pass))
+         if (!create_slot(i, _render_pass, _render_pass_nods))
             return -1;
       /* getCurrentImage() indexes this vector by the active image id: for the
          standalone that is the swapchain, here it is the front end's image of the
@@ -733,7 +752,8 @@ VkRenderPass Window::GetVulkanRenderPass()
       _swapchain_image_count = g_slot_count;
    }
    if (_render_pass == VK_NULL_HANDLE)
-      _render_pass = make_window_pass(_depth_stencil_format);
+      _render_pass = make_window_pass(_depth_stencil_format, true);
+      _render_pass_nods = make_window_pass(_depth_stencil_format, false);
    return _render_pass;
 }
 /* The pass ends in GENERAL: blitSubRenderTarget() moves the picture into the
@@ -750,4 +770,14 @@ VkExtent2D Window::GetVulkanSurfaceSize()
 VkFramebuffer Window::GetVulkanActiveFramebuffer()
 {
    return g_slot[g_slot_current].framebuffer;
+}
+
+VkRenderPass Window::GetVulkanRenderPassNoDepthStore()
+{
+   return _render_pass_nods;
+}
+
+VkFramebuffer Window::GetVulkanActiveFramebufferNoDepthStore()
+{
+   return g_slot[g_slot_current].framebuffer_nods;
 }

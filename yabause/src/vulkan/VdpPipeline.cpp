@@ -622,6 +622,9 @@ void VdpPipeline::createDpethStencil(VkPipelineDepthStencilStateCreateInfo & dep
      picture is wrong on purpose (the priority ladder is gone). */
   { static int on = -1;
     if (on < 0) { const char *e = getenv("YAB_VK_NO_DEPTHSTATE"); on = (e != NULL && e[0] == '1'); }
+#ifdef YAB_VK_NO_DEPTHSTATE_BUILD
+    on = 1;   /* build-time form: an Android app cannot set the variable */
+#endif
     if (on) { depthStencil.depthTestEnable = VK_FALSE; depthStencil.depthWriteEnable = VK_FALSE; } }
 }
 

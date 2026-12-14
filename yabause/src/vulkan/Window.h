@@ -51,7 +51,9 @@ public:
   void								EndRender(std::vector<VkSemaphore> wait_semaphores);
 
   VkRenderPass	 GetVulkanRenderPass();
+  VkRenderPass	 GetVulkanRenderPassNoDepthStore();
   VkFramebuffer						GetVulkanActiveFramebuffer();
+  VkFramebuffer						GetVulkanActiveFramebufferNoDepthStore();
   VkExtent2D							GetVulkanSurfaceSize();
   VkSwapchainKHR getSwapChain() { return _swapchain; }
   uint32_t     GetFrameBufferCount() { return _swapchain_image_count; }
@@ -123,6 +125,10 @@ private:
   VkSurfaceKHR						_surface = VK_NULL_HANDLE;
   VkSwapchainKHR						_swapchain = VK_NULL_HANDLE;
   VkRenderPass						_render_pass = VK_NULL_HANDLE;
+  /* Same attachments and subpass, depth storeOp = DONT_CARE.  Compatible with
+     the pipelines built for _render_pass (load/store ops are not part of pass
+     compatibility), used on fields no effect layer splits. */
+  VkRenderPass						_render_pass_nods = VK_NULL_HANDLE;
 
   uint32_t							_surface_size_x = 512;
   uint32_t							_surface_size_y = 512;
