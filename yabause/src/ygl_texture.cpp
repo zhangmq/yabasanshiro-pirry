@@ -2705,10 +2705,16 @@ public:
 	}																									\
 }
 
-#include "shaderc/shaderc.hpp"
-using shaderc::Compiler;
-using shaderc::CompileOptions;
-using shaderc::SpvCompilationResult;
+/* The RBG generator's compute shaders come from the same prebuilt table as the
+   renderer's (vulkan/VkShaderAot.h), with the same shaderc fallback, so a build
+   can be configured without shaderc at all. */
+#include "vulkan/VkShaderAot.h"
+#include "vulkan/VkShaderCompile.h"
+#include <cstdlib>
+
+/* Defined next to compile_color_dot() below; init() calls it to enumerate the
+   RBG shader combinations when YAB_VK_SHADERDUMP_ALL is set. */
+static void dump_all_rbg_shader_texts();
 
 RBGGeneratorVulkan::RBGGeneratorVulkan() {
 
@@ -2738,6 +2744,11 @@ void RBGGeneratorVulkan::init(VIDVulkan * vulkan, int width, int height) {
     int length = sizeof(prg_generate_rbg_base) + 256;
     snprintf(prg_generate_rbg, length, prg_generate_rbg_base, 16, 16);
   }
+
+  /* After the substitution above: every base program starts with that buffer,
+     so enumerating before it would compose texts with an empty first line. */
+  dump_all_rbg_shader_texts();
+
   if (queue) return;
 
   //queue = vk::Queue(vulkan->getVulkanQueue()); //d.getQueue(vulkan->getVulkanComputeQueueFamilyIndex(), 0);
@@ -2840,34 +2851,25 @@ void RBGGeneratorVulkan::init(VIDVulkan * vulkan, int width, int height) {
   for (int i = 0; i < 6; i++) {
     target += a_prg_rbg_0_2w_bitmap[i];
   }
-  Compiler compiler;
-  CompileOptions options;
-  options.SetOptimizationLevel(shaderc_optimization_level_performance);
-#ifdef HAVE_VULKAN
-  /* These programs are SPIR-V for Vulkan, and their sources say
-     "#version 310 es": without a target environment glslang parses them with
-     profile "none" and rejects the ES built-ins ("'double' : not supported
-     with this profile: none"). */
-  options.SetTargetEnvironment(shaderc_target_env_vulkan,
-                             shaderc_env_version_vulkan_1_0);
-#endif
-  SpvCompilationResult result = compiler.CompileGlslToSpv(
-    target,
-    shaderc_compute_shader,
-    "a_prg_rbg_0_2w_bitmap",
-    options);
-
-  printf("%s%d\n", " erros: ", (int)result.GetNumErrors());
-  if (result.GetNumErrors() != 0) {
-    printf("%s%s\n", "messages", result.GetErrorMessage().c_str());
-    throw std::runtime_error("failed to create shader module!");
+  const uint32_t * spirv = NULL;
+  uint32_t spirv_words = 0;
+  std::vector<uint32_t> data;
+  if (VkShaderAotFind(VKSC_COMPUTE, target.c_str(), target.size(),
+                      &spirv, &spirv_words) == 0) {
+    long long compiled_ms = 0;
+    if (VkShaderCompileToSpirv(VKSC_COMPUTE, target, "a_prg_rbg_0_2w_bitmap", &data,
+                               &compiled_ms) == 0) {
+      throw std::runtime_error("failed to create shader module!");
+    }
+    LOG_INFO("shader a_prg_rbg_0_2w_bitmap compiled in %lld ms", compiled_ms);
+    spirv = data.data();
+    spirv_words = (uint32_t)data.size();
   }
-  std::vector<uint32_t> data = { result.cbegin(), result.cend() };
 
   VkShaderModuleCreateInfo createInfo = {};
   createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-  createInfo.codeSize = data.size() * sizeof(uint32_t);
-  createInfo.pCode = data.data();
+  createInfo.codeSize = spirv_words * sizeof(uint32_t);
+  createInfo.pCode = spirv;
   VkShaderModule shaderModule;
   if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
     throw std::runtime_error("failed to create shader module!");
@@ -3028,32 +3030,28 @@ vk::Pipeline RBGGeneratorVulkan::compile_color_dot(
   target += color;
   target += dot;
 
-  Compiler compiler;
-  CompileOptions options;
-  options.SetOptimizationLevel(shaderc_optimization_level_performance);
-  //options.SetOptimizationLevel(shaderc_optimization_level_zero);
-#ifdef HAVE_VULKAN
-  options.SetTargetEnvironment(shaderc_target_env_vulkan,
-                             shaderc_env_version_vulkan_1_0);
-#endif
-  SpvCompilationResult result = compiler.CompileGlslToSpv(
-    target,
-    shaderc_compute_shader,
-    "RBG",
-    options);
-
-  printf("%s%d\n", " erros: ", (int)result.GetNumErrors());
-  if (result.GetNumErrors() != 0) {
-    printf("%s", target.c_str());
-    printf("%s%s\n", "messages", result.GetErrorMessage().c_str());
-    throw std::runtime_error("failed to create shader module!");
+  /* 104 call sites, each a different base x colour x dot combination: they all
+     go through the same table lookup, and only the ones a game actually asks
+     for are ever compiled. */
+  const uint32_t * spirv = NULL;
+  uint32_t spirv_words = 0;
+  std::vector<uint32_t> data;
+  if (VkShaderAotFind(VKSC_COMPUTE, target.c_str(), target.size(),
+                      &spirv, &spirv_words) == 0) {
+    long long compiled_ms = 0;
+    if (VkShaderCompileToSpirv(VKSC_COMPUTE, target, "RBG", &data, &compiled_ms) == 0) {
+      throw std::runtime_error("failed to create shader module!");
+    }
+    LOG_INFO("shader RBG variant compiled in %lld ms (%u bytes)", compiled_ms,
+             (unsigned)target.size());
+    spirv = data.data();
+    spirv_words = (uint32_t)data.size();
   }
-  std::vector<uint32_t> data = { result.cbegin(), result.cend() };
 
   VkShaderModuleCreateInfo createInfo = {};
   createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-  createInfo.codeSize = data.size() * sizeof(uint32_t);
-  createInfo.pCode = data.data();
+  createInfo.codeSize = spirv_words * sizeof(uint32_t);
+  createInfo.pCode = spirv;
   VkShaderModule shaderModule;
   if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
     throw std::runtime_error("failed to create shader module!");
@@ -3072,6 +3070,70 @@ vk::Pipeline RBGGeneratorVulkan::compile_color_dot(
   d.destroyShaderModule(vk::ShaderModule(shaderModule));
 
   return rtn;
+}
+
+/* The VDP2 line-colour path picks one of these base programs and pairs it with
+   one colour snippet and one dot snippet (compile_color_dot() takes both as
+   arguments).  update() has 104 call sites that pick from exactly this set;
+   enumerating the cross product writes every combination to the shader dump
+   (YAB_VK_SHADERDUMP_ALL=1), so the prebuilt table also covers the
+   combinations no test game happened to reach. */
+#define RBG_BASE(A) { A, (int)(sizeof(A) / sizeof((A)[0])) }
+static const struct { const GLchar ** base; int size; } rbg_bases[] = {
+  RBG_BASE(a_prg_rbg_0_2w_bitmap),
+  RBG_BASE(a_prg_rbg_0_2w_p1_4bpp),
+  RBG_BASE(a_prg_rbg_0_2w_p2_4bpp),
+  RBG_BASE(a_prg_rbg_0_2w_p1_8bpp),
+  RBG_BASE(a_prg_rbg_0_2w_p2_8bpp),
+  RBG_BASE(a_prg_rbg_1_2w_bitmap),
+  RBG_BASE(a_prg_rbg_1_2w_p1_4bpp),
+  RBG_BASE(a_prg_rbg_1_2w_p2_4bpp),
+  RBG_BASE(a_prg_rbg_1_2w_p1_8bpp),
+  RBG_BASE(a_prg_rbg_1_2w_p2_8bpp),
+  RBG_BASE(a_prg_rbg_2_2w_bitmap),
+  RBG_BASE(a_prg_rbg_2_2w_p1_4bpp),
+  RBG_BASE(a_prg_rbg_2_2w_p2_4bpp),
+  RBG_BASE(a_prg_rbg_2_2w_p1_8bpp),
+  RBG_BASE(a_prg_rbg_2_2w_p2_8bpp),
+  RBG_BASE(a_prg_rbg_3_2w_bitmap),
+  RBG_BASE(a_prg_rbg_3_2w_p1_4bpp),
+  RBG_BASE(a_prg_rbg_3_2w_p2_4bpp),
+  RBG_BASE(a_prg_rbg_3_2w_p1_8bpp),
+  RBG_BASE(a_prg_rbg_3_2w_p2_8bpp),
+};
+#undef RBG_BASE
+
+static const char * const rbg_colors[] = {
+  prg_rbg_getcolor_4bpp,
+  prg_rbg_getcolor_8bpp,
+  prg_rbg_getcolor_16bpp_palette,
+  prg_rbg_getcolor_16bpp_rbg,
+  prg_rbg_getcolor_32bpp_rbg,
+};
+
+static const char * const rbg_dots[] = {
+  prg_generate_rbg_end,
+  prg_generate_rbg_line_end,
+};
+
+static void dump_all_rbg_shader_texts() {
+  if (getenv("YAB_VK_SHADERDUMP_ALL") == NULL) return;
+  unsigned count = 0;
+  for (size_t b = 0; b < sizeof(rbg_bases) / sizeof(rbg_bases[0]); b++) {
+    for (size_t c = 0; c < sizeof(rbg_colors) / sizeof(rbg_colors[0]); c++) {
+      for (size_t d = 0; d < sizeof(rbg_dots) / sizeof(rbg_dots[0]); d++) {
+        std::string target;
+        /* Same composition as compile_color_dot(): everything but the last two
+           slots, then the colour snippet, then the dot snippet. */
+        for (int i = 0; i < rbg_bases[b].size - 2; i++) target += rbg_bases[b].base[i];
+        target += rbg_colors[c];
+        target += rbg_dots[d];
+        VkShaderAotDumpText(VKSC_COMPUTE, target.c_str(), target.size());
+        count++;
+      }
+    }
+  }
+  LOG_INFO("rbg: dumped %u compute shader combination(s)", count);
 }
 
 void RBGGeneratorVulkan::update(VIDVulkan::RBGDrawInfo * rbg, const vdp2rotationparameter_struct & paraa, const vdp2rotationparameter_struct & parab){
