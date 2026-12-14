@@ -256,12 +256,26 @@ target_include_directories(yabasanshiro_libretro PRIVATE
    ${H700_DEPS}/include
 )
 
+# Which OpenGL family the renderer is compiled for.  The shipped targets
+# (Android, H700) speak GLES3.  YAB_GL_DESKTOP builds the same renderer for a
+# desktop GL context: the host's system front end has no GLES3, and that build
+# is the GL side of the GLES3-vs-desktop-GL-vs-Vulkan comparison.  _OGL3_ is the
+# engine's own desktop switch (the standalone defines it for its desktop
+# context), _OGLES3_ its ES switch; YAB_GL_DESKTOP additionally tells the
+# libretro layer which context to request and which headers to use.
+option(YAB_GL_DESKTOP "Build the libretro core against desktop OpenGL instead of GLES3" OFF)
+if(YAB_GL_DESKTOP)
+   set(YAB_GL_DEFS _OGL3_ YAB_GL_DESKTOP)
+else()
+   set(YAB_GL_DEFS _OGLES3_)
+endif()
+
 target_compile_definitions(yabasanshiro_libretro PRIVATE
    ${YAB_DYN_BACKEND_DEFS} ARCH_IS_LINUX=1 DYNAREC_DEVMIYAX=1 GCC_VERSION=12
    HAVE_BUILTIN_BSWAP16=1 HAVE_BUILTIN_BSWAP32=1 HAVE_C99_VARIADIC_MACROS=1
    HAVE_FLOORF=1 HAVE_GETTIMEOFDAY=1 HAVE_LIBGL=1 HAVE_MUSASHI=1
    HAVE_STDINT_H=1 HAVE_STRCASECMP=1 HAVE_SYS_TIME_H=1 IMPROVED_SAVESTATES
-   SH2_TRACE=1 YAB_ASYNC_RENDERING YAB_PORT_OSD _OGLES3_
+   SH2_TRACE=1 YAB_ASYNC_RENDERING YAB_PORT_OSD ${YAB_GL_DEFS}
    PACKAGE="yabause" VERSION="1.6.2"
    __LIBRETRO__ LOG_ENABLED
 )

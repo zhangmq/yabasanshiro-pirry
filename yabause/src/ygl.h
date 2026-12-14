@@ -199,7 +199,13 @@ extern PFNGLMEMORYBARRIERPROC glMemoryBarrier;
     #include <OpenGL/gl3.h>
 
 #else // Linux?
-    #if defined(_OGL3_)
+    #if defined(__LIBRETRO__) && defined(YAB_GL_DESKTOP)
+        /* Desktop libretro build: the front end owns the context and every
+           entry point is resolved at run time (ygl_glproc.h below), so a
+           desktop GL header would only declare the same names twice.  The
+           ES 3.2 header that ygl_glproc.h pulls in supplies the types and
+           constants; the renderer itself is compiled for desktop GL. */
+    #elif defined(_OGL3_)
         #define GL_GLEXT_PROTOTYPES 1
         #define GLX_GLXEXT_PROTOTYPES 1
         //#include <GL/glew.h>
@@ -888,7 +894,11 @@ int YglCleanUpWindow(YglProgram * prg);
 void YglEraseWriteVDP1();
 void YglFrameChangeVDP1();
 
-#if !defined(__APPLE__) && !defined(__ANDROID__) && !defined(_USEGLEW_) && !defined(_OGLES3_) && !defined(NX)
+/* Desktop builds that link GLEW-less entry points themselves (standalone)
+   declare them here.  A libretro build never does: every one of these names is
+   already a resolved pointer from ygl_glproc.h, which the names below would
+   redeclare as different symbols. */
+#if !defined(__LIBRETRO__) && !defined(__APPLE__) && !defined(__ANDROID__) && !defined(_USEGLEW_) && !defined(_OGLES3_) && !defined(NX)
 
 extern GLuint (STDCALL *glCreateProgram)(void);
 extern GLuint (STDCALL *glCreateShader)(GLenum);

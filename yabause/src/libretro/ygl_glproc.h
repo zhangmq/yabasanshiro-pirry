@@ -52,6 +52,7 @@ extern PFNGLATTACHSHADERPROC p_glAttachShader;
 extern PFNGLBINDATTRIBLOCATIONPROC p_glBindAttribLocation;
 extern PFNGLBINDBUFFERPROC p_glBindBuffer;
 extern PFNGLBINDBUFFERBASEPROC p_glBindBufferBase;
+extern PFNGLBINDBUFFERRANGEPROC p_glBindBufferRange;
 extern PFNGLBINDFRAMEBUFFERPROC p_glBindFramebuffer;
 extern PFNGLBINDIMAGETEXTUREPROC p_glBindImageTexture;
 extern PFNGLBINDRENDERBUFFERPROC p_glBindRenderbuffer;
@@ -165,6 +166,7 @@ int YglGlProcResolve(ygl_gl_get_proc_address_t get_proc_address);
 #define glBindAttribLocation p_glBindAttribLocation
 #define glBindBuffer p_glBindBuffer
 #define glBindBufferBase p_glBindBufferBase
+#define glBindBufferRange p_glBindBufferRange
 #define glBindFramebuffer p_glBindFramebuffer
 #define glBindImageTexture p_glBindImageTexture
 #define glBindRenderbuffer p_glBindRenderbuffer
