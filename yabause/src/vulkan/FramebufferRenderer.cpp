@@ -22,6 +22,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "FramebufferRenderer.h"
 #include "VIDVulkan.h"
 #include "VulkanTools.h"
+#include "VkShaderTexts.h"
 #include "VkShaderAot.h"
 #include "VkShaderCompile.h"
 #include "../libretro/log.h"
@@ -43,81 +44,30 @@ using std::string;
 
 #include <iostream>
 
-extern "C" {
-  extern const GLchar Yglprg_vdp2_drawfb_cram_vulkan_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_no_color_col_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_destalpha_col_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_less_color_col_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_equal_color_col_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_more_color_col_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_msb_color_col_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_less_color_add_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_equal_color_add_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_more_color_add_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_msb_color_add_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_line_blend_fv[];
-  extern const GLchar Yglprg_vdp2_drawfb_line_add_fv[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_less_line_dest_alpha_fv[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_equal_line_dest_alpha_fv[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_more_line_dest_alpha_fv[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_msb_line_dest_alpha_fv[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_eiploge_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_hblank_vulkan_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_less_color_col_hblank_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_equal_color_col_hblank_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_more_color_col_hblank_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_msb_color_col_hblank_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_destalpha_col_hblank_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_eiploge_vulkan_f[];
+/* The shadow pass draws with this text; the text itself lives in
+   VkShaderTexts so the build-time collector writes the same bytes. */
+static const char * drawfb_shadow_f = VkShaderTexts::framebufferShadowFrag().c_str();
+
+
+/* The vertex half of every drawfb program.  createDescriptorSets() prepends the
+   shader header to it; the text lives in VkShaderTexts. */
+static const char * framebufferVertexSrc = VkShaderTexts::framebufferVertex().c_str();
+
+extern "C" void VkDumpFramebufferShaderTextsForBuild(void) {
+  size_t count = 0;
+  const VkShaderTexts::FramebufferProgram * programs =
+      VkShaderTexts::framebufferPrograms(&count);
+  for (size_t i = 0; i < count; i++) {
+    const string target = VkShaderTexts::framebufferProgramText(
+        programs[i].body, programs[i].hblank);
+    VkShaderAotDumpText(VKSC_FRAGMENT, target.c_str(), target.size());
+  }
+  VkShaderAotDumpText(VKSC_FRAGMENT, drawfb_shadow_f, strlen(drawfb_shadow_f));
+  {
+    string v = string("#version 450\n") + framebufferVertexSrc;
+    VkShaderAotDumpText(VKSC_VERTEX, v.c_str(), v.size());
+  }
 }
-
-
-/* The shadow pass draws with this text; it is file scope so the enumeration
-   below can write it to the shader dump even when a run never reaches a
-   shadow. */
-static const GLchar drawfb_shadow_f[] =
-#if defined(_OGLES3_)
-  "#version 310 es \n"
-  "precision highp sampler2D; \n"
-  "precision highp float;\n"
-#else
-  "#version 430 \n"
-#endif
-  "layout(binding = 0) uniform vdp2regs { \n"
-  " mat4 matrix; \n"
-  " float u_pri[8]; \n"
-  " float u_alpha[8]; \n"
-  " vec4 u_coloroffset;\n"
-  " float u_cctl; \n"
-  " float u_emu_height; \n"
-  " float u_vheight; \n"
-  " int u_color_ram_offset; \n"
-  " float u_viewport_offset; \n"
-  " int u_sprite_window; \n"
-  " float u_from;\n"
-  " float u_to;\n"
-  "}; \n"
-  "layout(binding = 1) uniform highp sampler2D s_vdp1FrameBuffer;\n"
-  "layout(binding = 2) uniform sampler2D s_color; \n"
-  "layout(binding = 3) uniform sampler2D s_line; \n"
-  "layout(location = 0) in vec2 v_texcoord;\n"
-  "layout(location = 0) out vec4 fragColor;\n"
-  "void main()\n"
-  "{\n"
-  "  vec2 addr = v_texcoord;\n"
-  "  highp vec4 fbColor = texture(s_vdp1FrameBuffer,addr);\n"
-  "  int additional = int(round(fbColor.a * 255.0));\n"
-  "  if( (additional & 0x80) == 0 ){ discard; } // show? \n"
-  "  highp float depth = u_pri[ (additional&0x07) ];\n"
-  "  if( (additional & 0x40) != 0 && fbColor.b != 0.0 ){  // index color and shadow? \n"
-  "    fragColor = vec4(0.0,0.0,0.0,0.5);\n"
-  "  }else{ // direct color \n"
-  "    discard;\n"
-  "  } \n"
-  "  gl_FragDepth = depth;\n"
-  "}\n";
-
-
 
 void FramebufferRenderer::setupShaders() {
 
@@ -128,40 +78,11 @@ void FramebufferRenderer::setupShaders() {
      so the prebuilt table covers the paths no test game happened to take -- a
      build without shaderc then cannot run into a shader it cannot build. */
   if (getenv("YAB_VK_SHADERDUMP_ALL") != NULL) {
-    static const struct { const char * name; const GLchar * code; } on_demand[] = {
-      { "hblank",                   Yglprg_vdp2_drawfb_cram_no_color_col_f },
-      { "no_color_col",             Yglprg_vdp2_drawfb_cram_no_color_col_f },
-      { "hblank_destalpha",         Yglprg_vdp2_drawfb_cram_destalpha_col_hblank_f },
-      { "destalpha_col",            Yglprg_vdp2_drawfb_cram_destalpha_col_f },
-      { "destalpha_col_noblend",    Yglprg_vdp2_drawfb_cram_destalpha_col_f },
-      { "less_color_col_hblank",    Yglprg_vdp2_drawfb_cram_less_color_col_hblank_f },
-      { "less_color_col",           Yglprg_vdp2_drawfb_cram_less_color_col_f },
-      { "equal_color_col_hblank",   Yglprg_vdp2_drawfb_cram_equal_color_col_hblank_f },
-      { "equal_color_col",          Yglprg_vdp2_drawfb_cram_equal_color_col_f },
-      { "more_color_col_hblank",    Yglprg_vdp2_drawfb_cram_more_color_col_hblank_f },
-      { "more_color_col",           Yglprg_vdp2_drawfb_cram_more_color_col_f },
-      { "msb_color_col_hblank",     Yglprg_vdp2_drawfb_cram_msb_color_col_hblank_f },
-      { "msb_color_col",            Yglprg_vdp2_drawfb_cram_msb_color_col_f },
-      { "less_add_hblank",          Yglprg_vdp2_drawfb_cram_less_color_add_f },
-      { "less_color_add",           Yglprg_vdp2_drawfb_cram_less_color_add_f },
-      { "equal_add_hblank",         Yglprg_vdp2_drawfb_cram_equal_color_add_f },
-      { "equal_color_add",          Yglprg_vdp2_drawfb_cram_equal_color_add_f },
-      { "more_add_hblank",          Yglprg_vdp2_drawfb_cram_more_color_add_f },
-      { "more_color_add",           Yglprg_vdp2_drawfb_cram_more_color_add_f },
-      { "msb_add_hblank",           Yglprg_vdp2_drawfb_cram_msb_color_add_f },
-      { "msb_color_add",            Yglprg_vdp2_drawfb_cram_msb_color_add_f },
-    };
-    for (size_t i = 0; i < sizeof(on_demand) / sizeof(on_demand[0]); i++) {
-      string target = (strstr(on_demand[i].name, "hblank") != NULL)
-                        ? string(Yglprg_vdp2_drawfb_hblank_vulkan_f)
-                        : string(Yglprg_vdp2_drawfb_cram_vulkan_f);
-      target += on_demand[i].code;
-      target += Yglprg_vdp2_drawfb_cram_eiploge_vulkan_f;
-      VkShaderAotDumpText(VKSC_FRAGMENT, target.c_str(), target.size());
-    }
-    VkShaderAotDumpText(VKSC_FRAGMENT, drawfb_shadow_f, strlen(drawfb_shadow_f));
+    VkDumpFramebufferShaderTextsForBuild();
+    size_t program_count = 0;
+    VkShaderTexts::framebufferPrograms(&program_count);
     LOG_INFO("fb: dumped %u on-demand shader text(s)",
-             (unsigned)(sizeof(on_demand) / sizeof(on_demand[0]) + 1));
+             (unsigned)(program_count + 2));
   }
 
   //compileShader(Yglprg_vdp2_drawfb_cram_no_color_col_f, "no_color_col",SRC_ALPHA);
@@ -180,43 +101,18 @@ void FramebufferRenderer::setupShaders() {
   //compileShader(Yglprg_vdp2_drawfb_line_blend_fv, "line_blend", SRC_ALPHA);
   //compileShader(Yglprg_vdp2_drawfb_line_add_fv, "line_add", SRC_ALPHA);
 
-  string a;
-
-  a = string(Yglprg_vdp2_drawfb_cram_less_line_dest_alpha_fv) + string(Yglprg_vdp2_drawfb_cram_destalpha_col_f);
-  compileShader(a.c_str(), "less_destalpha_line", SRC_ALPHA);
-
-  a = string(Yglprg_vdp2_drawfb_cram_equal_line_dest_alpha_fv) + string(Yglprg_vdp2_drawfb_cram_destalpha_col_f);
-  compileShader(a.c_str(), "equal_destalpha_line", SRC_ALPHA);
-
-  a = string(Yglprg_vdp2_drawfb_cram_more_line_dest_alpha_fv) + string(Yglprg_vdp2_drawfb_cram_destalpha_col_f);
-  compileShader(a.c_str(), "more_destalpha_line", SRC_ALPHA);
-
-  a = string(Yglprg_vdp2_drawfb_cram_msb_line_dest_alpha_fv) + string(Yglprg_vdp2_drawfb_cram_destalpha_col_f);
-  compileShader(a.c_str(), "msb_destalpha_line", SRC_ALPHA);
-
-  a = string(Yglprg_vdp2_drawfb_cram_less_color_col_f) + string(Yglprg_vdp2_drawfb_line_blend_fv);
-  compileShader(a.c_str(), "less_color_col_line", NONE);
-
-  a = string(Yglprg_vdp2_drawfb_cram_equal_color_col_f) + string(Yglprg_vdp2_drawfb_line_blend_fv);
-  compileShader(a.c_str(), "equal_color_col_line", NONE);
-
-  a = string(Yglprg_vdp2_drawfb_cram_more_color_col_f) + string(Yglprg_vdp2_drawfb_line_blend_fv);
-  compileShader(a.c_str(), "more_color_col_line", NONE);
-
-  a = string(Yglprg_vdp2_drawfb_cram_msb_color_col_f) + string(Yglprg_vdp2_drawfb_line_blend_fv);
-  compileShader(a.c_str(), "msb_color_col_line", NONE);
-
-  a = string(Yglprg_vdp2_drawfb_cram_less_color_add_f) + string(Yglprg_vdp2_drawfb_line_add_fv);
-  compileShader(a.c_str(), "less_color_add_line", NONE);
-
-  a = string(Yglprg_vdp2_drawfb_cram_equal_color_add_f) + string(Yglprg_vdp2_drawfb_line_add_fv);
-  compileShader(a.c_str(), "equal_color_add_line", NONE);
-
-  a = string(Yglprg_vdp2_drawfb_cram_more_color_add_f) + string(Yglprg_vdp2_drawfb_line_add_fv);
-  compileShader(a.c_str(), "more_color_add_line", NONE);
-
-  a = string(Yglprg_vdp2_drawfb_cram_msb_color_add_f) + string(Yglprg_vdp2_drawfb_line_add_fv);
-  compileShader(a.c_str(), "msb_color_add_line", NONE);
+  /* The line-colour variants: same list (and same order) the build-time
+     collector walks, so every one of them is in the table before a draw path
+     asks for it. */
+  {
+    size_t line_count = 0;
+    const VkShaderTexts::FramebufferLineProgram * lines =
+        VkShaderTexts::framebufferLinePrograms(&line_count);
+    for (size_t i = 0; i < line_count; i++) {
+      const string a = VkShaderTexts::framebufferLineProgramBody(lines[i]);
+      compileShader(a.c_str(), lines[i].name, (ColorClacMode)lines[i].blend);
+    }
+  }
 
 #if 0
   compileShader(Yglprg_vdp2_drawfb_cram_no_color_col_f, "hblank", NONE);
@@ -261,34 +157,7 @@ FramebufferRenderer::FramebufferRenderer(VIDVulkan * vulkan) {
      quad only carries a 2D address, so the varying is a vec2 here as well.
      Sending a vec4 to a vec2 input needs the maintenance4 feature and fails
      pipeline creation on a device that does not enable it. */
-  vertexShaderName = R"S(
-    layout(binding = 0) uniform vdp2regs { 
-     mat4 u_mvpMatrix;   
-     float u_pri[8]; 
-     float u_alpha[8]; 
-     vec4 u_coloroffset;
-     float u_cctl;
-     float u_emu_height;
-     float u_vheight;
-     int u_color_ram_offset;
-     float u_viewport_offset;
-     int u_sprite_window;
-     float u_from;
-     float u_to;
-    } ubo;
-
-    layout(location = 0) in vec4 a_position;
-    layout(location = 1) in vec4 inColor;
-    layout(location = 2) in vec4 a_texcoord;
-
-    layout (location = 0) out vec2 v_texcoord;
-
-    void main() {
-        v_texcoord  = a_texcoord.xy;
-        gl_Position = ubo.u_mvpMatrix * a_position;
-
-    }
-  )S";
+  vertexShaderName = framebufferVertexSrc;
 
 
   _vertexBuffer = 0;
@@ -995,15 +864,8 @@ VkPipeline FramebufferRenderer::compileShader(const char * code, const char * na
     target = string(code);
   }
   else {
-    if (sname.find("hblank") != string::npos) {
-      target = Yglprg_vdp2_drawfb_hblank_vulkan_f;
-    }
-    else {
-      target = Yglprg_vdp2_drawfb_cram_vulkan_f;
-    }
-
-    target += string(code);
-    target += Yglprg_vdp2_drawfb_cram_eiploge_vulkan_f;
+    target = VkShaderTexts::framebufferProgramText(
+        code, sname.find("hblank") != string::npos);
   }
 
 

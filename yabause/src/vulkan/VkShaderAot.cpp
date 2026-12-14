@@ -5,8 +5,26 @@
 */
 
 #include "VkShaderAot.h"
-#include "VkShaderBlobs.h"
+#include "VkShaderCompile.h"
 #include "../libretro/log.h"
+
+/* The prebuilt table is generated at build time from the GLSL texts collected
+   out of vulkan/VkShaderTexts.cpp (see vulkan/aotgen/README.md) and compiled in
+   with YAB_VK_AOT_TABLE.  Builds that compile every module with shaderc (the
+   standalone, and the libretro fallback build) use an empty table instead. */
+#if defined(YAB_VK_AOT_TABLE)
+#include "VkShaderBlobs.h"
+#else
+typedef struct VkShaderBlobEntry {
+  uint64_t key;
+  uint32_t stage;
+  uint32_t offset;
+  uint32_t words;
+} VkShaderBlobEntry;
+static const VkShaderBlobEntry kVkShaderBlobIndex[1] = { { 0, 0, 0, 0 } };
+static const uint32_t kVkShaderBlobData[1] = { 0 };
+#define VK_SHADER_BLOB_COUNT 0
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -96,6 +114,61 @@ static void aot_dump(int stage, const char * text, size_t len, uint64_t key) {
   fclose(f);
   LOG_INFO("aot: dumped stage %d, %u bytes, key %016llx", stage,
            (unsigned)len, (unsigned long long)key);
+  /* When the enumeration check is on, every dumped text is also looked up:
+     a dump that writes a text the table does not contain is exactly the gap
+     the enumeration exists to find. */
+  VkShaderAotVerifyText(stage, text, len);
+}
+
+/* Same search as VkShaderAotFind, without the dump/miss bookkeeping. */
+static int aot_find_index(int stage, uint64_t key) {
+  int lo = 0;
+  int hi = (int)VK_SHADER_BLOB_COUNT - 1;
+  while (lo <= hi) {
+    int mid = lo + (hi - lo) / 2;
+    uint64_t k = kVkShaderBlobIndex[mid].key;
+    if (k < key) {
+      lo = mid + 1;
+    } else if (k > key) {
+      hi = mid - 1;
+    } else {
+      int i;
+      for (i = mid; i >= 0 && kVkShaderBlobIndex[i].key == key; i--) {
+        if ((int)kVkShaderBlobIndex[i].stage == stage) return i;
+      }
+      for (i = mid + 1; i < (int)VK_SHADER_BLOB_COUNT &&
+                      kVkShaderBlobIndex[i].key == key; i++) {
+        if ((int)kVkShaderBlobIndex[i].stage == stage) return i;
+      }
+      return -1;
+    }
+  }
+  return -1;
+}
+
+static unsigned long aot_verify_checked = 0;
+static unsigned long aot_verify_missing = 0;
+
+void VkShaderAotVerifyText(int stage, const char * text, size_t len) {
+  if (getenv("YAB_VK_AOTVERIFY_ALL") == NULL) return;
+  /* The RBG enumeration writes the whole base x colour x dot cross product,
+     including pairings that do not type-check; the generator drops those, so a
+     compute text missing from the table is expected and not a gap.  RBG
+     coverage is deterministic (the cross product), unlike the pipeline texts,
+     which only a game would otherwise reach. */
+  if (stage == VKSC_COMPUTE) return;
+  aot_verify_checked++;
+  if (aot_find_index(stage, VkShaderAotKey(text, len)) < 0) {
+    aot_verify_missing++;
+    LOG_WARN("aot-verify: stage %d, %u bytes, key %016llx NOT IN THE TABLE",
+             stage, (unsigned)len, (unsigned long long)VkShaderAotKey(text, len));
+  }
+}
+
+void VkShaderAotVerifySummary(void) {
+  if (getenv("YAB_VK_AOTVERIFY_ALL") == NULL) return;
+  LOG_INFO("aot-verify: %lu text(s) enumerated, %lu not in the table",
+           aot_verify_checked, aot_verify_missing);
 }
 
 void VkShaderAotDumpText(int stage, const char * text, size_t len) {
