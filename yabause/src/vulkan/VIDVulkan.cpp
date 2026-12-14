@@ -95,6 +95,40 @@ static inline bool vk_area_on(void) {
   }
   return g_vk_area.on != 0;
 }
+
+/* TEMPORARY probe (YAB_BLOCK_PROBE=1): where the per-cell VDP2 polygon work
+   goes.  Two buckets per call -- picking the program and filling the layer's
+   state, then everything after it (vertex positions, the atlas lookup, texture
+   coordinates, the quad append) -- plus how often the program changes, which
+   throws the pipeline object away and takes a new one. */
+static double g_gp_ms[2];
+static unsigned g_gp_calls, g_gp_switches;
+static inline int gp_probe_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("YAB_BLOCK_PROBE");
+    on = (e != NULL && e[0] != 0 && e[0] != '0');
+  }
+  return on;
+}
+static inline double gp_now(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
+}
+/* TEMPORARY probe (YAB_BLOCK_PROBE=1): which per-line path the map rasterisers
+   take -- the word run, or the generic per-pixel fetch -- and the layer settings
+   that decide it, so a slow phase can be attributed to a path instead of a guess. */
+static unsigned g_pl_word_lines, g_pl_pixel_lines, g_pl_pixel_px, g_pl_mid_lines;
+static int g_pl_mode[6];
+static inline void pl_note_mode(const vdp2draw_struct *i) {
+  g_pl_mode[0] = i->colornumber;
+  g_pl_mode[1] = i->patternwh;
+  g_pl_mode[2] = (int)i->cellw;
+  g_pl_mode[3] = (int)(i->charaddr & 0x7);
+  g_pl_mode[4] = i->specialprimode;
+  g_pl_mode[5] = i->islinescroll;
+}
 struct VkSplitScope {
   int i;
   double t0;
@@ -1176,6 +1210,68 @@ void VIDVulkan::Vdp2DrawEnd(void)
 
   VkGpuProf::mark(_command_buffers[fi], VkGpuProf::SEG_PRESENT_END);
   VkGpuProf::mark(_command_buffers[fi], VkGpuProf::SEG_FRAME_END);
+  /* TEMPORARY probe (YAB_VK_DUMPFIELD=<field> + YAB_VK_DUMPPATH=<file>): copy
+     this field's finished image out, so two builds can be compared byte for
+     byte on the same field instead of through the front end's framebuffer (the
+     polling granularity there is several fields, which is more than the
+     content moves).  One queue wait, only on the dump field. */
+  bool do_dump = false;
+  VkBuffer dump_buf = VK_NULL_HANDLE;
+  VkDeviceMemory dump_mem = VK_NULL_HANDLE;
+  VkDeviceSize dump_size = 0;
+  {
+    static long dump_field = -2;
+    static const char *dump_path = NULL;
+    static long field_no = 0;
+    if (dump_field == -2) {
+      const char *f = getenv("YAB_VK_DUMPFIELD");
+      dump_field = (f != NULL) ? atol(f) : -1;
+      dump_path = getenv("YAB_VK_DUMPPATH");
+    }
+    field_no++;
+    if (dump_field >= 0 && field_no == dump_field && dump_path != NULL) {
+      const VkExtent2D ext = _renderer->getWindow()->GetVulkanSurfaceSize();
+      dump_size = (VkDeviceSize)ext.width * (VkDeviceSize)ext.height * 4u;
+      createBuffer(dump_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                   dump_buf, dump_mem);
+      if (dump_buf != VK_NULL_HANDLE) {
+        do_dump = true;
+        VkImage img = _renderer->getWindow()->GetVulkanActiveImage();
+        VkImageMemoryBarrier to_src{};
+        to_src.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        to_src.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        to_src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        to_src.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_src.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_src.image = img;
+        to_src.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        to_src.subresourceRange.levelCount = 1;
+        to_src.subresourceRange.layerCount = 1;
+        to_src.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        to_src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(_command_buffers[fi], VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_src);
+        VkBufferImageCopy region{};
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        region.imageSubresource.layerCount = 1;
+        region.imageExtent.width = ext.width;
+        region.imageExtent.height = ext.height;
+        region.imageExtent.depth = 1;
+        vkCmdCopyImageToBuffer(_command_buffers[fi], img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               dump_buf, 1, &region);
+        VkImageMemoryBarrier back = to_src;
+        back.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        back.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        back.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        back.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        vkCmdPipelineBarrier(_command_buffers[fi], VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &back);
+        LOG_INFO("vkr: dumping field %ld to %s", field_no, dump_path);
+      }
+    }
+  }
+
   vkEndCommandBuffer(_command_buffers[fi]);
 
 #ifdef __LIBRETRO__
@@ -1210,6 +1306,24 @@ void VIDVulkan::Vdp2DrawEnd(void)
     yabLibretroVkQueueSubmit(getVulkanQueue(), 1, &submit_info, VK_NULL_HANDLE);
   }
   yabLibretroVkFrameRecorded(_command_buffers[fi], (unsigned)fi);
+  if (do_dump) {
+    /* The dump field only: wait for this submission, then read the copy back. */
+    yabLibretroVkDeviceWaitIdle(getDevice());
+    void *p = nullptr;
+    if (vkMapMemory(getDevice(), dump_mem, 0, dump_size, 0, &p) == VK_SUCCESS && p != nullptr) {
+      const char *dump_path = getenv("YAB_VK_DUMPPATH");
+      FILE *fp = (dump_path != NULL) ? fopen(dump_path, "wb") : NULL;
+      if (fp != NULL) {
+        fwrite(p, 1, (size_t)dump_size, fp);
+        fclose(fp);
+        LOG_INFO("vkr: dumped %llu bytes to %s", (unsigned long long)dump_size, dump_path);
+      }
+      vkUnmapMemory(getDevice(), dump_mem);
+    }
+    vkDestroyBuffer(getDevice(), dump_buf, nullptr);
+    vkFreeMemory(getDevice(), dump_mem, nullptr);
+  }
+
   VkGpuProf::cpuAdd(2, VkGpuProf::nowMs() - t2_);
   VkGpuProf::afterSubmit();
 #else
@@ -1542,6 +1656,19 @@ void VIDVulkan::Vdp2DrawScreens(void)
               g_vk_split.ms[3] / 60.0, g_vk_split.n[3] / 60,
               g_vk_split.ms[4] / 60.0, g_vk_split.n[4] / 60);
       g_vk_split.reset();
+      if (gp_probe_on()) {
+        LOG_INFO("vkpline: word_lines=%.0f pixel_lines=%.0f mid_lines=%.0f pixel_px=%.0f | colornum=%d ptw=%d cellw=%d ca&7=%d spmode=%d lscroll=%d",
+                 (double)g_pl_word_lines / 60.0, (double)g_pl_pixel_lines / 60.0,
+                 (double)g_pl_mid_lines / 60.0, (double)g_pl_pixel_px / 60.0,
+                 g_pl_mode[0], g_pl_mode[1], g_pl_mode[2],
+                 g_pl_mode[3], g_pl_mode[4], g_pl_mode[5]);
+        g_pl_word_lines = g_pl_pixel_lines = g_pl_pixel_px = g_pl_mid_lines = 0;
+        LOG_INFO("vkgp: calls=%.0f sel=%.2f rest=%.2f switches=%.1f (ms/field)",
+                 (double)g_gp_calls / 60.0, g_gp_ms[0] / 60.0, g_gp_ms[1] / 60.0,
+                 (double)g_gp_switches / 60.0);
+        g_gp_ms[0] = g_gp_ms[1] = 0.0;
+        g_gp_calls = g_gp_switches = 0;
+      }
       vb_wall = vb_cpu = 0.0;
       for (int i_ = 0; i_ < 6; i_++) vb_seg[i_] = 0.0;
     }
@@ -2209,6 +2336,8 @@ int VIDVulkan::genSlotPerLine(VdpPipeline ** pipleLine, vdp2draw_struct * slot_i
 }
 
 int VIDVulkan::genPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, CharTexture * output, float * colors, TextureCache * c, int cash_flg) {
+  const int gp_on = gp_probe_on();
+  double gp_t = gp_on ? gp_now() : 0.0;
   unsigned int x, y;
   VdpPipeline *program;
   //texturecoordinate_struct *tmp;
@@ -2316,6 +2445,7 @@ int VIDVulkan::genPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, Cha
     *pipleLine = pipleLineFactory->getPipeline(prg, this, this->tm, this->vm);
   }
   else if ((*pipleLine)->prgid != prg) {
+    if (gp_on) g_gp_switches++;
     pipleLineFactory->garbage(*pipleLine);
     *pipleLine = pipleLineFactory->getPipeline(prg, this, this->tm, this->vm);
   }
@@ -2337,6 +2467,8 @@ int VIDVulkan::genPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, Cha
   program->lineTexture = (VkImageView)input->lineTexture;
   program->specialcolormode = input->specialcolormode;
   program->effect = effect;
+
+  if (gp_on) { const double t = gp_now(); g_gp_ms[0] += t - gp_t; gp_t = t; }
 
   Vertex tmp[4];
   tmp[0].pos[0] = (input->vertices[0] - input->cx) * input->coordincx;
@@ -2429,6 +2561,8 @@ int VIDVulkan::genPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, Cha
   program->color_offset_val[1] = (float)(input->cog) / 255.0f;
   program->color_offset_val[2] = (float)(input->cob) / 255.0f;
   program->color_offset_val[3] = 0;
+
+  if (gp_on) { const double t = gp_now(); g_gp_ms[1] += t - gp_t; g_gp_calls++; }
 
   program->addQuad(tmp);
 
@@ -6067,6 +6201,82 @@ static inline u32 *VkPlWordRun(const vdp2draw_struct *info, int charx0, int char
   return out;
 }
 
+/* The rung the GLES renderer has between the word run and the per-pixel fetch
+   (vidogl.c, PL_LINE_NEW): with no horizontal zoom, one cell row at a time is
+   still read for the whole run, but the pattern state is hoisted out of the
+   loop instead of going through Vdp2RotationFetchPixel per pixel.  It covers
+   the cases the word run cannot -- a 2x2-cell character (cellw 16) is the one
+   that actually happens -- and it is what this port was missing. */
+static inline u32 *VkPlMidRun(const vdp2draw_struct *info, int charx0, int chary,
+                              int run_len, u32 *out) {
+  const int cn = info->colornumber, ff = info->flipfunction, pwh = info->patternwh;
+  const u32 cw = info->cellw, ca = info->charaddr, co = (u32)info->coloroffset;
+  const u32 pl = info->paladdr << 4, a24 = ((u32)info->alpha) << 24;
+  const int te = info->transparencyenable;
+  const int scm = info->specialcolormode, scf = info->specialcolorfunction;
+  const u32 scode = (u32)info->specialcode;
+  for (int k = 0; k < run_len; k++) {
+    const int charx = charx0 + k;
+    int x = charx;
+    int y = chary;
+    if (pwh == 1) {
+      x &= 7;
+      y &= 7;
+      if (ff & 0x2) y = 7 - y;
+      if (ff & 0x1) x = 7 - x;
+    } else {
+      if (ff) {
+        y &= 15;
+        if (ff & 0x2) {
+          if (!(y & 8)) y = 7 - y + 16;
+          else y = 15 - y;
+        } else if (y & 8) {
+          y += 8;
+        }
+        if (ff & 0x1) {
+          if (!(x & 8)) y += 8;
+          x &= 7;
+          x = 7 - x;
+        } else if (x & 8) {
+          y += 8;
+          x &= 7;
+        } else {
+          x &= 7;
+        }
+      } else {
+        y &= 15;
+        if (y & 8) y += 8;
+        if (x & 8) y += 8;
+        x &= 7;
+      }
+    }
+    u32 dotm;
+    if (cn == 0) {
+      u32 dot = T1ReadByte(Vdp2RamRender, ((ca + (((y * cw) + x) >> 1)) & 0x7FFFF));
+      if (!(x & 0x1)) dot >>= 4;
+      dotm = dot & 0xF;
+    } else {
+      dotm = T1ReadByte(Vdp2RamRender, ((ca + (y * cw) + x) & 0x7FFFF)) & 0xFF;
+    }
+    if (!dotm && te) {
+      *out++ = 0x00000000u;
+    } else {
+      const u32 ci = co + (pl | dotm);
+      u32 a = a24;
+      switch (scm) {   /* same as Vdp2RotationFetchPixel */
+      case 1: if (scf == 0) a = 0xFFu << 24; break;
+      case 2:
+        if (scf == 0) a = 0xFFu << 24;
+        else if ((scode & (1u << ((dotm & 0xF) >> 1))) == 0) a = 0xFFu << 24;
+        break;
+      case 3: if ((Vdp2ColorRamGetColorRaw(ci) & 0x8000) == 0) a = 0xFFu << 24; break;
+      }
+      *out++ = ci | a;
+    }
+  }
+  return out;
+}
+
 void VIDVulkan::drawMapPerLine(vdp2draw_struct *info, CharTexture *texture) {
   VkSplitScope vk_split_scope_(1);
 
@@ -6185,7 +6395,24 @@ void VIDVulkan::drawMapPerLine(vdp2draw_struct *info, CharTexture *texture) {
 
     int inch = 1.0 / info->coordincx*256.0;
 
-    if (inch == 256 && VkPlWordCase(info)) {
+    int pl_word = (inch == 256 && VkPlWordCase(info));
+    /* GLES's middle rung (see VkPlMidRun): no horizontal zoom, the word run did
+       not apply, no special priority mode 2, palette format. */
+    int pl_mid = (inch == 256 && !pl_word && info->specialprimode != 2 &&
+                  (info->colornumber == 0 || info->colornumber == 1));
+    /* TEMPORARY probe (YAB_VK_MID_FORCE=1): send the lines the word run would
+       take through the middle rung, so the port can be run against content that
+       never reaches it otherwise.  Both paths compute the same texels. */
+    { static int force = -1;
+      if (force < 0) { const char *e = getenv("YAB_VK_MID_FORCE"); force = (e != NULL && e[0] == '1'); }
+      if (force && pl_word) { pl_word = 0; pl_mid = 1; } }
+    if (gp_probe_on()) {
+      if (pl_word) g_pl_word_lines++;
+      else if (pl_mid) g_pl_mid_lines++;
+      else g_pl_pixel_lines++;
+      pl_note_mode(info);
+    }
+    if (pl_word || pl_mid) {
       /* No horizontal zoom: the cell of a pixel stays the same until the next
          cell boundary (8 pixels), so one word read fills the whole run. */
       int j = 0;
@@ -6218,7 +6445,11 @@ void VIDVulkan::drawMapPerLine(vdp2draw_struct *info, CharTexture *texture) {
 
         int run_len = page_mask - charx0 + 1;
         if (run_len > info->draww - j) run_len = info->draww - j;
-        texture->textdata = VkPlWordRun(info, charx0, chary, run_len, texture->textdata);
+        if (pl_word) {
+          texture->textdata = VkPlWordRun(info, charx0, chary, run_len, texture->textdata);
+        } else {
+          texture->textdata = VkPlMidRun(info, charx0, chary, run_len, texture->textdata);
+        }
         j += run_len;
         hx += run_len;
       }
@@ -6319,6 +6550,7 @@ void VIDVulkan::drawMapPerLine(vdp2draw_struct *info, CharTexture *texture) {
         }
 
         *texture->textdata++ = Vdp2RotationFetchPixel(info, x, y, info->cellw);
+        if (gp_probe_on()) g_pl_pixel_px++;
 
       }
     }

@@ -873,6 +873,11 @@ VkExtent2D Window::GetVulkanSurfaceSize()
    e.height = g_height;
    return e;
 }
+VkImage Window::GetVulkanActiveImage()
+{
+   return g_slot[g_slot_current].image;
+}
+
 VkFramebuffer Window::GetVulkanActiveFramebuffer()
 {
    return g_slot[g_slot_current].framebuffer[0];

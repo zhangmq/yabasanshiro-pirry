@@ -61,6 +61,8 @@ public:
   VkRenderPass						GetVulkanRenderPassVariant(int variant);
   VkFramebuffer						GetVulkanFramebufferVariant(int variant);
   VkExtent2D							GetVulkanSurfaceSize();
+  /* The image the field is drawn into, i.e. the one the front end reads. */
+  VkImage								GetVulkanActiveImage();
   VkSwapchainKHR getSwapChain() { return _swapchain; }
   uint32_t     GetFrameBufferCount() { return _swapchain_image_count; }
   VkImageView getDepthStencilImageView() { return _depth_stencil_image_view; }

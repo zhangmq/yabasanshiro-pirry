@@ -183,6 +183,11 @@ VkExtent2D Window::GetVulkanSurfaceSize()
 	return { _surface_size_x, _surface_size_y };
 }
 
+VkImage Window::GetVulkanActiveImage()
+{
+	return getCurrentImage();
+}
+
 void Window::_InitSurface()
 {
 	_InitOSSurface();

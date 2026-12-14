@@ -48,6 +48,33 @@ const int VdpPipeline::bindIdColorRam = 2;
 const int VdpPipeline::bindIdFbo = 2;
 const int VdpPipeline::bindIdLine = 3;
 
+/* The programs a VDP2 layer is drawn with (see VIDVulkan::genPolygon and
+   genPolygonRbg0, which select from exactly this set).  Used by the
+   YAB_VK_FORCE_BACKFRAG probe, which may only replace these: the sprite, back
+   and effect-blit pipelines take their inputs from other vertex programs. */
+static bool isVdp2LayerProgram(int id) {
+  switch (id) {
+  case PG_NORMAL:
+  case PG_NORMAL_DSTALPHA:
+  case PG_VDP2_NOBLEND:
+  case PG_VDP2_ADDBLEND:
+  case PG_VDP2_NOBLEND_CRAM:
+  case PG_VDP2_ADDCOLOR_CRAM:
+  case PG_VDP2_NORMAL_CRAM:
+  case PG_VDP2_NORMAL_CRAM_DSTALPHA:
+  case PG_VDP2_CRAM_SPECIAL_PRIORITY:
+  case PG_VDP2_NORMAL_CRAM_SPECIAL_PRIORITY_COLOROFFSET:
+  case PG_VDP2_RBG_CRAM_LINE:
+  case PG_LINECOLOR_INSERT:
+  case PG_LINECOLOR_INSERT_CRAM:
+  case PG_LINECOLOR_INSERT_DESTALPHA:
+  case PG_LINECOLOR_INSERT_DESTALPHA_CRAM:
+    return true;
+  default:
+    return false;
+  }
+}
+
 
 
 ShaderManager::~ShaderManager() {
@@ -396,13 +423,18 @@ VkPipeline VdpPipeline::buildPipeline(VkRenderPass pass, int windowTest) {
   vertShaderStageInfo.module = _vertShaderModule;
   vertShaderStageInfo.pName = "main";
 
-  /* TEMPORARY probe (YAB_VK_FORCE_BACKFRAG=1): give every pipeline the back
-     screen's fragment shader (one texture fetch, no discard, no CRAM, no
-     gl_FragDepth), to separate the layer shader's cost from the raster/blend/
-     write path.  The picture is wrong on purpose. */
+  /* TEMPORARY probe (YAB_VK_FORCE_BACKFRAG=1): give the VDP2 layer pipelines
+     the back screen's fragment shader (one texture fetch, no discard, no CRAM,
+     no gl_FragDepth), to separate the layer shader's cost from the raster and
+     write path.  The picture is wrong on purpose.
+
+     Only the layer programs: the sprite, back and effect-blit pipelines take
+     their inputs from other vertex programs, and a fragment shader that names
+     different in/out locations than its vertex stage does not link (the
+     pipeline then fails to create). */
   { static int on = -1;
     if (on < 0) { const char *e = getenv("YAB_VK_FORCE_BACKFRAG"); on = (e != NULL && e[0] == '1'); }
-    if (on) fragShaderName = VkShaderTexts::backFrag(); }
+    if (on && isVdp2LayerProgram(prgid)) fragShaderName = VkShaderTexts::backFrag(); }
   _fragShaderModule = compileShader(fragShaderName, VKSC_FRAGMENT);
   VkPipelineShaderStageCreateInfo fragShaderStageInfo = {};
   fragShaderStageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
