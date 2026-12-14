@@ -122,6 +122,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 */
 
 .intel_syntax noprefix
+.section .note.GNU-stack,"",@progbits
 .section .text
 
 
