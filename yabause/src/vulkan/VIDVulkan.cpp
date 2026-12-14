@@ -713,23 +713,30 @@ void VIDVulkan::Vdp2DrawEnd(void)
 
   VkGpuProf::cpuAdd(0, VkGpuProf::nowMs() - t0_);
   const double t1_ = VkGpuProf::nowMs();
+  /* TEMPORARY probe (YAB_VK_UPSKIP=cram|line|back|vm|window|fbperline|perline):
+     drop one flush call so its share of the upload segment becomes visible.  The
+     picture goes wrong on purpose; the upload span is unaffected by that. */
+  static const char *upskip = getenv("YAB_VK_UPSKIP");
+  auto sk_ = [](const char *n) { return upskip != NULL && strstr(upskip, n) != NULL; };
   tm->updateTextureImage([&](VkCommandBuffer commandBuffer)
   {
-    updateColorRam(commandBuffer);
-    lineColor.update(this, commandBuffer);
-    backColor.update(this, commandBuffer);
-    vm->flush(commandBuffer);
-    windowRenderer->flush(commandBuffer);
-    fbRender->flush(commandBuffer);
+    if (!sk_("cram")) updateColorRam(commandBuffer);
+    if (!sk_("line")) lineColor.update(this, commandBuffer);
+    if (!sk_("back")) backColor.update(this, commandBuffer);
+    if (!sk_("vm")) vm->flush(commandBuffer);
+    if (!sk_("window")) windowRenderer->flush(commandBuffer);
+    if (!sk_("fbperline")) fbRender->flush(commandBuffer);
 
-    for (uint32_t i = 0; i < layers.size(); i++) {
-      for (uint32_t j = 0; j < layers[i].size(); j++) {
-        if (layers[i][j]->lineTexture != 0) {
-          if (perline[0].imageView == layers[i][j]->lineTexture) perline[0].update(this, commandBuffer);
-          if (perline[1].imageView == layers[i][j]->lineTexture) perline[1].update(this, commandBuffer);
-          if (perline[2].imageView == layers[i][j]->lineTexture) perline[2].update(this, commandBuffer);
-          if (perline[3].imageView == layers[i][j]->lineTexture) perline[3].update(this, commandBuffer);
-          if (perline[4].imageView == layers[i][j]->lineTexture) perline[4].update(this, commandBuffer);
+    if (!sk_("perline")) {
+      for (uint32_t i = 0; i < layers.size(); i++) {
+        for (uint32_t j = 0; j < layers[i].size(); j++) {
+          if (layers[i][j]->lineTexture != 0) {
+            if (perline[0].imageView == layers[i][j]->lineTexture) perline[0].update(this, commandBuffer);
+            if (perline[1].imageView == layers[i][j]->lineTexture) perline[1].update(this, commandBuffer);
+            if (perline[2].imageView == layers[i][j]->lineTexture) perline[2].update(this, commandBuffer);
+            if (perline[3].imageView == layers[i][j]->lineTexture) perline[3].update(this, commandBuffer);
+            if (perline[4].imageView == layers[i][j]->lineTexture) perline[4].update(this, commandBuffer);
+          }
         }
       }
     }

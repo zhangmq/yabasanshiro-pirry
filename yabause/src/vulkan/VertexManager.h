@@ -51,17 +51,27 @@ public:
   char * vdata;
   char * idata;
 
+  /* True when _vertexBuffer/_indexBuffer are host-visible and written directly
+     (unified memory); stagingBuffer/istagingBuffer are null then. */
+  bool unified = false;
+
   void freeBuffers(VkDevice device) {
 
 
     vkDeviceWaitIdle(device);
 
 #if 1 // Driver BUG??? can not free these memorys
-    std::cout << "freeBlock " << " stagingBuffer=" << stagingBuffer << " stagingBufferMemory=" << stagingBufferMemory << std::endl;
-    vkUnmapMemory(device, stagingBufferMemory);
+    if (unified) {
+      if (_vertexBufferMemory != 0) vkUnmapMemory(device, _vertexBufferMemory);
+      if (_indexBufferMemory != 0) vkUnmapMemory(device, _indexBufferMemory);
+    }
+    else {
+      std::cout << "freeBlock " << " stagingBuffer=" << stagingBuffer << " stagingBufferMemory=" << stagingBufferMemory << std::endl;
+      if (stagingBufferMemory != 0) vkUnmapMemory(device, stagingBufferMemory);
 
-    std::cout << "freeBlock " << " istagingBuffer=" << istagingBuffer << " istagingBufferMemory=" << istagingBufferMemory << std::endl;
-    vkUnmapMemory(device, istagingBufferMemory);
+      std::cout << "freeBlock " << " istagingBuffer=" << istagingBuffer << " istagingBufferMemory=" << istagingBufferMemory << std::endl;
+      if (istagingBufferMemory != 0) vkUnmapMemory(device, istagingBufferMemory);
+    }
 
     if (stagingBuffer != 0) {
       vkDestroyBuffer(device, stagingBuffer, nullptr);
@@ -125,11 +135,11 @@ public:
   );
 
   VkBuffer getVertexBuffer(int block) {
-    return vertexBlocks[block]._vertexBuffer;
+    return blocks()[(size_t)block]._vertexBuffer;
   }
 
   VkBuffer getIndexBuffer(int block) {
-    return vertexBlocks[block]._indexBuffer;
+    return blocks()[(size_t)block]._indexBuffer;
   }
 
   void flush(VkCommandBuffer commandBuffer);
@@ -142,7 +152,14 @@ protected:
   uint32_t baseVertexBlockSize;
   uint32_t baseIndexBlockSize;
 
-  vector<VertexBlock> vertexBlocks;
+  /* One set of blocks per frame the front end can have in flight, plus one: the
+     CPU writes the vertex buffers directly on unified memory, so a set may only
+     be rewritten once the frame that read it has finished.  reset() rotates the
+     sets; the staging path is ordered by the queue and only pays the memory. */
+  vector<vector<VertexBlock> > blockSets;
+  unsigned int activeSet = 0;
+
+  vector<VertexBlock> & blocks() { return blockSets[activeSet]; }
 
   int currentBlock = 0;
 

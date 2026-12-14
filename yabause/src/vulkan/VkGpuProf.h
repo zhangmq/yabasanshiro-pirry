@@ -33,7 +33,7 @@
 
 namespace VkGpuProf {
 
-enum { SEG_COUNT = 11, RING = 64 };
+enum { SEG_COUNT = 13, RING = 64 };
 
 enum {
   SEG_FRAME_BEGIN = 0,
@@ -50,7 +50,12 @@ enum {
   /* TEMPORARY probe: end of the atlas copy block of the upload command buffer,
      so the upload segment splits into "atlas layout+copy" and "the flush copies
      plus whatever else f() records". */
-  SEG_COPY_END = 10
+  SEG_COPY_END = 10,
+  /* TEMPORARY probe: the second upload submission of a field.  A field makes
+     two (VDP1 vertex flush, then the VDP2 one with the atlas copy); one pair of
+     slots per submission, or the later marks overwrite the earlier ones. */
+  SEG_UPLOAD1_BEGIN = 11,
+  SEG_UPLOAD1_END = 12
 };
 
 /* Vulkan 1.3's global timestamp (stage NONE) is the only one a render pass
@@ -73,9 +78,12 @@ struct State {
   double cpuAcc[6];
   double vdp1Acc;
   double copyAcc;
+  double upload1Acc;
+  unsigned upload1N;
+  unsigned uploadN;     /* upload submissions of the field being recorded */
   unsigned vdp1N;
   State() : enabled(-1), device(VK_NULL_HANDLE), pool(VK_NULL_HANDLE), period(0.0f), ts2(NULL),
-            frame(0), frames(0), uploadOpen(0), debugN(0), vdp1Acc(0.0), copyAcc(0.0), vdp1N(0) {
+            frame(0), frames(0), uploadOpen(0), debugN(0), vdp1Acc(0.0), copyAcc(0.0), upload1Acc(0.0), upload1N(0), uploadN(0), vdp1N(0) {
     for (int i = 0; i < SEG_COUNT; i++) acc[i] = 0.0;
     for (int i = 0; i < 6; i++) cpuAcc[i] = 0.0;
   }
@@ -151,9 +159,14 @@ inline void frameBegin(VkCommandBuffer cmd) {
   /* Reset the VDP1 pair of the field that is recorded next (it is submitted
      before this field's successor frame), so a field without a sprite pass
      leaves those queries unavailable instead of reporting a stale value. */
-  vkCmdResetQueryPool(cmd, s.pool, ((s.frame + 1) % RING) * SEG_COUNT + SEG_VDP1_BEGIN, 2);
+  /* 8..12: the VDP1 pair, the atlas-copy mark and the second upload pair.  A
+     field that does not make one of those submissions then reports it as
+     unavailable instead of returning the value of 64 fields ago. */
+  vkCmdResetQueryPool(cmd, s.pool, ((s.frame + 1) % RING) * SEG_COUNT + SEG_VDP1_BEGIN,
+                      SEG_UPLOAD1_END - SEG_VDP1_BEGIN + 1);
   mark(cmd, SEG_FRAME_BEGIN);
   s.uploadOpen = 0;
+  s.uploadN = 0;
 }
 
 /* VDP1 sprite pass: belongs to the same field as the upload pair above, i.e. the
@@ -190,13 +203,18 @@ inline void uploadBegin(VkCommandBuffer cmd) {
     vkCmdResetQueryPool(cmd, s.pool, base * SEG_COUNT + SEG_COPY_END, 1);
     s.uploadOpen = 1;
   }
-  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, s.pool, base * SEG_COUNT + SEG_UPLOAD_BEGIN);
+  const int slot = (s.uploadN == 0) ? SEG_UPLOAD_BEGIN : SEG_UPLOAD1_BEGIN;
+  s.uploadN++;
+  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, s.pool, base * SEG_COUNT + slot);
 }
 
 /* TEMPORARY probe: after the atlas copy block, before f(). */
 inline void uploadCopyEnd(VkCommandBuffer cmd) {
   State &s = state();
   if (!s.enabled) return;
+  /* Only the second (VDP2) upload carries the atlas copy; the first one's mark
+     would be overwritten by it and turn the copy span into nonsense. */
+  if (s.uploadN <= 1) return;
   vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, s.pool,
                       ((s.frame + 1) % RING) * SEG_COUNT + SEG_COPY_END);
 }
@@ -204,8 +222,9 @@ inline void uploadCopyEnd(VkCommandBuffer cmd) {
 inline void uploadEnd(VkCommandBuffer cmd) {
   State &s = state();
   if (!s.enabled) return;
+  const int slot = (s.uploadN <= 1) ? SEG_UPLOAD_END : SEG_UPLOAD1_END;
   vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, s.pool,
-                      ((s.frame + 1) % RING) * SEG_COUNT + SEG_UPLOAD_END);
+                      ((s.frame + 1) % RING) * SEG_COUNT + slot);
 }
 
 /* Reads back the slot of the frame that was submitted 32 fields ago (non
@@ -233,16 +252,25 @@ inline void afterSubmit() {
                               SEG_FRAME_END, SEG_UPLOAD_BEGIN, SEG_UPLOAD_END, SEG_COPY_END };
   const int haveVdp1 = data[SEG_VDP1_BEGIN * 2 + 1] != 0 && data[SEG_VDP1_END * 2 + 1] != 0 &&
                        data[SEG_VDP1_END * 2] >= data[SEG_VDP1_BEGIN * 2];
+  const int haveUpload1 = data[SEG_UPLOAD1_BEGIN * 2 + 1] != 0 && data[SEG_UPLOAD1_END * 2 + 1] != 0 &&
+                          data[SEG_UPLOAD1_END * 2] >= data[SEG_UPLOAD1_BEGIN * 2];
   for (unsigned i = 0; i < sizeof(used) / sizeof(used[0]); i++) {
     if (data[used[i] * 2 + 1] == 0) return;   /* not all of them are in yet */
   }
   static const double k = 1.0 / 1000.0; /* ns -> us */
   s.acc[0] += (double)(data[SEG_UPLOAD_END * 2] - data[SEG_UPLOAD_BEGIN * 2]) * s.period * k;
-  s.copyAcc += (double)(data[SEG_COPY_END * 2] - data[SEG_UPLOAD_BEGIN * 2]) * s.period * k;
+  /* The copy mark belongs to the second upload, so the span starts there. */
+  if (data[SEG_COPY_END * 2 + 1] != 0 && data[SEG_UPLOAD1_BEGIN * 2 + 1] != 0 &&
+      data[SEG_COPY_END * 2] >= data[SEG_UPLOAD1_BEGIN * 2])
+    s.copyAcc += (double)(data[SEG_COPY_END * 2] - data[SEG_UPLOAD1_BEGIN * 2]) * s.period * k;
   s.acc[1] += (double)(data[SEG_SETUP_END * 2] - data[SEG_FRAME_BEGIN * 2]) * s.period * k;
   s.acc[2] += (double)(data[SEG_MAIN_END * 2] - data[SEG_SETUP_END * 2]) * s.period * k;
   s.acc[3] += (double)(data[SEG_PRESENT_END * 2] - data[SEG_MAIN_END * 2]) * s.period * k;
   s.acc[4] += (double)(data[SEG_FRAME_END * 2] - data[SEG_PRESENT_END * 2]) * s.period * k;
+  if (haveUpload1) {
+    s.upload1Acc += (double)(data[SEG_UPLOAD1_END * 2] - data[SEG_UPLOAD1_BEGIN * 2]) * s.period * k;
+    s.upload1N++;
+  }
   if (haveVdp1) {
     s.vdp1Acc += (double)(data[SEG_VDP1_END * 2] - data[SEG_VDP1_BEGIN * 2]) * s.period * k;
     s.vdp1N++;
@@ -250,10 +278,12 @@ inline void afterSubmit() {
   s.frames++;
   if (s.frames >= 240) {
     const double n = (double)s.frames;
-    LOG_INFO("gpuprof: fields=%u gpu: upload=%.1fus (copy=%.1f flush=%.1f) vdp1=%.1fus setup=%.1f main=%.1f present=%.1f total=%.1f | cpu: prepare=%.3fms upload=%.3f record=%.3f | wait: sync=%.3f begin=%.3f upwait=%.3f",
-         s.frames, s.acc[0] / n, s.copyAcc / n, (s.acc[0] - s.copyAcc) / n, s.vdp1N ? s.vdp1Acc / (double)s.vdp1N : 0.0,
+    const double upB = s.upload1N ? s.upload1Acc / (double)s.upload1N : 0.0;
+    LOG_INFO("gpuprof: fields=%u gpu: upA=%.1f upB=%.1f (copy=%.1f flush=%.1f n=%u) vdp1=%.1fus setup=%.1f main=%.1f present=%.1f total=%.1f | cpu: prepare=%.3fms upload=%.3f record=%.3f | wait: sync=%.3f begin=%.3f upwait=%.3f",
+         s.frames, s.acc[0] / n, upB, s.copyAcc / n, upB - s.copyAcc / n, s.upload1N,
+         s.vdp1N ? s.vdp1Acc / (double)s.vdp1N : 0.0,
          s.acc[1] / n, s.acc[2] / n, s.acc[3] / n,
-         (s.acc[0] + s.acc[1] + s.acc[2] + s.acc[3] + s.acc[4]) / n,
+         (s.acc[0] + upB + s.acc[1] + s.acc[2] + s.acc[3] + s.acc[4]) / n,
          s.cpuAcc[0] / n, s.cpuAcc[1] / n, s.cpuAcc[2] / n,
          s.cpuAcc[3] / n, s.cpuAcc[4] / n, s.cpuAcc[5] / n);
     for (int i = 0; i < SEG_COUNT; i++) s.acc[i] = 0.0;
@@ -261,6 +291,8 @@ inline void afterSubmit() {
     s.frames = 0;
     s.vdp1Acc = 0.0;
     s.copyAcc = 0.0;
+    s.upload1Acc = 0.0;
+    s.upload1N = 0;
     s.vdp1N = 0;
   }
 }

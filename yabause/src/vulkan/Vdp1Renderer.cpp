@@ -1034,7 +1034,18 @@ void Vdp1Renderer::drawEnd(void) {
      prepareOffscreen().  The one exception is the game's own CPU-written frame
      buffer, which blitCpuWrittenFramebuffer() just copied into this slot -- that
      is this field's content already, so the slot is loaded instead. */
-  const bool keepColor = (cpuBlitTarget == drawframe);
+  /* TEMPORARY probes: YAB_VK_VDP1_LOAD=1 loads the colour instead of clearing it
+     (separates the per-field clear from the sprite draws) and
+     YAB_VK_VDP1_NODRAW=1 keeps the pass but drops the draws (leaves the clear
+     and the store). */
+  static int vdp1_load = -1, vdp1_nodraw = -1;
+  if (vdp1_load < 0) {
+    const char *e = getenv("YAB_VK_VDP1_LOAD");
+    vdp1_load = (e != NULL && e[0] == '1');
+    e = getenv("YAB_VK_VDP1_NODRAW");
+    vdp1_nodraw = (e != NULL && e[0] == '1');
+  }
+  const bool keepColor = (cpuBlitTarget == drawframe) || vdp1_load;
   renderPassBeginInfo.renderPass =
     keepColor ? offscreenPass.renderPass : offscreenPass.renderPassClear;
   renderPassBeginInfo.framebuffer =
@@ -1076,6 +1087,24 @@ void Vdp1Renderer::drawEnd(void) {
   //vkCmdBindDescriptorSets(drawCmdBuffers[i], VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayouts.shaded, 0, 1, &descriptorSets.offscreen, 0, NULL);
   //vkCmdBindPipeline(drawCmdBuffers[i], VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.shadedOffscreen);
 
+  if (vdp1_nodraw) piplelines.clear();
+  /* TEMPORARY probe (YAB_VDP1PROBE=1): draws and vertices the sprite pass issues
+     per field, to compare the geometry volume with the GL path's. */
+  {
+    static int vdp1_probe = -1;
+    static double acc_draws, acc_verts, acc_n;
+    if (vdp1_probe < 0) { const char *e = getenv("YAB_VDP1PROBE"); vdp1_probe = (e != NULL && e[0] == '1'); }
+    if (vdp1_probe) {
+      double d = 0, v = 0;
+      for (uint32_t i = 0; i < piplelines.size(); i++)
+        if (piplelines[i]->vertexSize > 0) { d += 1.0; v += (double)piplelines[i]->vertexSize; }
+      acc_draws += d; acc_verts += v; acc_n += 1.0;
+      if (((int)acc_n % 60) == 0) {
+        fprintf(stderr, "vdp1probe: fields=%.0f draws=%.1f verts=%.0f\n", acc_n, acc_draws / acc_n, acc_verts / acc_n);
+        acc_draws = acc_verts = acc_n = 0.0;
+      }
+    }
+  }
   for (uint32_t i = 0; i < piplelines.size(); i++) {
 
     if (piplelines[i]->vertexSize > 0) {
@@ -1148,7 +1177,25 @@ void Vdp1Renderer::drawEnd(void) {
       static unsigned long long n = 0;
       unsigned maxv = 0;
       int over = 0;
-      for (uint32_t i = 0; i < piplelines.size(); i++) {
+      if (vdp1_nodraw) piplelines.clear();
+  /* TEMPORARY probe (YAB_VDP1PROBE=1): draws and vertices the sprite pass issues
+     per field, to compare the geometry volume with the GL path's. */
+  {
+    static int vdp1_probe = -1;
+    static double acc_draws, acc_verts, acc_n;
+    if (vdp1_probe < 0) { const char *e = getenv("YAB_VDP1PROBE"); vdp1_probe = (e != NULL && e[0] == '1'); }
+    if (vdp1_probe) {
+      double d = 0, v = 0;
+      for (uint32_t i = 0; i < piplelines.size(); i++)
+        if (piplelines[i]->vertexSize > 0) { d += 1.0; v += (double)piplelines[i]->vertexSize; }
+      acc_draws += d; acc_verts += v; acc_n += 1.0;
+      if (((int)acc_n % 60) == 0) {
+        fprintf(stderr, "vdp1probe: fields=%.0f draws=%.1f verts=%.0f\n", acc_n, acc_draws / acc_n, acc_verts / acc_n);
+        acc_draws = acc_verts = acc_n = 0.0;
+      }
+    }
+  }
+  for (uint32_t i = 0; i < piplelines.size(); i++) {
         const unsigned v = (unsigned)piplelines[i]->vertices.size();
         if (v > maxv) maxv = v;
         if (v > 65536u) over++;
@@ -4012,6 +4059,27 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
     tmp[3].color[1] = colors[13];
     tmp[3].color[2] = colors[14];
     tmp[3].color[3] = colors[15];
+  }
+
+  /* TEMPORARY probe (YAB_VDP1PROBE=1): quads and the screen area they cover, to
+     tell a geometry problem from a per-pixel one. */
+  {
+    static int pp_ = -1; static double pq_, pa_, pn_;
+    if (pp_ < 0) { const char *e_ = getenv("YAB_VDP1PROBE"); pp_ = (e_ != NULL && e_[0] == '1'); }
+    if (pp_) {
+      const float *v_ = input->vertices;
+      float x0_ = v_[0], x1_ = v_[0], y0_ = v_[1], y1_ = v_[1];
+      for (int k_ = 2; k_ < 8; k_ += 2) {
+        if (v_[k_] < x0_) x0_ = v_[k_]; if (v_[k_] > x1_) x1_ = v_[k_];
+        if (v_[k_ + 1] < y0_) y0_ = v_[k_ + 1]; if (v_[k_ + 1] > y1_) y1_ = v_[k_ + 1];
+      }
+      pq_ += 1.0; pa_ += (double)(x1_ - x0_) * (double)(y1_ - y0_); pn_ += 1.0;
+      if (((int)pn_ % 60) == 0) {
+        fprintf(stderr, "vdp1area: fields=%.0f quads=%.1f area=%.2f screens\n",
+                pn_, pq_ / pn_, pa_ / pn_ / ((double)offscreenPass.width * (double)offscreenPass.height));
+        pq_ = pa_ = pn_ = 0.0;
+      }
+    }
   }
 
   // TESS?

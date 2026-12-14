@@ -20,6 +20,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #pragma once
 
 #include "Renderer.h"
+#include "../libretro/log.h"
 
 #define GLM_FORCE_RADIANS
 //#define GLM_FORCE_DEPTH_ZERO_TO_ONE
@@ -112,6 +113,40 @@ public:
   const VkPhysicalDevice getPhysicalDevice() {
     return _renderer->GetVulkanPhysicalDevice();
   }
+
+  /* True on integrated/CPU devices that expose a DEVICE_LOCAL|HOST_VISIBLE|
+     HOST_COHERENT memory type: per-field buffers can be written by the CPU
+     directly instead of going through a staging copy.  Cached after the first
+     query. */
+  bool hasUnifiedMemory() {
+    /* TEMPORARY probe: YAB_VK_FORCE_STAGING=1 keeps the staging path even on a
+       unified-memory device, so the two paths can be compared byte for byte. */
+    { static int force = -1;
+      if (force < 0) { const char *e = getenv("YAB_VK_FORCE_STAGING"); force = (e != NULL && e[0] == '1'); }
+      if (force) return false; }
+    if (_unified >= 0) return _unified == 1;
+    _unified = 0;
+    const VkPhysicalDevice pd = getPhysicalDevice();
+    if (pd != VK_NULL_HANDLE) {
+      VkPhysicalDeviceProperties props;
+      vkGetPhysicalDeviceProperties(pd, &props);
+      VkPhysicalDeviceMemoryProperties mp;
+      vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+      const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+      bool have = false;
+      for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
+        if ((mp.memoryTypes[i].propertyFlags & want) == want) have = true;
+      const bool integrated = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
+                               props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);
+      _unified = (have && integrated) ? 1 : 0;
+      LOG_INFO("vulkan: unified memory %d (deviceType=%d, host-visible device-local %d)",
+               _unified, (int)props.deviceType, have ? 1 : 0);
+    }
+    return _unified == 1;
+  }
+
+  int _unified = -1;
 
   const uint32_t getVulkanGraphicsQueueFamilyIndex() {
     return _renderer->GetVulkanGraphicsQueueFamilyIndex();

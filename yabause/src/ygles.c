@@ -3875,6 +3875,12 @@ void YglRenderVDP1(void)
         _Ygl->vdp1_hasMesh = 1;
       }
 
+      /* TEMPORARY probe (YAB_VDP1PROBE=1): draws/vertices of the VDP1 pass. */
+      { static int p_ = -1; static double ad_, av_, an_;
+        if (p_ < 0) { const char *e_ = getenv("YAB_VDP1PROBE"); p_ = (e_ != NULL && e_[0] == '1'); }
+        if (p_) { ad_ += 1.0; av_ += (double)(level->prg[j].currentQuad / 2); an_ += 1.0;
+          if (((int)an_ % 60) == 0) { fprintf(stderr, "vdp1probe: fields=%.0f draws=%.1f verts=%.0f\n", an_, ad_ / an_, av_ / an_);
+            ad_ = av_ = an_ = 0.0; } } }
       if (level->prg[j].prgid >= PG_VFP1_GOURAUDSAHDING_TESS)
       {
 #if defined(__XU4__)
