@@ -206,6 +206,7 @@ VIDVulkan::VIDVulkan()
   pipleLineRBG0 = NULL;
   frameCount = 0;
   pipleLineFactory = NULL;
+  polygonMode = PERSPECTIVE_CORRECTION;
   layers.reserve(10);
 }
 
@@ -403,8 +404,19 @@ void VIDVulkan::Vdp1DrawStart(void)
 {
   if (rebuildPipelines == 1) {
     pipleLineFactory->dicardAllPielines();
+#ifdef __LIBRETRO__
+    /* The VDP1 objects built by the port share one pipeline per id, so a new
+       object would keep borrowing the pipeline built for the previous polygon
+       mode; the standalone does not share and keeps its old path. */
+    vdp1->discardPipelines();
+#endif
     vdp1->setPolygonMode(polygonMode);
     Vdp1GroundShading::polygonMode = polygonMode;
+    /* One-shot.  The flag used to stay set, so every VDP1 frame discarded the
+       pipeline sets again -- and dicardAllPielines() drops them without deleting
+       (they may still be referenced by a submission in flight), i.e. the whole
+       free list leaked once per frame. */
+    rebuildPipelines = 0;
   }
 
   vdp1->drawStart();
@@ -501,8 +513,9 @@ void VIDVulkan::Vdp2DrawStart(void)
      only the slot that is about to be recorded is reset, in Vdp2DrawEnd. */
   vkResetCommandPool(getDevice(), this->_command_pool, 0);
 #endif
+  /* reset() already drops the cache when persistence is off; with it on the cache
+     and the atlas positions survive the field (that is the whole point). */
   tm->reset();
-  tm->resetCache();
   vm->reset();
 }
 
@@ -952,9 +965,11 @@ void VIDVulkan::Vdp2DrawEnd(void)
     VkSemaphore texSem = tm->getCompleteSemaphore();
     if (texSem != VK_NULL_HANDLE)
       waitSem.push_back(texSem);
-    VkSemaphore rbgSem = rbgGenerator->getCompleteSemaphore();
-    if (rbgSem != VK_NULL_HANDLE)
-      waitSem.push_back(rbgSem);
+    for (int i = 0; i < 2; i++) {
+      VkSemaphore rbgSem = rbgGenerator->getCompleteSemaphore(i);
+      if (rbgSem != VK_NULL_HANDLE)
+        waitSem.push_back(rbgSem);
+    }
 
     VkSemaphore doneSem = yabLibretroVkSlotSemaphore((unsigned)fi);
     VkSubmitInfo submit_info{};
@@ -978,26 +993,21 @@ void VIDVulkan::Vdp2DrawEnd(void)
     waitSem.push_back(texSem);
   }
 
-  VkSemaphore rbgSem = rbgGenerator->getCompleteSemaphore();
-  if (rbgSem != VK_NULL_HANDLE) {
-    waitSem.push_back(rbgSem);
+  for (int i = 0; i < 2; i++) {
+    VkSemaphore rbgSem = rbgGenerator->getCompleteSemaphore(i);
+    if (rbgSem != VK_NULL_HANDLE) {
+      waitSem.push_back(rbgSem);
+    }
   }
 
-  /*
-    VkSemaphore fbSem = vdp1->getFrameBufferSem();
-    if (fbSem != VK_NULL_HANDLE) {
-      waitSem.push_back(fbSem);
-    }
-  */
-  VkPipelineStageFlags graphicsWaitStageMasks[] = { VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT };
-  VkSemaphore graphicsWaitSemaphores[] = { rbgGenerator->getCompleteSemaphore() };
-
   // Submit command buffer
+  vector<VkPipelineStageFlags> waitMasks(waitSem.size(),
+      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
   VkSubmitInfo submit_info{};
   submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-  submit_info.waitSemaphoreCount = waitSem.size();
-  submit_info.pWaitSemaphores = waitSem.data();
-  submit_info.pWaitDstStageMask = graphicsWaitStageMasks;
+  submit_info.waitSemaphoreCount = (uint32_t)waitSem.size();
+  submit_info.pWaitSemaphores = waitSem.empty() ? nullptr : waitSem.data();
+  submit_info.pWaitDstStageMask = waitMasks.empty() ? nullptr : waitMasks.data();
   submit_info.commandBufferCount = 1;
   submit_info.pCommandBuffers = &_command_buffers[fi];
   submit_info.signalSemaphoreCount = 1;
@@ -1592,6 +1602,45 @@ void VIDVulkan::SetSaturnResolution(int width, int height) {
 // float * colors ���_���Ƃ̐F VDP2�ł͎g��Ȃ�
 // TextureCache * c �L���b�V�����W
 // int cash_flg 1�̏ꍇ c�̃L���b�V�����W���X�V����
+/* Port of YglQuadSlot (ygles.c): full-frame content that is rewritten every field
+   (bitmaps with zoom/line scroll, the per-line raster) gets a fixed atlas position
+   instead of a new one each field, so it does not push the whole atlas into a
+   flush and take the cached tiles with it. The caller always rasters again; on a
+   hit *texture is rebuilt to point at the stored position. */
+/* One key per call site, same scheme as YglQuadSlot's (ygles.c). */
+#define SLOT_KEY_BASE 0xC0000000CADull
+#define SLOT_KEY(site) (SLOT_KEY_BASE ^ ((uint64_t)((site) + 1) << 44))
+#define SLOT_KEY_NBG0_ZOOM    SLOT_KEY(1)
+#define SLOT_KEY_NBG0_LINE    SLOT_KEY(2)
+#define SLOT_KEY_NBG0_PERLINE SLOT_KEY(3)
+#define SLOT_KEY_NBG1_ZOOM    SLOT_KEY(4)
+#define SLOT_KEY_NBG1_LINE    SLOT_KEY(5)
+#define SLOT_KEY_NBG1_PERLINE SLOT_KEY(6)
+#define SLOT_KEY_NBG2         SLOT_KEY(7)
+#define SLOT_KEY_NBG3         SLOT_KEY(8)
+
+int VIDVulkan::genSlotPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, CharTexture * texture, uint64_t key) {
+  TextureCache c;
+  unsigned int sx = 0, sy = 0;
+  const int slot = tm->slotLookup(key, (unsigned int)input->cellw, (unsigned int)input->cellh, &sx, &sy);
+  if (slot == 1) {
+    c.x = (float)sx;
+    c.y = (float)sy;
+    genPolygon(pipleLine, input, NULL, NULL, &c, 0);
+    texture->w = (int)tm->getWidth() - (int)input->cellw;
+    texture->textdata = (uint32_t *)tm->data() + (size_t)sy * tm->getWidth() + sx;
+    return 1;
+  }
+  if (slot == 0) {
+    genPolygon(pipleLine, input, texture, NULL, &c, 1);
+    tm->addSlot(key, (unsigned int)c.x, (unsigned int)c.y);
+    return 1;
+  }
+  /* persistence off: the original call, unchanged */
+  genPolygon(pipleLine, input, texture, NULL, &c, 0);
+  return 1;
+}
+
 int VIDVulkan::genPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, CharTexture * output, float * colors, TextureCache * c, int cash_flg) {
   unsigned int x, y;
   VdpPipeline *program;
@@ -2406,7 +2455,7 @@ void VIDVulkan::drawNBG0() {
         infotmp.cy = 0;
         infotmp.coordincx = 1.0;
         infotmp.coordincy = 1.0;
-        genPolygon(&pipleLineNBG0, &infotmp, &texture, NULL, &tmpc, 0);
+        genSlotPolygon(&pipleLineNBG0, &infotmp, &texture, SLOT_KEY_NBG0_ZOOM);
         drawBitmapCoordinateInc(&info, &texture);
       }
       else {
@@ -2435,7 +2484,7 @@ void VIDVulkan::drawNBG0() {
           infotmp.cy = 0;
           infotmp.coordincx = 1.0;
           infotmp.coordincy = 1.0;
-          genPolygon(&pipleLineNBG0, &infotmp, &texture, NULL, NULL, 0);
+          genSlotPolygon(&pipleLineNBG0, &infotmp, &texture, SLOT_KEY_NBG0_LINE);
           drawBitmapLineScroll(&info, &texture);
         }
         else {
@@ -2495,7 +2544,7 @@ void VIDVulkan::drawNBG0() {
         infotmp.cellh = vdp2height;
 
         infotmp.flipfunction = 0;
-        genPolygon(&pipleLineNBG0, &infotmp, &texture, NULL, &tmpc, 0);
+        genSlotPolygon(&pipleLineNBG0, &infotmp, &texture, SLOT_KEY_NBG0_PERLINE);
         drawMapPerLine(&info, &texture);
       }
       else {
@@ -2730,7 +2779,7 @@ void VIDVulkan::drawNBG1() {
       infotmp.cy = 0;
       infotmp.coordincx = 1.0;
       infotmp.coordincy = 1.0;
-      genPolygon(&pipleLineNBG1, &infotmp, &texture, NULL, &tmpc, 0);
+      genSlotPolygon(&pipleLineNBG1, &infotmp, &texture, SLOT_KEY_NBG1_ZOOM);
       drawBitmapCoordinateInc(&info, &texture);
     }
     else {
@@ -2760,7 +2809,7 @@ void VIDVulkan::drawNBG1() {
         infotmp.cy = 0;
         infotmp.coordincx = 1.0;
         infotmp.coordincy = 1.0;
-        genPolygon(&pipleLineNBG1, &infotmp, &texture, NULL, &tmpc, 0);
+        genSlotPolygon(&pipleLineNBG1, &infotmp, &texture, SLOT_KEY_NBG1_LINE);
         drawBitmapLineScroll(&info, &texture);
 
 
@@ -2822,7 +2871,7 @@ void VIDVulkan::drawNBG1() {
       infotmp.cellw = vdp2width;
       infotmp.cellh = vdp2height;
       infotmp.flipfunction = 0;
-      genPolygon(&pipleLineNBG1, &infotmp, &texture, NULL, &tmpc, 0);
+      genSlotPolygon(&pipleLineNBG1, &infotmp, &texture, SLOT_KEY_NBG1_PERLINE);
       drawMapPerLine(&info, &texture);
     }
     else {
@@ -3104,7 +3153,7 @@ void VIDVulkan::drawNBG2() {
     infotmp.cellw = vdp2width;
     infotmp.cellh = vdp2height;
     infotmp.flipfunction = 0;
-    genPolygon(&pipleLineNBG2, &infotmp, &texture, NULL, &tmpc, 0);
+    genSlotPolygon(&pipleLineNBG2, &infotmp, &texture, SLOT_KEY_NBG2);
     drawMapPerLineNbg23(&info, &texture, 2, xoffset);
   }
   else {
@@ -3267,7 +3316,7 @@ void VIDVulkan::drawNBG3() {
     infotmp.cellw = vdp2width;
     infotmp.cellh = vdp2height;
     infotmp.flipfunction = 0;
-    genPolygon(&pipleLineNBG3, &infotmp, &texture, NULL, &tmpc, 0);
+    genSlotPolygon(&pipleLineNBG3, &infotmp, &texture, SLOT_KEY_NBG3);
     drawMapPerLineNbg23(&info, &texture, 3, xoffset);
   }
   else {
@@ -3816,10 +3865,22 @@ void VIDVulkan::drawRotation(RBGDrawInfo * rbg, VdpPipeline ** pipleLine)
 
     rbg->vdp2_sync_flg = -1;
     if (rbg_use_compute_shader == 0) {
-      tm->allocate(&rbg->texture, info->cellw, info->cellh, &x, &y);
-      rbg->c.x = x;
-      rbg->c.y = y;
-      tm->addCache(cacheaddr, &rbg->c);
+      /* Rotation backgrounds are regenerated every field, so they get a fixed
+         position too (the GLES side does the same in RbgSlotAllocate). */
+      unsigned int sx = 0, sy = 0;
+      const int slot = tm->slotLookup(cacheaddr, (unsigned int)info->cellw, (unsigned int)info->cellh, &sx, &sy);
+      if (slot == 1) {
+        rbg->c.x = (float)sx;
+        rbg->c.y = (float)sy;
+        rbg->texture.w = (int)tm->getWidth() - (int)info->cellw;
+        rbg->texture.textdata = (uint32_t *)tm->data() + (size_t)sy * tm->getWidth() + sx;
+      }
+      else {
+        tm->allocate(&rbg->texture, info->cellw, info->cellh, &x, &y);
+        rbg->c.x = x;
+        rbg->c.y = y;
+        tm->addCache(cacheaddr, &rbg->c);
+      }
     }
     info->cellw = cellw;
     info->cellh = cellh;
@@ -3831,10 +3892,20 @@ void VIDVulkan::drawRotation(RBGDrawInfo * rbg, VdpPipeline ** pipleLine)
       rbg->LineColorRamAdress = (T1ReadWord(Vdp2Ram, info->LineColorBase) & 0x7FF);// +info->coloroffset;
 
       u64 cacheaddr = 0xA0000000DAD;
-      tm->allocate(&rbg->line_texture, rbg->vres, 1, &x, &y);
-      rbg->cline.x = x;
-      rbg->cline.y = y;
-      tm->addCache(cacheaddr, &rbg->cline);
+      unsigned int lx = 0, ly = 0;
+      const int lslot = tm->slotLookup(cacheaddr, (unsigned int)rbg->vres, 1, &lx, &ly);
+      if (lslot == 1) {
+        rbg->cline.x = (float)lx;
+        rbg->cline.y = (float)ly;
+        rbg->line_texture.w = (int)tm->getWidth() - (int)rbg->vres;
+        rbg->line_texture.textdata = (uint32_t *)tm->data() + (size_t)ly * tm->getWidth() + lx;
+      }
+      else {
+        tm->allocate(&rbg->line_texture, rbg->vres, 1, &x, &y);
+        rbg->cline.x = x;
+        rbg->cline.y = y;
+        tm->addCache(cacheaddr, &rbg->cline);
+      }
 
     }
     else {
@@ -5828,6 +5899,24 @@ void VIDVulkan::drawPattern(vdp2draw_struct *info, CharTexture *texture, int x, 
 
   //genQuadVertex(&tile, texture, &c, cx, cy, info->coordincx, info->coordincy,0);
 
+
+  /* Source range of this tile in VDP2 VRAM, and the character-bank mask it is
+     decoded with: both are inputs of the decode that write no VRAM, so the page
+     stamps alone cannot see them (same as the GLES path, vidogl.c). */
+  {
+    const u32 twh = info->patternpixelwh;
+    u32 tsrclen;
+    switch (info->colornumber) {
+    case 0:  tsrclen = (twh * twh) >> 1; break;
+    case 1:  tsrclen = twh * twh;        break;
+    case 2:
+    case 3:  tsrclen = twh * twh * 2;    break;
+    default: tsrclen = twh * twh * 4;    break;
+    }
+    tm->setCharBankMask((u32)(info->char_bank[0] | (info->char_bank[1] << 1) |
+                              (info->char_bank[2] << 2) | (info->char_bank[3] << 3)));
+    tm->setSource(info->charaddr, tsrclen, 0, 0, YGL_TEXSRC_VDP2);
+  }
 
   if (tm->isCached(cacheaddr, &c)) {
     genPolygon((VdpPipeline**)info->pipeline, &tile, NULL, NULL, &c, 0);

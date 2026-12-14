@@ -21,6 +21,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "VdpPipelineFactory.h"
 #include "VdpPipeline.h"
 #include "VIDVulkan.h"
+#include "../libretro/log.h"
 
 
 VdpPipelineFactory::VdpPipelineFactory() {
@@ -28,10 +29,27 @@ VdpPipelineFactory::VdpPipelineFactory() {
 }
 
 VdpPipelineFactory::~VdpPipelineFactory() {
-  for (int i = 0; i < garbageCollction.size(); i++) {
+  for (size_t i = 0; i < garbageCollction.size(); i++) {
     delete garbageCollction[i];
   }
-  dicardAllPielines();
+  garbageCollction.clear();
+
+#ifdef __LIBRETRO__
+  /* The shared entries own the real pipelines; the objects above only borrowed
+     them, so this is where they are destroyed. */
+  VkDevice device = vk_device;
+  for (auto & entry : sharedPipelines) {
+    VdpPipelineShared * s = entry.second;
+    if (s == NULL) continue;
+    if (device != VK_NULL_HANDLE) {
+      if (s->pipeline != VK_NULL_HANDLE)    vkDestroyPipeline(device, s->pipeline, nullptr);
+      if (s->layout != VK_NULL_HANDLE)      vkDestroyPipelineLayout(device, s->layout, nullptr);
+      if (s->setLayout != VK_NULL_HANDLE)   vkDestroyDescriptorSetLayout(device, s->setLayout, nullptr);
+    }
+    delete s;
+  }
+  sharedPipelines.clear();
+#endif
 }
 
 
@@ -43,6 +61,12 @@ VdpPipeline * VdpPipelineFactory::getPipeline(
 ) {
 
   VdpPipeline * current = nullptr;
+
+#ifdef __LIBRETRO__
+  if (vk_device == VK_NULL_HANDLE) {
+    vk_device = vulkan->getDevice();   /* the shared-entry destructor needs it */
+  }
+#endif
 
   current = findInGarbage(id);
   if (current != NULL) {
@@ -161,12 +185,35 @@ VdpPipeline * VdpPipelineFactory::getPipeline(
   default:
     assert(0);
     current = new VdpPipeline(vulkan, tm, vm);
+    /* The generic object comes out of its constructor labelled PG_NORMAL, but it
+       is filed under the id that was asked for.  Filing it under PG_NORMAL (what
+       the mismatched field used to do) left a NORMAL object in the pool for an
+       id nobody can request again, and handed that object to whatever asked for
+       PG_NORMAL next. */
+    current->prgid = id;
     break;
   }
 
   current->setRenderPass(this->renderPass);
+#ifdef __LIBRETRO__
+  /* One compiled pipeline per id, shared by every object that switches to it.
+     The standalone renderer keeps its original one-pipeline-per-object path:
+     this is a port-side optimisation for the low-end target, not a behaviour
+     change the desktop front ends asked for. */
+  current->setShared(getShared(id));
+#endif
   current->createGraphicsPipeline();
   return current;
+}
+
+VdpPipelineShared * VdpPipelineFactory::getShared(YglPipelineId id) {
+  auto it = sharedPipelines.find((int)id);
+  if (it != sharedPipelines.end()) {
+    return it->second;
+  }
+  VdpPipelineShared * s = new VdpPipelineShared();
+  sharedPipelines[(int)id] = s;
+  return s;
 }
 
 void VdpPipelineFactory::garbage(VdpPipeline * p) {
@@ -202,5 +249,17 @@ VdpPipeline * VdpPipelineFactory::findInGarbage(YglPipelineId id) {
 }
 
 void VdpPipelineFactory::dicardAllPielines() {
+  /* Deliberately not deleted: a discarded pipeline may still be referenced by a
+     submission that is in flight, and there is nothing here to wait on.  The ids
+     are rebuilt on demand, so what is dropped here leaks.  That is only
+     acceptable because this is now a one-shot event (a polygon-mode or
+     render-pass change), so the count below is the leak: it must stay at "0
+     object(s)" outside a real mode change.  (It used to run every VDP1 frame,
+     because the caller's flag was never cleared.) */
+  LOG_DEBUG("vkp: discard %u object(s) + %u shared",
+            (unsigned)garbageCollction.size(), (unsigned)sharedPipelines.size());
   garbageCollction.clear();
+#ifdef __LIBRETRO__
+  sharedPipelines.clear();
+#endif
 }

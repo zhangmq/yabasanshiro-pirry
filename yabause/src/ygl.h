@@ -348,6 +348,7 @@ int YglIsCached(YglTextureManager * tm, u64, YglCache *);
 void YglCacheAdd(YglTextureManager * tm, u64, YglCache *);
 void YglCacheReset(YglTextureManager * tm);
 void YglCacheSetSource(u32 srcaddr, u32 srclen, u32 srcaddr2, u32 srclen2, int unit);
+int YglRangeCleanFor(int unit, u32 srcaddr, u32 srclen, u32 gen);
 extern u32 g_vdp2_char_bank_mask;
 void YglCacheSetCharBankMask(u32 mask);
 void YglTMDirtyRect(YglTextureManager * tm, int y, int h);

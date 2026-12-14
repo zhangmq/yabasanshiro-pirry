@@ -218,7 +218,11 @@ if(YAB_LIBRETRO_VULKAN)
    # that links libvulkan also gets its globals interposed by it.
    target_compile_definitions(yab_vk_old PRIVATE
       HAVE_VULKAN=1 BUILD_USE_GLFW=1 __LIBRETRO__ _OGLES3_
-      HAVE_LIBGL=1 HAVE_STDINT_H=1 ARCH_IS_LINUX=1 VK_NO_PROTOTYPES=1)
+      HAVE_LIBGL=1 HAVE_STDINT_H=1 ARCH_IS_LINUX=1 VK_NO_PROTOTYPES=1
+      # The renderer logs through the port's log layer too (log.h).  Without this
+      # every LOG_INFO/LOG_WARN in the Vulkan sources compiled away, so its
+      # diagnostics never reached the front end.
+      LOG_ENABLED=1)
    # Every TU of this target gets volk's entry points declared up front: the
    # renderer is third-party code that includes vulkan.h wherever it likes, and
    # VK_NO_PROTOTYPES alone would leave those calls undeclared.  volk.h defines

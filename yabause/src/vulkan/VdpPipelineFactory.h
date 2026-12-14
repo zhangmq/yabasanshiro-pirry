@@ -22,10 +22,13 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "ygl.h"
 #include "VulkanScene.h"
 
+#include <map>
 #include <vector>
+using std::map;
 using std::vector;
 
 class VdpPipeline;
+struct VdpPipelineShared;
 class VIDVulkan;
 class TextureManager;
 class VertexManager;
@@ -43,7 +46,12 @@ public:
   );
 
   void setRenderPath(VkRenderPass renderPass) {
-    this->renderPass = renderPass;
+    if (this->renderPass != renderPass) {
+      /* The pipelines are created against one render pass; a different one makes
+         every shared entry unusable (see VdpPipelineShared). */
+      this->renderPass = renderPass;
+      dicardAllPielines();
+    }
   }
   void garbage(VdpPipeline * p);
 
@@ -52,7 +60,17 @@ public:
 protected:
 
   VdpPipeline * findInGarbage(YglPipelineId id);
-  vector<VdpPipeline*> garbageCollction;
 
-  VkRenderPass renderPass;
+  /* The shared pipeline for an id, created empty on first use.  getPipeline()
+     hands it to the object it is about to build, and the object either fills it
+     in (first object of the id) or borrows what is in it. */
+  VdpPipelineShared * getShared(YglPipelineId id);
+
+  vector<VdpPipeline*> garbageCollction;
+  map<int, VdpPipelineShared*> sharedPipelines;
+
+  VkRenderPass renderPass = VK_NULL_HANDLE;
+  /* Remembered so the destructor can destroy the shared pipelines without
+     holding on to the renderer. */
+  VkDevice vk_device = VK_NULL_HANDLE;
 };

@@ -136,6 +136,12 @@ public:
     proygonMode = p;
   }
 
+  /* Drop the pipeline set; the ids are rebuilt on demand.  Called when the
+     polygon mode changes, because the VDP1 objects pick their shader pair in the
+     constructor (and, with the shared pipeline per id, a new object would
+     otherwise keep borrowing the pipeline built for the old pair). */
+  void discardPipelines();
+
 protected:
 
   VIDVulkan * vulkan;

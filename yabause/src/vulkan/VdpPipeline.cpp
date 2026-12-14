@@ -23,8 +23,10 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "TextureManager.h"
 #include "VertexManager.h"
 #include "VulkanTools.h"
+#include "../libretro/log.h"
 
 #include "shaderc/shaderc.hpp"
+#include <chrono>
 using shaderc::Compiler;
 using shaderc::CompileOptions;
 using shaderc::SpvCompilationResult;
@@ -68,6 +70,7 @@ VkShaderModule ShaderManager::getOrCompileShader(const string & code, int type) 
     if (it != shaders.end())
       return it->second;
 
+    const auto compile_started = std::chrono::steady_clock::now();
     Compiler compiler;
     CompileOptions options;
     options.SetOptimizationLevel(shaderc_optimization_level_performance);
@@ -86,7 +89,10 @@ options.SetTargetEnvironment(shaderc_target_env_vulkan,
       "VdpPipeline",
       options);
 
-    LOGI("shader module #%d (stage %d, %u bytes)", ++compile_count, type, (unsigned)target.size());
+    LOGI("shader module #%d (stage %d, %u bytes, %lld ms)", ++compile_count, type,
+         (unsigned)target.size(),
+         (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now() - compile_started).count());
     LOGI("%s%d", "erros: ", (int)result.GetNumErrors());
     if (result.GetNumErrors() != 0) {
       LOGI("%s%s", "messages: ", result.GetErrorMessage().c_str());
@@ -232,19 +238,30 @@ VdpPipeline::~VdpPipeline() {
 
   VkDevice device = vulkan->getDevice();
 
+  /* Only the per-object state is destroyed here.  The descriptor set layout, the
+     pipeline layout and the pipeline belong to the factory's shared entry (see
+     VdpPipelineShared), which is what lets a whole field's worth of objects --
+     one per pipeline switch -- share one compiled pipeline. */
   if (_descriptorPool != VK_NULL_HANDLE) {
     vkDestroyDescriptorPool(device, _descriptorPool, nullptr);
     _descriptorPool = VK_NULL_HANDLE;
   }
 
-  if (_descriptorSetLayout != VK_NULL_HANDLE) {
-    vkDestroyDescriptorSetLayout(device, _descriptorSetLayout, nullptr);
-    _descriptorSetLayout = VK_NULL_HANDLE;
-  }
-
-  if (_pipelineLayout != VK_NULL_HANDLE) {
-    vkDestroyPipelineLayout(device, _pipelineLayout, nullptr);
-    _pipelineLayout = VK_NULL_HANDLE;
+  if (shared == NULL) {
+    /* Built for itself (the back pipeline and the ones outside the factory):
+       this object still owns them. */
+    if (_descriptorSetLayout != VK_NULL_HANDLE) {
+      vkDestroyDescriptorSetLayout(device, _descriptorSetLayout, nullptr);
+      _descriptorSetLayout = VK_NULL_HANDLE;
+    }
+    if (_pipelineLayout != VK_NULL_HANDLE) {
+      vkDestroyPipelineLayout(device, _pipelineLayout, nullptr);
+      _pipelineLayout = VK_NULL_HANDLE;
+    }
+    if (_graphicsPipeline != VK_NULL_HANDLE) {
+      vkDestroyPipeline(device, _graphicsPipeline, nullptr);
+      _graphicsPipeline = VK_NULL_HANDLE;
+    }
   }
 
 #if 0
@@ -259,10 +276,6 @@ VdpPipeline::~VdpPipeline() {
   }
 #endif
 
-  if (_graphicsPipeline != 0) {
-    vkDestroyPipeline(device, _graphicsPipeline, nullptr);
-    _graphicsPipeline = VK_NULL_HANDLE;
-  }
 }
 
 std::string VdpPipeline::get_shader_header() {
@@ -321,8 +334,17 @@ void VdpPipeline::createGraphicsPipeline() {
     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
     _uniformBuffer, _uniformBufferMemory);
 
-
   initDescriptorSets(bindid);
+
+  if (shared != NULL && shared->built) {
+    /* Someone already built this id for this render pass and polygon mode: take
+       its pipeline instead of compiling and creating an identical one.  Only the
+       per-object half above (uniform buffer, descriptor set) is new work. */
+    _descriptorSetLayout = shared->setLayout;
+    _pipelineLayout      = shared->layout;
+    _graphicsPipeline    = shared->pipeline;
+    return;
+  }
 
   _vertShaderModule = compileShader(vertexShaderName, shaderc_vertex_shader);
   VkPipelineShaderStageCreateInfo vertShaderStageInfo = {};
@@ -504,6 +526,15 @@ void VdpPipeline::createGraphicsPipeline() {
     throw std::runtime_error("failed to create graphics pipeline!");
   }
 
+  if (shared != NULL) {
+    /* Publish: the factory hands the same three handles to every following
+       object with this id, and destroys them when it goes away. */
+    shared->setLayout = _descriptorSetLayout;
+    shared->layout    = _pipelineLayout;
+    shared->pipeline  = _graphicsPipeline;
+    shared->built     = true;
+    LOG_DEBUG("vkp: built pipeline for id %d", (int)prgid);
+  }
 }
 
 void VdpPipeline::createInputAssembly(VkPipelineInputAssemblyStateCreateInfo & inputAssembly) {
@@ -747,7 +778,7 @@ VdpLineCol::VdpLineCol(VIDVulkan * vulkan, TextureManager * tm, VertexManager * 
 
 VdpCramLine::VdpCramLine(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm) : VdpLineBase(vulkan, tm, vm) {
   fragShaderName += R"s(
-        vec4 txcolc = texelFetch( s_color,  ivec2( ( int(txcol.g*65280.0) | int(txcol.r*255.0)) ,0 )  , 0 );
+        vec4 txcolc = texelFetch( s_color,  ivec2( ( int(round(txcol.g*65280.0)) | int(round(txcol.r*255.0)) ) ,0 )  , 0 );
         fragColor = txcolc+u_color_offset+lncol;
         fragColor.a = 1.0;
         //if( specialPriority == 2 ){ gl_FragDepth = txcol.b*255.0/10.0; }else{ gl_FragDepth = gl_FragCoord.z; }
@@ -794,9 +825,17 @@ void VdpPipeline::initDescriptorSets(const vector<int> & bindid) {
   layoutInfo.bindingCount = static_cast<uint32_t>(layoutBindings.size());
   layoutInfo.pBindings = layoutBindings.data();
 
-
-  if (vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &_descriptorSetLayout) != VK_SUCCESS) {
+  if (shared != NULL && shared->setLayout != VK_NULL_HANDLE) {
+    /* Same id, so the same bindings: reuse the layout the first object built.
+       The set itself is still per object -- it points at this object's uniform
+       buffer. */
+    _descriptorSetLayout = shared->setLayout;
+  }
+  else if (vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &_descriptorSetLayout) != VK_SUCCESS) {
     throw std::runtime_error("failed to create descriptor set layout!");
+  }
+  else if (shared != NULL) {
+    shared->setLayout = _descriptorSetLayout;
   }
 
   vector<VkDescriptorPoolSize> poolSizes;
@@ -981,7 +1020,7 @@ VdpPipelineSpecialPriorityColorOffset::VdpPipelineSpecialPriorityColorOffset(VID
     checkWindow();
         vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
         if(txindex.a == 0.0) { discard; }
-        vec4 txcol = texelFetch( s_color,  ivec2( ( int(txindex.g*65280.0) | int(txindex.r*255.0)) ,0 )  , 0 );
+        vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
         vec4 color_offset = texelFetch( s_linetexture, ivec2( int(v_texcoord.q), 0), 0 );
         fragColor.r = txcol.r + (color_offset.r-0.5)*2.0;
         fragColor.g = txcol.g + (color_offset.g-0.5)*2.0;
@@ -1078,7 +1117,7 @@ VdpPipelineCram::VdpPipelineCram(
     checkWindow();
         vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
         if(txindex.a == 0.0) { discard; }
-        vec4 txcol = texelFetch( s_color,  ivec2( ( int(txindex.g*65280.0) | int(txindex.r*255.0)) ,0 )  , 0 );
+        vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
         fragColor = txcol + u_color_offset;
         fragColor.a = txindex.a;
         if( specialPriority == 2 ){ gl_FragDepth = txindex.b*255.0/10.0; }else{ gl_FragDepth = gl_FragCoord.z; }
@@ -1116,7 +1155,7 @@ VdpPipelinePreLineAlphaCram::VdpPipelinePreLineAlphaCram(
     checkWindow();
         vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
         if(txindex.a == 0.0) { discard; }
-        vec4 txcol = texelFetch( s_color,  ivec2( ( int(txindex.g*65280.0) | int(txindex.r*255.0)) ,0 )  , 0 );
+        vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
         ivec2 addr;
         addr.x = int(u_th * v_texcoord.y);
         addr.y = 0;
@@ -1172,7 +1211,7 @@ VdpPipelineCramSpecialPriority::VdpPipelineCramSpecialPriority(
     checkWindow();
     vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
     if(txindex.a == 0.0) { discard; }
-    vec4 txcol = texelFetch( s_color,  ivec2( ( int(txindex.g*65280.0) | int(txindex.r*255.0)) ,0 )  , 0 );
+    vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
     fragColor = clamp(txcol+u_color_offset,vec4(0.0),vec4(1.0));
     fragColor.a = txindex.a;
     gl_FragDepth = (txindex.b*255.0/10.0) ;
@@ -1206,7 +1245,7 @@ VdpPipelineCramAdd::VdpPipelineCramAdd(
     checkWindow();
         vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
         if(txindex.a == 0.0) { discard; }
-        vec4 txcol = texelFetch( s_color,  ivec2( ( int(txindex.g*65280.0) | int(txindex.r*255.0)) ,0 )  , 0 );
+        vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
         fragColor = txcol + u_color_offset;
         if( txindex.a > 0.5) { fragColor.a = 1.0;} else {fragColor.a = 0.0;};
     }
@@ -1831,7 +1870,7 @@ VDP1Shadow::VDP1Shadow(VIDVulkan * vulkan, TextureManager * tm, VertexManager * 
       vec4 spriteColor = texture(u_sprite,addr);
       if( spriteColor.a == 0.0 ){ discard; }
       vec4 fboColor = texture(u_fbo,faddr);
-      int additional = int(fboColor.a * 255.0);
+      int additional = int(round(fboColor.a * 255.0));
       if( ((additional & 0xC0)==0x80) ) {
         fragColor = vec4(fboColor.r*0.5,fboColor.g*0.5,fboColor.b*0.5,fboColor.a);
       }else{
@@ -1884,7 +1923,7 @@ VDP1GlowShadingAndHalfTransOperation::VDP1GlowShadingAndHalfTransOperation(VIDVu
       vec4 spriteColor = texture(u_sprite,addr);
       if( spriteColor.a == 0.0 ) discard;
       vec4 fboColor    = texture(u_fbo,faddr);
-      int additional = int(fboColor.a * 255.0);
+      int additional = int(round(fboColor.a * 255.0));
       spriteColor += vec4(v_vtxcolor.r,v_vtxcolor.g,v_vtxcolor.b,0.0);
       if( (additional & 0x40) == 0 )
       {
@@ -1955,14 +1994,14 @@ VdpRbgCramLinePipeline::VdpRbgCramLinePipeline(VIDVulkan * vulkan, TextureManage
     "   } \n"
     "  vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );         \n"
     "  if(txindex.a > 0.0) {\n"
-    "    highp int highg = int(txindex.g*255.0);"
-    "    vec4 txcol = texelFetch( s_color, ivec2( ((highg&0x7F)<<8) | int(txindex.r*255.0) , 0 ) , 0 );\n"
+    "    highp int highg = int(round(txindex.g*255.0));"
+    "    vec4 txcol = texelFetch( s_color, ivec2( ((highg&0x7F)<<8) | int(round(txindex.r*255.0)) , 0 ) , 0 );\n"
     "    txcol.a = txindex.a; \n"
     "    if( (highg & 0x80)  != 0) {\n"
-    "      int coef = int(txindex.b*255.0);\n"
+    "      int coef = int(round(txindex.b*255.0));\n"
     "      vec4 linecol;\n"
     "      vec4 lineindex = texelFetch( s_line_texture,  ivec2( int(v_texcoord.z),int(v_texcoord.w))  ,0 );\n"
-    "      int lineparam = ((int(lineindex.g*255.0) & 0x7F)<<8) | int(lineindex.r*255.0); \n"
+    "      int lineparam = ((int(round(lineindex.g*255.0)) & 0x7F)<<8) | int(round(lineindex.r*255.0)); \n"
     "      if( (coef & 0x80) != 0 ){\n"
     "        int caddr = (lineparam&0x780) | (coef&0x7F);\n "
     "        linecol = texelFetch( s_color, ivec2( caddr,0  ) , 0 );\n"
