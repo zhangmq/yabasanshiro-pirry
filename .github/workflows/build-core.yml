@@ -9,6 +9,12 @@ on:
       - 'build-libretro.sh'
       - '.github/workflows/build-core.yml'
 
+env:
+  # Ubuntu 22.04 has no shaderc package.  The Vulkan jobs take the headers and
+  # the combined static library from this pinned Vulkan SDK instead; the build
+  # compiles the prebuilt shader table with them.
+  VULKAN_SDK_VERSION: 1.4.363.1
+
 jobs:
   aarch64:
     name: libretro core (aarch64)
@@ -24,7 +30,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
-            libshaderc-dev \
             libgles2-mesa-dev libegl-dev
 
       - name: Prepare H700_DEPS (headers + GL stubs)
@@ -88,9 +93,23 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
-            libshaderc-dev \
             libgles2-mesa-dev libegl-dev \
             libvulkan-dev libglm-dev
+
+      - name: Install the host shaderc
+        run: |
+          set -eu
+          ver="$VULKAN_SDK_VERSION"
+          curl -fsSL -o "$RUNNER_TEMP/vulkan-sdk.tar.xz" \
+            "https://sdk.lunarg.com/sdk/download/$ver/linux/vulkansdk-linux-x86_64-$ver.tar.xz"
+          mkdir -p "$RUNNER_TEMP/vulkan-sdk"
+          tar -xJf "$RUNNER_TEMP/vulkan-sdk.tar.xz" -C "$RUNNER_TEMP/vulkan-sdk" \
+            --strip-components=1 \
+            "$ver/x86_64/include/shaderc" \
+            "$ver/x86_64/lib/libshaderc_combined.a"
+          sudo cp -r "$RUNNER_TEMP/vulkan-sdk/x86_64/include/shaderc" /usr/include/
+          sudo cp "$RUNNER_TEMP/vulkan-sdk/x86_64/lib/libshaderc_combined.a" /usr/lib/x86_64-linux-gnu/
+          rm -f "$RUNNER_TEMP/vulkan-sdk.tar.xz"
 
       - name: Prepare H700_DEPS (headers + GL stubs)
         run: |
@@ -159,8 +178,23 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc g++ cmake make pkg-config \
-            libshaderc-dev libvulkan-dev libglm-dev \
+            libvulkan-dev libglm-dev \
             libgles2-mesa-dev libegl-dev
+
+      - name: Install the host shaderc
+        run: |
+          set -eu
+          ver="$VULKAN_SDK_VERSION"
+          curl -fsSL -o "$RUNNER_TEMP/vulkan-sdk.tar.xz" \
+            "https://sdk.lunarg.com/sdk/download/$ver/linux/vulkansdk-linux-x86_64-$ver.tar.xz"
+          mkdir -p "$RUNNER_TEMP/vulkan-sdk"
+          tar -xJf "$RUNNER_TEMP/vulkan-sdk.tar.xz" -C "$RUNNER_TEMP/vulkan-sdk" \
+            --strip-components=1 \
+            "$ver/x86_64/include/shaderc" \
+            "$ver/x86_64/lib/libshaderc_combined.a"
+          sudo cp -r "$RUNNER_TEMP/vulkan-sdk/x86_64/include/shaderc" /usr/include/
+          sudo cp "$RUNNER_TEMP/vulkan-sdk/x86_64/lib/libshaderc_combined.a" /usr/lib/x86_64-linux-gnu/
+          rm -f "$RUNNER_TEMP/vulkan-sdk.tar.xz"
 
       - name: Build
         # Desktop GL (the host front end's GL driver) and Vulkan in one core:
@@ -189,7 +223,7 @@ jobs:
           if-no-files-found: error
 
   android:
-    name: libretro core (Android arm64-v8a, GL + Vulkan)
+    name: libretro core (Android aarch64, GL + Vulkan)
     runs-on: ubuntu-22.04
     env:
       YAB_DEPS_CACHE: ${{ github.workspace }}/deps
@@ -201,7 +235,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc g++ cmake make pkg-config unzip \
-            libshaderc-dev libglm-dev libvulkan-dev
+            libglm-dev libvulkan-dev
 
       - name: Install the Android NDK
         run: |
@@ -220,6 +254,21 @@ jobs:
           mkdir -p "$RUNNER_TEMP/vk-headers"
           cp -r /usr/include/glm "$RUNNER_TEMP/vk-headers/"
 
+      - name: Install the host shaderc
+        run: |
+          set -eu
+          ver="$VULKAN_SDK_VERSION"
+          curl -fsSL -o "$RUNNER_TEMP/vulkan-sdk.tar.xz" \
+            "https://sdk.lunarg.com/sdk/download/$ver/linux/vulkansdk-linux-x86_64-$ver.tar.xz"
+          mkdir -p "$RUNNER_TEMP/vulkan-sdk"
+          tar -xJf "$RUNNER_TEMP/vulkan-sdk.tar.xz" -C "$RUNNER_TEMP/vulkan-sdk" \
+            --strip-components=1 \
+            "$ver/x86_64/include/shaderc" \
+            "$ver/x86_64/lib/libshaderc_combined.a"
+          sudo cp -r "$RUNNER_TEMP/vulkan-sdk/x86_64/include/shaderc" /usr/include/
+          sudo cp "$RUNNER_TEMP/vulkan-sdk/x86_64/lib/libshaderc_combined.a" /usr/lib/x86_64-linux-gnu/
+          rm -f "$RUNNER_TEMP/vulkan-sdk.tar.xz"
+
       - name: Build
         run: |
           ./build-libretro.sh --build build-android \
@@ -237,12 +286,12 @@ jobs:
       - name: Stage the artifact
         run: |
           set -eu
-          DIST="dist/yabasanshiro_libretro-android-arm64"
+          DIST="dist/yabasanshiro_libretro-android-aarch64"
           mkdir -p "$DIST"
           cp build-android/yabasanshiro_libretro.so "$DIST/"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: yabasanshiro_libretro-android-arm64
-          path: dist/yabasanshiro_libretro-android-arm64/
+          name: yabasanshiro_libretro-android-aarch64
+          path: dist/yabasanshiro_libretro-android-aarch64/
           if-no-files-found: error
