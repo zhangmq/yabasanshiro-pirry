@@ -253,11 +253,30 @@ extern "C" u8 FASTCALL Vdp1FrameBufferReadByte(u32 addr) {
 
 //////////////////////////////////////////////////////////////////////////////
 
+#ifdef __LIBRETRO__
+/* Counted by the 3D probe: it is the only emulation-side path that used to
+   submit GPU work (Vdp1ReadFrameBuffer) from the SH-2 thread. */
+unsigned Vdp1FrameBufferReads = 0;
+#endif
+
 extern "C" u16 FASTCALL Vdp1FrameBufferReadWord(u32 addr) {
    addr &= 0x3FFFF;
    if (VIDCore->Vdp1ReadFrameBuffer ){
      u16 val;
+#ifdef __LIBRETRO__
+     /* The SH-2 thread reads the CPU copy.  Going through the video interface
+        here would make the Vulkan core blit the colour attachment to a readback
+        image, submit it and wait on a fence for every read, stalling the
+        emulation thread; the GL core's off-thread path reads this same CPU copy
+        and never touches GL.  The render thread still goes through the
+        interface below. */
+     if (!YabIsRenderThread()) {
+       Vdp1FrameBufferReads++;
+       return T1ReadWord(Vdp1FrameBuffer[Vdp1External.current_frame], addr);
+     }
+#else
      if (!YabIsRenderThread()) { VIDCore->Vdp1ReadFrameBuffer(1, addr, &val); return val; }
+#endif
      VdpLockVram();
      VIDCore->Vdp1ReadFrameBuffer(1, addr, &val);
      VdpUnLockVram();
@@ -272,7 +291,14 @@ extern "C" u32 FASTCALL Vdp1FrameBufferReadLong(u32 addr) {
    addr &= 0x3FFFF;
    if (VIDCore->Vdp1ReadFrameBuffer ){
      u32 val;
+#ifdef __LIBRETRO__
+     if (!YabIsRenderThread()) {
+       Vdp1FrameBufferReads++;
+       return T1ReadLong(Vdp1FrameBuffer[Vdp1External.current_frame], addr);
+     }
+#else
      if (!YabIsRenderThread()) { VIDCore->Vdp1ReadFrameBuffer(2, addr, &val); return val; }
+#endif
      VdpLockVram();
      VIDCore->Vdp1ReadFrameBuffer(2, addr, &val);
      VdpUnLockVram();

@@ -219,9 +219,12 @@ void WindowRenderer::changeResolution(int width, int height) {
   this->vdp2width = width;
   this->vdp2height = height;
 
-  vkQueueWaitIdle(vulkan->getVulkanQueue());
-
   VkDevice device = vulkan->getDevice();
+#ifndef __LIBRETRO__
+  /* Same as Vdp1Renderer::changeResolution(): the libretro caller has idled the
+     device already; the standalone path has not. */
+  vkQueueWaitIdle(vulkan->getVulkanQueue());
+#endif
 
   vkDestroySampler(device, offscreenPass.sampler, nullptr);
   vkDestroyImage(device, offscreenPass.color.image, nullptr);
