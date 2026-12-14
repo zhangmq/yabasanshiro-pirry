@@ -129,6 +129,22 @@ static inline void pl_note_mode(const vdp2draw_struct *i) {
   g_pl_mode[4] = i->specialprimode;
   g_pl_mode[5] = i->islinescroll;
 }
+/* TEMPORARY probe (YAB_VK_MID_CMP=1): the word run and the middle rung are run
+   over the same input and their outputs compared, line by line and, once a
+   second, over every flip/start column/run length.  Comparing two runs through
+   a dumped image needs a field number both runs reach in the same emulated
+   state, and that is not reproducible here; this is. */
+static unsigned g_cmp_pairs, g_cmp_bad, g_cmp_logged;
+static unsigned g_cmp_sweeps;
+static int g_cmp_sweep_go;
+static inline int pl_cmp_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("YAB_VK_MID_CMP");
+    on = (e != NULL && e[0] == '1');
+  }
+  return on;
+}
 struct VkSplitScope {
   int i;
   double t0;
@@ -715,6 +731,19 @@ void VIDVulkan::Vdp2DrawEnd(void)
   const int skip_shadow = yab_probe_flag("skipshadow");
   const int skip_layers = yab_probe_flag("skiplayers");
   const int skip_one_layer = yab_probe_int("skipL", -1);
+
+  /* TEMPORARY probe (YAB_VK_MID_CMP=1): report the last 60 fields of run
+     comparisons and arm the next sweep. */
+  if (pl_cmp_on()) {
+    static unsigned cmp_fields;
+    if (++cmp_fields % 60 == 0) {
+      LOG_INFO("vkcmp: pairs=%u mismatches=%u sweeps=%u (last 60 fields)",
+               g_cmp_pairs, g_cmp_bad, g_cmp_sweeps);
+      g_cmp_pairs = g_cmp_bad = 0;
+      g_cmp_sweeps = 0;
+      g_cmp_sweep_go = 1;
+    }
+  }
 
   /* Fill the per-line buffer before the upload command buffer below: its
      flush() uploads what prepareFrame() wrote, and the render pass must not
@@ -5802,6 +5831,74 @@ void VIDVulkan::drawBitmapCoordinateInc(vdp2draw_struct *info, CharTexture *text
   }
 }
 
+/* The pixel's position inside the character pattern: the cell selection and the
+   flips, exactly as the generic per-pixel map rasteriser applies them.  Both
+   per-pixel loops use it, and the probe that compares the run rungs against the
+   per-pixel path needs the same rule in one place. */
+static inline void VkPlPixelXY(const vdp2draw_struct *info, int charx, int chary, int *px, int *py)
+{
+  int x = charx;
+  int y = chary;
+
+  if (info->patternwh == 1)
+  {
+    x &= 8 - 1;
+    y &= 8 - 1;
+
+    // vertical flip
+    if (info->flipfunction & 0x2)
+      y = 8 - 1 - y;
+
+    // horizontal flip
+    if (info->flipfunction & 0x1)
+      x = 8 - 1 - x;
+  }
+  else
+  {
+    if (info->flipfunction)
+    {
+      y &= 16 - 1;
+      if (info->flipfunction & 0x2)
+      {
+        if (!(y & 8))
+          y = 8 - 1 - y + 16;
+        else
+          y = 16 - 1 - y;
+      }
+      else if (y & 8)
+        y += 8;
+
+      if (info->flipfunction & 0x1)
+      {
+        if (!(x & 8))
+          y += 8;
+
+        x &= 8 - 1;
+        x = 8 - 1 - x;
+      }
+      else if (x & 8)
+      {
+        y += 8;
+        x &= 8 - 1;
+      }
+      else
+        x &= 8 - 1;
+    }
+    else
+    {
+      y &= 16 - 1;
+      if (y & 8)
+        y += 8;
+      if (x & 8)
+        y += 8;
+      x &= 8 - 1;
+    }
+  }
+
+  *px = x;
+  *py = y;
+}
+
 void VIDVulkan::drawMapPerLineNbg23(vdp2draw_struct *info, CharTexture *texture, int id, int xoffset) {
 
   int sx; //, sy;
@@ -5909,63 +6006,8 @@ void VIDVulkan::drawMapPerLineNbg23(vdp2draw_struct *info, CharTexture *texture,
         prepagey = pagey;
       }
 
-      int x = charx;
-      int y = chary;
-
-      if (info->patternwh == 1)
-      {
-        x &= 8 - 1;
-        y &= 8 - 1;
-
-        // vertical flip
-        if (info->flipfunction & 0x2)
-          y = 8 - 1 - y;
-
-        // horizontal flip	
-        if (info->flipfunction & 0x1)
-          x = 8 - 1 - x;
-      }
-      else
-      {
-        if (info->flipfunction)
-        {
-          y &= 16 - 1;
-          if (info->flipfunction & 0x2)
-          {
-            if (!(y & 8))
-              y = 8 - 1 - y + 16;
-            else
-              y = 16 - 1 - y;
-          }
-          else if (y & 8)
-            y += 8;
-
-          if (info->flipfunction & 0x1)
-          {
-            if (!(x & 8))
-              y += 8;
-
-            x &= 8 - 1;
-            x = 8 - 1 - x;
-          }
-          else if (x & 8)
-          {
-            y += 8;
-            x &= 8 - 1;
-          }
-          else
-            x &= 8 - 1;
-        }
-        else
-        {
-          y &= 16 - 1;
-          if (y & 8)
-            y += 8;
-          if (x & 8)
-            y += 8;
-          x &= 8 - 1;
-        }
-      }
+      int x, y;
+      VkPlPixelXY(info, charx, chary, &x, &y);
       *texture->textdata++ = Vdp2RotationFetchPixel(info, x, y, info->cellw);
     }
     texture->textdata += texture->w;
@@ -6277,6 +6319,79 @@ static inline u32 *VkPlMidRun(const vdp2draw_struct *info, int charx0, int chary
   return out;
 }
 
+/* TEMPORARY probe (YAB_VK_MID_CMP=1): two runs' outputs, pixel by pixel. */
+static void vk_pl_cmp_pairs(const u32 *a, const u32 *b, int n, const char *tag,
+                            int ff, int x0, int y0)
+{
+  g_cmp_pairs++;
+  for (int k = 0; k < n; k++) {
+    if (a[k] == b[k]) continue;
+    g_cmp_bad++;
+    if (g_cmp_logged < 12) {
+      g_cmp_logged++;
+      LOG_INFO("vkcmp: MISMATCH %s flip=%d x0=%d y0=%d k=%d/%d a=%08x b=%08x",
+               tag, ff, x0, y0, k, n, a[k], b[k]);
+    }
+    return;
+  }
+}
+
+/* TEMPORARY probe (YAB_VK_MID_CMP=1): the middle rung against the word run on
+   8-wide cells, and against the per-pixel path on 2x2-cell characters, over
+   every flip, every start column and every run length, on the layer state the
+   game is using at that moment.  Real content here never takes the 2x2 branch,
+   so that half sweeps the same character data with the 2x2 cell rule. */
+static void vk_pl_cmp_sweep(const vdp2draw_struct *base)
+{
+  vdp2draw_struct alt = *base;
+  u32 a[16], b[16];
+  static int fault = -1;
+  if (fault < 0) {
+    const char *e = getenv("YAB_VK_MID_FAULT");
+    fault = (e != NULL && e[0] == '1');
+  }
+  int inject = fault ? 2 : 0;   /* one deliberately wrong pixel per half: the probe must see it */
+
+  g_cmp_sweeps++;
+  alt.charaddr &= ~7u;                                  /* the word run needs 8-aligned data */
+  alt.specialprimode = 0;
+
+  for (int cn = 0; cn < 2; cn++) {
+    alt.colornumber = cn;                     /* 4bpp and 8bpp take different reads */
+
+    alt.patternwh = 1;
+    alt.cellw = 8;
+    for (int ff = 0; ff < 4; ff++) {
+      alt.flipfunction = ff;
+      for (int x0 = 0; x0 < 8; x0++)
+        for (int n = 1; n <= 8 - x0; n++) {
+          VkPlWordRun(&alt, x0, 0, n, a);
+          VkPlMidRun(&alt, x0, 0, n, b);
+          if (inject) { b[0] ^= 1u; inject--; }
+          vk_pl_cmp_pairs(a, b, n, "8x8", ff, x0, 0);
+        }
+    }
+
+    alt.patternwh = 2;
+    alt.cellw = 16;
+    for (int ff = 0; ff < 4; ff++) {
+      alt.flipfunction = ff;
+      for (int y0 = 0; y0 < 16; y0++)
+        for (int x0 = 0; x0 < 16; x0++)
+          for (int n = 1; n <= 16 - x0; n++) {
+            VkPlMidRun(&alt, x0, y0, n, a);
+            for (int k = 0; k < n; k++) {
+              int px, py;
+              VkPlPixelXY(&alt, x0 + k, y0, &px, &py);
+              b[k] = Vdp2RotationFetchPixel(&alt, px, py, alt.cellw);
+            }
+            if (inject) { b[0] ^= 1u; inject--; }
+            vk_pl_cmp_pairs(a, b, n, "16x16", ff, x0, y0);
+          }
+    }
+  }
+}
+
 void VIDVulkan::drawMapPerLine(vdp2draw_struct *info, CharTexture *texture) {
   VkSplitScope vk_split_scope_(1);
 
@@ -6450,6 +6565,20 @@ void VIDVulkan::drawMapPerLine(vdp2draw_struct *info, CharTexture *texture) {
         } else {
           texture->textdata = VkPlMidRun(info, charx0, chary, run_len, texture->textdata);
         }
+        if (pl_cmp_on() && run_len <= 16) {
+          /* TEMPORARY probe (YAB_VK_MID_CMP=1): the other rung over the same
+             input.  A natural middle-rung line (2x2 cells) has no word run to
+             compare against; the sweep covers that case. */
+          if (g_cmp_sweep_go) { g_cmp_sweep_go = 0; vk_pl_cmp_sweep(info); }
+          u32 alt[16];
+          const u32 *made = texture->textdata - run_len;
+          int alt_ok = 0;
+          if (pl_word) { VkPlMidRun(info, charx0, chary, run_len, alt); alt_ok = 1; }
+          else if (VkPlWordCase(info)) { VkPlWordRun(info, charx0, chary, run_len, alt); alt_ok = 1; }
+          if (alt_ok)
+            vk_pl_cmp_pairs(made, alt, run_len, pl_word ? "run/word" : "run/mid",
+                            info->flipfunction, charx0, chary);
+        }
         j += run_len;
         hx += run_len;
       }
@@ -6491,64 +6620,8 @@ void VIDVulkan::drawMapPerLine(vdp2draw_struct *info, CharTexture *texture) {
           prepagey = pagey;
         }
 
-        int x = charx;
-        int y = chary;
-
-        if (info->patternwh == 1)
-        {
-          x &= 8 - 1;
-          y &= 8 - 1;
-
-          // vertical flip
-          if (info->flipfunction & 0x2)
-            y = 8 - 1 - y;
-
-          // horizontal flip	
-          if (info->flipfunction & 0x1)
-            x = 8 - 1 - x;
-        }
-        else
-        {
-          if (info->flipfunction)
-          {
-            y &= 16 - 1;
-            if (info->flipfunction & 0x2)
-            {
-              if (!(y & 8))
-                y = 8 - 1 - y + 16;
-              else
-                y = 16 - 1 - y;
-            }
-            else if (y & 8)
-              y += 8;
-
-            if (info->flipfunction & 0x1)
-            {
-              if (!(x & 8))
-                y += 8;
-
-              x &= 8 - 1;
-              x = 8 - 1 - x;
-            }
-            else if (x & 8)
-            {
-              y += 8;
-              x &= 8 - 1;
-            }
-            else
-              x &= 8 - 1;
-          }
-          else
-          {
-            y &= 16 - 1;
-            if (y & 8)
-              y += 8;
-            if (x & 8)
-              y += 8;
-            x &= 8 - 1;
-          }
-        }
-
+        int x, y;
+        VkPlPixelXY(info, charx, chary, &x, &y);
         *texture->textdata++ = Vdp2RotationFetchPixel(info, x, y, info->cellw);
         if (gp_probe_on()) g_pl_pixel_px++;
 
