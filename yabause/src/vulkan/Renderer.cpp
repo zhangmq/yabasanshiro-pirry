@@ -42,6 +42,8 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include <sstream>
 
 #include "VulkanTools.h"
+#include "../libretro/log.h"
+#include "../libretro/log.h"
 
 #ifdef __LIBRETRO__
 /* The front end creates the instance and the device (retro_hw_render_interface
@@ -54,6 +56,113 @@ extern "C" VkDevice yabLibretroVkDeviceHandle(void);
 extern "C" VkQueue yabLibretroVkQueueHandle(void);
 extern "C" uint32_t yabLibretroVkQueueIndex(void);
 #endif
+
+
+/* ---- the driver pipeline cache ----------------------------------------- */
+
+static VkPipelineCache g_pipeline_cache = VK_NULL_HANDLE;
+static char            g_cache_path[512];
+static const char *  (*g_cache_path_provider)(void);
+
+/* The path is asked for at the first pipeline creation, not at attach time: the
+   front end's save directory is resolved during content load, which happens
+   after the renderer object exists but before the first pipeline. */
+void yabVkPipelineCacheSetPathProvider(const char *(*provider)(void))
+{
+  g_cache_path_provider = provider;
+}
+
+/* Create the cache from the blob the last launch left, if there is one.  The
+   blob is opaque: a stale or foreign one is accepted and ignored entry by
+   entry, so the only cost of a bad file is the read. */
+VkPipelineCache yabVkPipelineCacheFor(VkDevice device)
+{
+  void *data = NULL;
+  size_t size = 0;
+  VkPipelineCacheCreateInfo info;
+
+  if (g_pipeline_cache != VK_NULL_HANDLE)
+    return g_pipeline_cache;
+  if (g_cache_path_provider != NULL) {
+    const char *path = g_cache_path_provider();
+    if (path != NULL)
+      snprintf(g_cache_path, sizeof(g_cache_path), "%s", path);
+  }
+  if (g_cache_path[0] != '\0') {
+    FILE *f = fopen(g_cache_path, "rb");
+    if (f != NULL) {
+      size_t got;
+      fseek(f, 0, SEEK_END);
+      size = (size_t)ftell(f);
+      fseek(f, 0, SEEK_SET);
+      if (size > 0 && size < (16u << 20)) {
+        data = malloc(size);
+        if (data != NULL) {
+          got = fread(data, 1, size, f);
+          if (got != size) {
+            free(data);
+            data = NULL;
+            size = 0;
+          }
+        }
+      } else {
+        size = 0;
+      }
+      fclose(f);
+    }
+  }
+
+  memset(&info, 0, sizeof(info));
+  info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+  info.initialDataSize = size;
+  info.pInitialData = data;
+  if (vkCreatePipelineCache(device, &info, NULL, &g_pipeline_cache) != VK_SUCCESS) {
+    info.initialDataSize = 0;
+    info.pInitialData = NULL;
+    if (vkCreatePipelineCache(device, &info, NULL, &g_pipeline_cache) != VK_SUCCESS)
+      g_pipeline_cache = VK_NULL_HANDLE;
+  }
+  LOG_INFO("vkr: pipeline cache %s (%u bytes)", data != NULL ? "loaded" : "empty",
+           (unsigned)size);
+  free(data);
+  return g_pipeline_cache;
+}
+
+/* Write the cache back.  Written beside the target and renamed, so a crash
+   mid-write cannot leave a half blob behind. */
+void yabVkPipelineCacheSave(VkDevice device)
+{
+  char tmp[sizeof(g_cache_path) + 8];
+  size_t size = 0;
+  VkResult res;
+
+  if (device == VK_NULL_HANDLE || g_pipeline_cache == VK_NULL_HANDLE || g_cache_path[0] == '\0')
+    return;
+  if (vkGetPipelineCacheData(device, g_pipeline_cache, &size, NULL) != VK_SUCCESS || size == 0)
+    return;
+  {
+    std::vector<char> blob(size);
+    size_t got = size;
+    FILE *f;
+    res = vkGetPipelineCacheData(device, g_pipeline_cache, &got, blob.data());
+    if (res != VK_SUCCESS && res != VK_INCOMPLETE)
+      return;
+    snprintf(tmp, sizeof(tmp), "%s.new", g_cache_path);
+    f = fopen(tmp, "wb");
+    if (f == NULL)
+      return;
+    if (fwrite(blob.data(), 1, got, f) != got) {
+      fclose(f);
+      remove(tmp);
+      return;
+    }
+    fclose(f);
+    if (rename(tmp, g_cache_path) != 0)
+      remove(tmp);
+    else
+      LOG_INFO("vkr: pipeline cache saved (%u bytes)", (unsigned)got);
+  }
+}
 
 Renderer::Renderer()
 {

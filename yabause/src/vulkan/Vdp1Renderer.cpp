@@ -28,6 +28,9 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "VertexManager.h"
 #include "VdpPipelineFactory.h"
 #include "VdpPipeline.h"
+#include "Renderer.h"
+#include "../yab_probe.h"
+
 #include "VkShaderTexts.h"
 #include "VkShaderAot.h"
 #include "VkGpuProf.h"
@@ -2750,7 +2753,14 @@ void Vdp1Renderer::genClearPipeline() {
   pipelineInfo.basePipelineIndex = -1; // Optional
 
   VkPipeline graphicsPipeline;;
-  if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &_graphicsPipeline) != VK_SUCCESS) {
+  {
+    const double t0_ = VkGpuProf::nowMs();
+    const VkResult pr_ = vkCreateGraphicsPipelines(device, yabVkPipelineCacheFor(device), 1, &pipelineInfo, nullptr, &_graphicsPipeline);
+    yab_pipe_ms += VkGpuProf::nowMs() - t0_;
+    yab_pipe_n++;
+    (void)pr_;
+  }
+  if (_graphicsPipeline == VK_NULL_HANDLE) {
     throw std::runtime_error("failed to create graphics pipeline!");
   }
 

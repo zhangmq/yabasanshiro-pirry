@@ -39,6 +39,11 @@ VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 
 #include "libretro_vulkan.h"
 #include "../libretro/log.h"
+#include "../yab_probe.h"
+
+/* libretro.c: "<save directory>/yabasanshiro.vkpipe", or NULL when the front
+   end gave no save directory. */
+extern "C" const char * yabLibretroVkCachePath(void);
 
 namespace {
 
@@ -54,10 +59,8 @@ struct Slot {
    VkImageView    depth_view;
    VkImage        depth;
    VkDeviceMemory depth_memory;
-   VkFramebuffer  framebuffer;
-   /* Same attachments, pass without the depth store: used on the fields that no
-      effect layer splits. */
-   VkFramebuffer  framebuffer_nods;
+   /* One per variant of the window's pass. */
+   VkFramebuffer  framebuffer[5];
 };
 
 Slot g_slot[8];
@@ -85,10 +88,47 @@ VkFormat color_format(void)
    return VK_FORMAT_B8G8R8A8_UNORM;
 }
 
+bool format_has_stencil(VkFormat format)
+{
+   return format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+          format == VK_FORMAT_D24_UNORM_S8_UINT ||
+          format == VK_FORMAT_D16_UNORM_S8_UINT;
+}
+
+/* TEMPORARY probe (depthfmt=d16|d32|d24s8): the window's depth attachment
+   format, so its cost can be measured without a build per format.  The default
+   is what this port has always used. */
+VkFormat probe_depth_format(void)
+{
+   const char *v = yab_probe_value("depthfmt");
+   if (v != NULL) {
+      if (strcmp(v, "d16") == 0)
+         return VK_FORMAT_D16_UNORM;
+      if (strcmp(v, "d32") == 0)
+         return VK_FORMAT_D32_SFLOAT;
+      if (strcmp(v, "d24s8") == 0)
+         return VK_FORMAT_D24_UNORM_S8_UINT;
+   }
+   return VK_FORMAT_D32_SFLOAT_S8_UINT;
+}
+
+const char *depth_format_name(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_D32_SFLOAT_S8_UINT: return "D32S8";
+   case VK_FORMAT_D24_UNORM_S8_UINT:  return "D24S8";
+   case VK_FORMAT_D32_SFLOAT:         return "D32";
+   case VK_FORMAT_D16_UNORM:          return "D16";
+   default:                           return "?";
+   }
+}
+
 /* The render pass every slot's framebuffer is built from.  It is created once
    and kept: the renderer builds its pipelines against it during init, and a new
    pass object would make those pipelines incompatible. */
-VkRenderPass make_window_pass(VkFormat depth_format, bool store_depth)
+VkRenderPass make_window_pass(VkFormat depth_format, VkAttachmentLoadOp color_load,
+                              VkAttachmentLoadOp depth_load,
+                              VkAttachmentStoreOp depth_store)
 {
    VkAttachmentDescription attachments[2];
    VkAttachmentReference color_ref, depth_ref;
@@ -100,7 +140,10 @@ VkRenderPass make_window_pass(VkFormat depth_format, bool store_depth)
    memset(attachments, 0, sizeof(attachments));
    attachments[0].format        = color_format();
    attachments[0].samples       = VK_SAMPLE_COUNT_1_BIT;
-   attachments[0].loadOp        = VK_ATTACHMENT_LOAD_OP_CLEAR;
+   /* CLEAR normally.  A probe variant leaves the stale picture instead, to
+      measure what the clear of the colour attachment costs by itself; anything
+      the field does not cover then shows the previous field. */
+   attachments[0].loadOp        = color_load;
    attachments[0].storeOp       = VK_ATTACHMENT_STORE_OP_STORE;
    attachments[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
    /* GENERAL: the field ends with VIDVulkan::blitSubRenderTarget() moving the
@@ -111,20 +154,15 @@ VkRenderPass make_window_pass(VkFormat depth_format, bool store_depth)
    attachments[0].finalLayout   = VK_IMAGE_LAYOUT_GENERAL;
    attachments[1].format        = depth_format;
    attachments[1].samples       = VK_SAMPLE_COUNT_1_BIT;
-   attachments[1].loadOp        = VK_ATTACHMENT_LOAD_OP_CLEAR;
-   /* STORE, although nothing reads the depth after the field: a VDP2 effect
-      layer ends this pass in the middle of the field and resumes it with a pass
-      that loads the depth.  With DONT_CARE the priority staircase the layers
-      wrote is gone at that point and the remaining layers test against
-      undefined values. */
-   /* STORE only for the fields an effect layer resumes: that pass loads the
-      depth to continue the priority staircase, and with DONT_CARE the layers
-      drawn after the resume would test against undefined values.  Every other
-      field never reads this depth again, so storing it is bandwidth for
-      nothing.  Both passes have the same formats and subpass, so the pipelines
-      built for one are compatible with the other. */
-   attachments[1].storeOp       = store_depth ? VK_ATTACHMENT_STORE_OP_STORE
-                                              : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   /* The depth is written by the layers as a priority staircase, and only a pass
+      that resumes the field after a VDP2 effect layer reads it again: that pass
+      loads it, so on such a field the depth has to be stored.  Every other field
+      never looks at it after the pass, so keeping it in the tile memory is
+      enough.  Both are the same pass to the pipeline cache (load/store ops are
+      not part of pass compatibility), which is why the variant is a pass object
+      chosen per field rather than a second pipeline set. */
+   attachments[1].loadOp        = depth_load;
+   attachments[1].storeOp       = depth_store;
    attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
    attachments[1].stencilStoreOp= VK_ATTACHMENT_STORE_OP_DONT_CARE;
    attachments[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -162,13 +200,47 @@ VkRenderPass make_window_pass(VkFormat depth_format, bool store_depth)
    return pass;
 }
 
+/* Every variant of the window's pass, or none of them: the renderer asks for
+   them together and a half-built set would be a field with the wrong
+   attachment handling rather than a visible failure.
+
+   0 depth stored, 1 depth left in tile memory, 2 depth neither cleared nor
+   stored, 3 colour not cleared (depth cleared), 4 neither cleared. */
+bool create_window_passes(VkFormat depth_format, VkRenderPass out[5])
+{
+   out[0] = make_window_pass(depth_format, VK_ATTACHMENT_LOAD_OP_CLEAR,
+                             VK_ATTACHMENT_LOAD_OP_CLEAR,
+                             VK_ATTACHMENT_STORE_OP_STORE);
+   out[1] = make_window_pass(depth_format, VK_ATTACHMENT_LOAD_OP_CLEAR,
+                             VK_ATTACHMENT_LOAD_OP_CLEAR,
+                             VK_ATTACHMENT_STORE_OP_DONT_CARE);
+   out[2] = make_window_pass(depth_format, VK_ATTACHMENT_LOAD_OP_CLEAR,
+                             VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                             VK_ATTACHMENT_STORE_OP_DONT_CARE);
+   out[3] = make_window_pass(depth_format, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                             VK_ATTACHMENT_LOAD_OP_CLEAR,
+                             VK_ATTACHMENT_STORE_OP_DONT_CARE);
+   out[4] = make_window_pass(depth_format, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                             VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                             VK_ATTACHMENT_STORE_OP_DONT_CARE);
+   for (int v = 0; v < 5; v++)
+      if (out[v] == VK_NULL_HANDLE) {
+         for (int w = 0; w < 5; w++)
+            if (out[w] != VK_NULL_HANDLE) {
+               vkDestroyRenderPass(g_iface->device, out[w], NULL);
+               out[w] = VK_NULL_HANDLE;
+            }
+         return false;
+      }
+   return true;
+}
+
 
 void destroy_slot(Slot *s)
 {
-   if (s->framebuffer != VK_NULL_HANDLE)
-      vkDestroyFramebuffer(g_iface->device, s->framebuffer, NULL);
-   if (s->framebuffer_nods != VK_NULL_HANDLE)
-      vkDestroyFramebuffer(g_iface->device, s->framebuffer_nods, NULL);
+   for (int v = 0; v < 5; v++)
+      if (s->framebuffer[v] != VK_NULL_HANDLE)
+         vkDestroyFramebuffer(g_iface->device, s->framebuffer[v], NULL);
    if (s->view != VK_NULL_HANDLE)
       vkDestroyImageView(g_iface->device, s->view, NULL);
    if (s->depth_view != VK_NULL_HANDLE)
@@ -266,7 +338,7 @@ bool make_image(VkFormat format, VkImageCreateFlags flags, VkImageUsageFlags usa
    framebuffer the window pass renders into.  Split out so a resize can rebuild
    the slots without touching the pass (the pipelines the renderer built at init
    have to stay compatible with it). */
-bool create_slot(uint32_t i, VkRenderPass pass, VkRenderPass pass_nods)
+bool create_slot(uint32_t i, const VkRenderPass passes[5], VkFormat depth_format)
 {
    VkFramebufferCreateInfo fb;
    VkImageView views[2];
@@ -284,10 +356,11 @@ bool create_slot(uint32_t i, VkRenderPass pass, VkRenderPass pass_nods)
                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                    s, &s->image, &s->memory, &s->view, VK_IMAGE_ASPECT_COLOR_BIT) ||
-       !make_image(VK_FORMAT_D32_SFLOAT_S8_UINT, 0,
-                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-                   s, &s->depth, &s->depth_memory, &s->depth_view,
-                   VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+       !make_image(depth_format, 0,
+                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                    s, &s->depth, &s->depth_memory, &s->depth_view,
+                    VK_IMAGE_ASPECT_DEPTH_BIT |
+                    (format_has_stencil(depth_format) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0))) {
       LOG_WARN("vkr: window image %u failed", i);
       return false;
    }
@@ -317,20 +390,18 @@ bool create_slot(uint32_t i, VkRenderPass pass, VkRenderPass pass_nods)
    views[1] = s->depth_view;
    memset(&fb, 0, sizeof(fb));
    fb.sType           = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-   fb.renderPass      = pass;
    fb.attachmentCount = 2;
    fb.pAttachments    = views;
    fb.width           = g_width;
    fb.height          = g_height;
    fb.layers          = 1;
-   if (vkCreateFramebuffer(g_iface->device, &fb, NULL, &s->framebuffer) != VK_SUCCESS) {
-      LOG_WARN("vkr: window framebuffer %u failed", i);
-      return false;
-   }
-   fb.renderPass = pass_nods;
-   if (vkCreateFramebuffer(g_iface->device, &fb, NULL, &s->framebuffer_nods) != VK_SUCCESS) {
-      LOG_WARN("vkr: window framebuffer (no depth store) %u failed", i);
-      return false;
+   for (int v = 0; v < 5; v++) {
+      fb.renderPass = passes[v];
+      if (vkCreateFramebuffer(g_iface->device, &fb, NULL, &s->framebuffer[v]) != VK_SUCCESS) {
+         LOG_WARN("vkr: window framebuffer %u (variant %d) failed", i, v);
+         s->framebuffer[v] = VK_NULL_HANDLE;
+         return false;
+      }
    }
    return true;
 }
@@ -452,6 +523,10 @@ extern "C" int yabLibretroVkAttachRenderer(unsigned width, unsigned height)
       device properties), then the device-level ones. */
    volkLoadInstance(g_iface->instance);
    volkLoadDevice(g_iface->device);
+   /* Where the driver cache blob goes: the save directory the front end gave
+      this load (libretro.c owns that string).  Set before new Renderer(), which
+      creates the cache from it. */
+   yabVkPipelineCacheSetPathProvider(yabLibretroVkCachePath);
    if (renderer == NULL)
       renderer = new Renderer();
    renderer->OpenWindow(width, height, "yabause libretro", NULL);
@@ -587,11 +662,25 @@ Window::Window(Renderer *renderer, uint32_t size_x, uint32_t size_y,
    _window_name     = name;
    _surface_format.format     = color_format();
    _surface_format.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-   _depth_stencil_format      = VK_FORMAT_D32_SFLOAT_S8_UINT;
+   _depth_stencil_format      = probe_depth_format();
+   {
+      /* A probe may ask for a format this device does not take as a depth
+         attachment; then keep the one the port has always used and say so,
+         rather than trade the picture for a number. */
+      VkFormatProperties props;
+      vkGetPhysicalDeviceFormatProperties(g_iface->gpu, _depth_stencil_format, &props);
+      if ((props.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0) {
+         LOG_WARN("vkr: %s is not a depth attachment on this device, keeping D32S8",
+                  depth_format_name(_depth_stencil_format));
+         _depth_stencil_format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+      }
+   }
    g_width  = size_x;
    g_height = size_y;
    g_up     = false;
-   LOG_INFO("vulkan: window render target %ux%u", (unsigned)size_x, (unsigned)size_y);
+   LOG_INFO("vulkan: window render target %ux%u, depth %s", (unsigned)size_x,
+            (unsigned)size_y, depth_format_name(_depth_stencil_format));
+   LOG_INFO("vkr: probe cfg \"%s\"", yab_probe_text());
 }
 
 Window::~Window()
@@ -601,6 +690,11 @@ Window::~Window()
 
 void Window::Close()
 {
+   /* Flush the driver cache while the device is still alive: the front end
+      destroys it after we return, and the blob is what makes the next launch
+      skip compiling every pipeline again. */
+   if (g_iface != NULL && g_iface->device != VK_NULL_HANDLE)
+      yabVkPipelineCacheSave(g_iface->device);
    if (!g_up)
       return;
    /* The images are handed to the front end through set_image; until the device
@@ -609,9 +703,11 @@ void Window::Close()
    yabLibretroVkDeviceWaitIdle(g_iface->device);
    for (uint32_t i = 0; i < g_slot_count; i++)
       destroy_slot(&g_slot[i]);
-   if (_render_pass != VK_NULL_HANDLE)
-      vkDestroyRenderPass(g_iface->device, _render_pass, NULL);
-   _render_pass = VK_NULL_HANDLE;
+   for (int v = 0; v < 5; v++) {
+      if (_render_pass_variant[v] != VK_NULL_HANDLE)
+         vkDestroyRenderPass(g_iface->device, _render_pass_variant[v], NULL);
+      _render_pass_variant[v] = VK_NULL_HANDLE;
+   }
    g_up = false;
 }
 
@@ -644,7 +740,7 @@ void Window::resize(int width, int height)
    for (uint32_t i = 0; i < g_slot_count; i++)
       destroy_slot(&g_slot[i]);
    for (uint32_t i = 0; i < g_slot_count; i++) {
-      if (!create_slot(i, _render_pass, _render_pass_nods))
+      if (!create_slot(i, _render_pass_variant, _depth_stencil_format))
          break;
       _swapchain_images[i] = g_slot[i].image;
    }
@@ -682,17 +778,15 @@ int Window::BeginRender()
       if (g_slot_count == 0)
          g_slot_count = 1;
 
-      if (_render_pass == VK_NULL_HANDLE) {
-         _render_pass = make_window_pass(_depth_stencil_format, true);
-         _render_pass_nods = make_window_pass(_depth_stencil_format, false);
-         if (_render_pass == VK_NULL_HANDLE) {
+      if (_render_pass_variant[0] == VK_NULL_HANDLE) {
+         if (!create_window_passes(_depth_stencil_format, _render_pass_variant)) {
             LOG_WARN("vkr: window render pass failed");
             return -1;
          }
       }
 
       for (uint32_t i = 0; i < g_slot_count; i++)
-         if (!create_slot(i, _render_pass, _render_pass_nods))
+         if (!create_slot(i, _render_pass_variant, _depth_stencil_format))
             return -1;
       /* getCurrentImage() indexes this vector by the active image id: for the
          standalone that is the swapchain, here it is the front end's image of the
@@ -751,10 +845,10 @@ VkRenderPass Window::GetVulkanRenderPass()
       g_slot_mask = mask;
       _swapchain_image_count = g_slot_count;
    }
-   if (_render_pass == VK_NULL_HANDLE)
-      _render_pass = make_window_pass(_depth_stencil_format, true);
-      _render_pass_nods = make_window_pass(_depth_stencil_format, false);
-   return _render_pass;
+   if (_render_pass_variant[0] == VK_NULL_HANDLE &&
+       !create_window_passes(_depth_stencil_format, _render_pass_variant))
+      LOG_WARN("vkr: window render pass failed");
+   return _render_pass_variant[0];
 }
 /* The pass ends in GENERAL: blitSubRenderTarget() moves the picture into the
    front end's image and leaves that image in GENERAL, and the field's own
@@ -769,15 +863,29 @@ VkExtent2D Window::GetVulkanSurfaceSize()
 }
 VkFramebuffer Window::GetVulkanActiveFramebuffer()
 {
-   return g_slot[g_slot_current].framebuffer;
+   return g_slot[g_slot_current].framebuffer[0];
 }
 
-VkRenderPass Window::GetVulkanRenderPassNoDepthStore()
+/* TEMPORARY probe (depthpass=0|1|2): force a depth variant instead of the
+   per-field choice, so the variants can be measured on the same content. */
+int Window::GetVulkanPassVariant(bool want_depth_store)
 {
-   return _render_pass_nods;
+   int forced = yab_probe_int("depthpass", -1);
+   if (forced >= 0 && forced <= 4)
+      return forced;
+   return want_depth_store ? 0 : 1;
 }
 
-VkFramebuffer Window::GetVulkanActiveFramebufferNoDepthStore()
+VkRenderPass Window::GetVulkanRenderPassVariant(int variant)
 {
-   return g_slot[g_slot_current].framebuffer_nods;
+   if (variant < 0 || variant > 4 || _render_pass_variant[variant] == VK_NULL_HANDLE)
+      return _render_pass_variant[0];
+   return _render_pass_variant[variant];
+}
+
+VkFramebuffer Window::GetVulkanFramebufferVariant(int variant)
+{
+   if (variant < 0 || variant > 4)
+      variant = 0;
+   return g_slot[g_slot_current].framebuffer[variant];
 }

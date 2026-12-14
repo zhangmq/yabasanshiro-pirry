@@ -86,7 +86,31 @@ protected:
   unsigned int * _texture = nullptr;
   unsigned int _width = 0;
   unsigned int _height = 0;
-  std::unordered_map<uint64_t, TextureCache> _texCache;
+public:
+  /* Tile cache: the structure *and* the implementation of the GLES path
+     (yglcache.c / ygl.h) -- a bucket array of head pointers plus a preallocated
+     node pool, chained, with no allocation on the lookup path.  A per-cell lookup
+     happens about ten thousand times per field (VIDVulkan::drawPattern), and the
+     GLES shape was measured ~12 ns cheaper per lookup than the std::unordered_map
+     this used to be (that one pays a node heap walk on every hit).  The sizes are
+     the ones the GLES path has been running with in production. */
+  enum { TEXCACHE_HASHSIZE = 0xFFFF };
+  struct CacheNode {
+    uint64_t addr;
+    float x;
+    float y;
+    CacheNode * next;
+    uint32_t srcaddr, srclen, srcaddr2, srclen2, gen;
+    uint32_t decode_gen;
+    uint8_t bankmask;
+    uint8_t unit;
+  };
+  std::vector<CacheNode> _hashNodes;    /* TEXCACHE_HASHSIZE * 2, first use */
+  std::vector<CacheNode *> _hashHeads;  /* TEXCACHE_HASHSIZE buckets, first use */
+  uint32_t _hashIndex = 0;
+  CacheNode * cacheNewNode(void);
+  void cacheAlloc(void);
+private:
   VIDVulkan * vulkan;
   /* updateTextureImage() records the field's uploads (atlas copy + the vertex
      and index flushes) into one command buffer and remaps the staging buffers

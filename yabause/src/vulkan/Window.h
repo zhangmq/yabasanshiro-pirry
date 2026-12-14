@@ -51,9 +51,15 @@ public:
   void								EndRender(std::vector<VkSemaphore> wait_semaphores);
 
   VkRenderPass	 GetVulkanRenderPass();
-  VkRenderPass	 GetVulkanRenderPassNoDepthStore();
   VkFramebuffer						GetVulkanActiveFramebuffer();
-  VkFramebuffer						GetVulkanActiveFramebufferNoDepthStore();
+  /* depth-attachment variants of the window's pass: 0 stores the depth (the
+     passes an effect layer resumes load it), 1 leaves it in the tile memory, 2
+     does not clear it either.  Load/store ops are not part of pass
+     compatibility, so the pipelines built against GetVulkanRenderPass() work
+     with all of them; the renderer picks one per field. */
+  int								GetVulkanPassVariant(bool want_depth_store);
+  VkRenderPass						GetVulkanRenderPassVariant(int variant);
+  VkFramebuffer						GetVulkanFramebufferVariant(int variant);
   VkExtent2D							GetVulkanSurfaceSize();
   VkSwapchainKHR getSwapChain() { return _swapchain; }
   uint32_t     GetFrameBufferCount() { return _swapchain_image_count; }
@@ -124,11 +130,13 @@ private:
 
   VkSurfaceKHR						_surface = VK_NULL_HANDLE;
   VkSwapchainKHR						_swapchain = VK_NULL_HANDLE;
-  VkRenderPass						_render_pass = VK_NULL_HANDLE;
-  /* Same attachments and subpass, depth storeOp = DONT_CARE.  Compatible with
-     the pipelines built for _render_pass (load/store ops are not part of pass
-     compatibility), used on fields no effect layer splits. */
-  VkRenderPass						_render_pass_nods = VK_NULL_HANDLE;
+  /* [0] is the pass GetVulkanRenderPass() hands out and every pipeline is built
+     against; [1] and [2] are the same attachments and subpass with the depth
+     left in tile memory, and with it neither cleared nor stored; [3] and [4]
+     leave the colour uncleared too (probe only -- the picture keeps whatever
+     the previous field left).  See GetVulkanPassVariant(). */
+  VkRenderPass						_render_pass_variant[5] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                                    VK_NULL_HANDLE, VK_NULL_HANDLE };
 
   uint32_t							_surface_size_x = 512;
   uint32_t							_surface_size_y = 512;

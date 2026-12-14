@@ -144,7 +144,26 @@ void Window::EndRender( std::vector<VkSemaphore> wait_semaphores )
 
 VkRenderPass Window::GetVulkanRenderPass()
 {
-	return _render_pass;
+	return _render_pass_variant[0];
+}
+
+VkRenderPass Window::GetVulkanRenderPassVariant(int variant)
+{
+	(void)variant;
+	return _render_pass_variant[0];
+}
+
+VkFramebuffer Window::GetVulkanFramebufferVariant(int variant)
+{
+	(void)variant;
+	return GetVulkanActiveFramebuffer();
+}
+
+/* The standalone's pass has one form, and it is the one the renderer asks for. */
+int Window::GetVulkanPassVariant(bool want_depth_store)
+{
+	(void)want_depth_store;
+	return 0;
 }
 
 /* The standalone pass presents from its colour attachment. */
@@ -465,13 +484,13 @@ void Window::_InitRenderPass()
 	render_pass_create_info.dependencyCount		= 1;
 	render_pass_create_info.pDependencies		= &dependency;
 
-	ErrorCheck( vkCreateRenderPass( _renderer->GetVulkanDevice(), &render_pass_create_info, nullptr, &_render_pass ) );
+	ErrorCheck( vkCreateRenderPass( _renderer->GetVulkanDevice(), &render_pass_create_info, nullptr, &_render_pass_variant[0] ) );
 
 }
 
 void Window::_DeInitRenderPass()
 {
-	vkDestroyRenderPass( _renderer->GetVulkanDevice(), _render_pass, nullptr );
+	vkDestroyRenderPass( _renderer->GetVulkanDevice(), _render_pass_variant[0], nullptr );
 }
 
 void Window::_InitFramebuffers()
@@ -484,7 +503,7 @@ void Window::_InitFramebuffers()
 
 		VkFramebufferCreateInfo framebuffer_create_info {};
 		framebuffer_create_info.sType			= VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-		framebuffer_create_info.renderPass		= _render_pass;
+		framebuffer_create_info.renderPass		= _render_pass_variant[0];
 		framebuffer_create_info.attachmentCount	= attachments.size();
 		framebuffer_create_info.pAttachments	= attachments.data();
 		framebuffer_create_info.width			= _surface_size_x;

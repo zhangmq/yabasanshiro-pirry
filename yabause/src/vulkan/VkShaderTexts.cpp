@@ -1167,12 +1167,12 @@ vdp2Uniform() + R"s(
     addr.x = int(fragTexCoord.x);
     addr.y = int(fragTexCoord.y);
     vec4 txcol = texelFetch(texSampler, addr, 0);
-    if (txcol.a > 0.0) {
-      outColor = txcol + u_color_offset;
-    }
-    else {
-      discard;
-    }
+    /* No discard for a==0: the GLES renderer's VDP1 sprite program has exactly
+       that line commented out (yglshaderes.c, Yglprg_vpd1_normal_f:
+       "/*if( FragColor.a == 0.0 ) discard;*\/") and leaves transparent texels
+       to the blend factor.  Measured on this device the discard costs nothing,
+       so this is alignment, not an optimisation. */
+    outColor = txcol + u_color_offset;
   }
   )s";
   return text;
@@ -1395,7 +1395,6 @@ vdp2Uniform() + R"S(
     layout(binding = 3) uniform highp sampler2D s_linetexture;
     layout(binding = 4) uniform highp sampler2D windowSampler;
     layout(location = 0) out vec4 fragColor;
-    layout(location = 1) out float fargDepth;
   )S" +
     fragFuncCheckWindow()
     + R"s(
@@ -1446,7 +1445,36 @@ vdp2Uniform() + R"S(
     layout(binding = 2) uniform highp sampler2D s_color;
     layout(binding = 4) uniform highp sampler2D windowSampler;
     layout(location = 0) out vec4 fragColor;
-    layout(location = 1) out float fargDepth;
+  )S" +
+    fragFuncCheckWindow()
+    + R"s(
+  void main() {
+    checkWindow();
+        vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
+        if(txindex.a == 0.0) { discard; }
+        vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
+        fragColor = txcol + u_color_offset;
+        fragColor.a = txindex.a;
+  )s" +
+    + R"s(
+    }
+  )s";
+  return text;
+}
+
+/* The same layer program with the per-fragment depth write, for the layers that
+   need it (special-priority mode 2 takes its depth from the pattern byte, and
+   the destination-alpha variant keeps writing it).  A shader that writes
+   gl_FragDepth loses early-Z, so the common layer program does not have it: the
+   GLES renderer picks a separate program for those cases too. */
+const std::string & cramDepthFrag() {
+  static const std::string text =
+vdp2Uniform() + R"S(
+    layout(location = 0) in vec4 v_texcoord;
+    layout(binding = 1) uniform highp sampler2D s_texture;
+    layout(binding = 2) uniform highp sampler2D s_color;
+    layout(binding = 4) uniform highp sampler2D windowSampler;
+    layout(location = 0) out vec4 fragColor;
   )S" +
     fragFuncCheckWindow()
     + R"s(

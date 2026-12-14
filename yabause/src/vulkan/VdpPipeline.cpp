@@ -19,6 +19,14 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 */
 
 #include "VdpPipeline.h"
+#include "Renderer.h"
+#include "../yab_probe.h"
+#include "VkGpuProf.h"
+
+/* TEMPORARY probe: pipeline creation cost, aggregated over every site. */
+double yab_pipe_ms = 0.0;
+int yab_pipe_n = 0;
+
 #include "VIDVulkan.h"
 #include "TextureManager.h"
 #include "VertexManager.h"
@@ -493,7 +501,14 @@ void VdpPipeline::createGraphicsPipeline() {
   pipelineInfo.basePipelineHandle = VK_NULL_HANDLE; // Optional
   pipelineInfo.basePipelineIndex = -1; // Optional
 
-  if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &_graphicsPipeline) != VK_SUCCESS) {
+  {
+    const double t0_ = VkGpuProf::nowMs();
+    const VkResult pr_ = vkCreateGraphicsPipelines(device, yabVkPipelineCacheFor(device), 1, &pipelineInfo, nullptr, &_graphicsPipeline);
+    yab_pipe_ms += VkGpuProf::nowMs() - t0_;
+    yab_pipe_n++;
+    (void)pr_;
+  }
+  if (_graphicsPipeline == VK_NULL_HANDLE) {
     throw std::runtime_error("failed to create graphics pipeline!");
   }
 
@@ -918,6 +933,12 @@ VdpBack::VdpBack(
   this->prgid = PG_VDP2_BACK;
 }
 
+void VdpBack::createDpethStencil(VkPipelineDepthStencilStateCreateInfo & depthStencil) {
+  VdpPipeline::createDpethStencil(depthStencil);
+  depthStencil.depthTestEnable = VK_FALSE;
+  depthStencil.depthWriteEnable = VK_FALSE;
+}
+
 void VdpBack::createColorAttachment(VkPipelineColorBlendAttachmentState & color) {
   color.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
   color.blendEnable = VK_FALSE;
@@ -1013,6 +1034,9 @@ VdpPipelineCramDst::VdpPipelineCramDst(
   TextureManager * tm,
   VertexManager * vm
 ) : VdpPipelineCram(vulkan, tm, vm) {
+
+  /* Destination-alpha blending is the one layer kind that keeps the per-fragment depth write in the GLES renderer too. */
+  fragShaderName = VkShaderTexts::cramDepthFrag();
   prgid = PG_VDP2_NORMAL_CRAM_DSTALPHA;
 }
 

@@ -315,58 +315,104 @@ void TextureManager::pull() {
 
 }
 
-int TextureManager::isCached(uint64_t addr, TextureCache * c) {
-  auto it = _texCache.find(addr);
-  if (it == _texCache.end()) {
-    return 0; // not found
-  }
+/* Same fold as YglgetHash (yglcache.c): VDP1 keys have constant low bits per
+   scene, so the upper bits have to take part in the index. */
+static inline uint32_t texcache_hash(uint64_t addr) {
+  uint64_t h = (addr >> 4) ^ (addr >> 20) ^ (addr >> 36) ^ (addr >> 52);
+  return (uint32_t)(h & (TextureManager::TEXCACHE_HASHSIZE - 1));   /* same as YglgetHash */
+}
 
-  if (persist()) {
-    /* Same checks, in the same order, as YglIsCached's persistence branch
+/* The pool is allocated once and handed out linearly, like the GLES path's
+   CashLink: an entry is never freed individually, a reset drops them all. */
+TextureManager::CacheNode * TextureManager::cacheNewNode(void) {
+  if (_hashIndex >= (uint32_t)_hashNodes.size()) return NULL;
+  return &_hashNodes[_hashIndex++];
+}
+
+int TextureManager::isCached(uint64_t addr, TextureCache * c) {
+  if (_hashHeads.empty()) cacheAlloc();
+  const uint32_t bucket = texcache_hash(addr);
+  for (const CacheNode *at = _hashHeads[bucket]; at != NULL; at = at->next) {
+    if (at->addr != addr) continue;
+    /* Same checks, in the same order, as YglIsCached_in's persistence branch
        (yglcache.c): unit, then the source range's page stamps, then the VDP2
        character-bank mask, then the VDP1 SPCTL/CCCTL generation. */
-    const TextureCache & e = it->second;
-    if (e.unit != YGL_TEXSRC_NONE && _srcUnit != YGL_TEXSRC_NONE && e.unit != (uint8_t)_srcUnit) {
-      return 0;
+    if (persist()) {
+      if (at->unit != YGL_TEXSRC_NONE && _srcUnit != YGL_TEXSRC_NONE &&
+          at->unit != (uint8_t)_srcUnit) {
+        return 0;
+      }
+      if (at->unit == YGL_TEXSRC_SLOT) {
+        if (at->srclen != _srcLen) return 0;
+      }
+      else if (!YglRangeCleanFor(at->unit, at->srcaddr, at->srclen, at->gen) ||
+               (at->srclen2 != 0 &&
+                !YglRangeCleanFor(at->unit, at->srcaddr2, at->srclen2, at->gen))) {
+        return 0;
+      }
+      if (at->unit == YGL_TEXSRC_VDP2 && at->bankmask != _srcBankmask) return 0;
+      if (at->unit == YGL_TEXSRC_VDP1 && at->decode_gen != g_vdp1_decode_gen) return 0;
     }
-    if (e.unit == YGL_TEXSRC_SLOT) {
-      if (e.srclen != _srcLen) return 0;
-    }
-    else if (!YglRangeCleanFor(e.unit, e.srcaddr, e.srclen, e.gen) ||
-             (e.srclen2 != 0 && !YglRangeCleanFor(e.unit, e.srcaddr2, e.srclen2, e.gen))) {
-      return 0;
-    }
-    if (e.unit == YGL_TEXSRC_VDP2 && e.bankmask != _srcBankmask) return 0;
-    if (e.unit == YGL_TEXSRC_VDP1 && e.decode_gen != g_vdp1_decode_gen) return 0;
+    c->addr = at->addr;
+    c->x = at->x;
+    c->y = at->y;
+    return 1;
   }
-
-  c->addr = it->second.addr;
-  c->x = it->second.x;
-  c->y = it->second.y;
-
-  return 1; // found
+  return 0;   /* not found */
 }
 
 void TextureManager::addCache(uint64_t addr, TextureCache * c) {
-  TextureCache e;
-  e.addr = addr;
-  e.x = c->x;
-  e.y = c->y;
-  e.srcaddr = _srcAddr;
-  e.srclen = _srcLen;
-  e.srcaddr2 = _srcAddr2;
-  e.srclen2 = _srcLen2;
-  e.gen = _srcGen;
-  e.unit = (uint8_t)_srcUnit;
-  e.bankmask = _srcBankmask;
-  e.decode_gen = g_vdp1_decode_gen;
-  _texCache[addr] = e;
+  if (_hashHeads.empty()) cacheAlloc();
+  const uint32_t bucket = texcache_hash(addr);
+  /* An entry with the same key is rewritten in place, whether it is still valid
+     or not; otherwise a fresh node goes to the head of the chain. */
+  for (CacheNode *at = _hashHeads[bucket]; at != NULL; at = at->next) {
+    if (at->addr == addr) {
+      at->x = c->x;
+      at->y = c->y;
+      at->srcaddr = _srcAddr; at->srclen = _srcLen;
+      at->srcaddr2 = _srcAddr2; at->srclen2 = _srcLen2;
+      at->gen = _srcGen;
+      at->unit = (uint8_t)_srcUnit;
+      at->bankmask = _srcBankmask;
+      at->decode_gen = g_vdp1_decode_gen;
+      return;
+    }
+  }
+  CacheNode *add = cacheNewNode();
+  if (add == NULL) {
+    /* Pool exhausted: the GLES path asks for an atlas flush here; dropping the
+       cache has the same effect for us (every lookup misses, the tiles are
+       re-decoded, and the atlas allocator does its own flushing). */
+    resetCache();
+    add = cacheNewNode();
+    if (add == NULL) return;
+  }
+  add->addr = addr;
+  add->x = c->x;
+  add->y = c->y;
+  add->srcaddr = _srcAddr; add->srclen = _srcLen;
+  add->srcaddr2 = _srcAddr2; add->srclen2 = _srcLen2;
+  add->gen = _srcGen;
+  add->unit = (uint8_t)_srcUnit;
+  add->bankmask = _srcBankmask;
+  add->decode_gen = g_vdp1_decode_gen;
+  add->next = _hashHeads[bucket];
+  _hashHeads[bucket] = add;
 }
 
-void TextureManager::resetCache() {
-  _texCache.clear();
+void TextureManager::cacheAlloc(void) {
+  _hashNodes.assign((size_t)TEXCACHE_HASHSIZE * 2, CacheNode());
+  _hashHeads.assign(TEXCACHE_HASHSIZE, (CacheNode *)NULL);
+  _hashIndex = 0;
 }
 
+void TextureManager::resetCache(void) {
+  /* Same as YglCacheReset: drop every chain and rewind the pool. */
+  if (_hashHeads.empty()) return;
+  memset(_hashHeads.data(), 0, sizeof(CacheNode *) * (size_t)_hashHeads.size());
+  _hashIndex = 0;
+}
 
 void * TextureManager::createTextureImage(int texWidth, int texHeight) {
 

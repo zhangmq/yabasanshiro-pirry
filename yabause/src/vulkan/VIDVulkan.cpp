@@ -106,6 +106,7 @@ struct VkSplitScope {
 #include "VulkanInitializers.hpp"
 #include "VulkanTools.h"
 #include "VkGpuProf.h"
+#include "../yab_probe.h"
 
 #if defined(__ANDROID__)
 #define VK_CHECK_RESULT(f)																				\
@@ -659,6 +660,10 @@ void VIDVulkan::Vdp2DrawStart(void)
   vm->reset();
 }
 
+/* TEMPORARY probe: how many layer draws carry a window this field set, so a
+   log says whether the content reaches the per-fragment window test at all. */
+static unsigned s_win_draws;
+
 void VIDVulkan::Vdp2DrawEnd(void)
 {
   if (_renderer == nullptr) return;
@@ -668,38 +673,13 @@ void VIDVulkan::Vdp2DrawEnd(void)
   VkGpuProf::init(device, getPhysicalDevice());
   const double t0_ = VkGpuProf::nowMs();
 
-  /* TEMPORARY probe (YAB_VK_SKIP=fb|layers): drop one draw group of the main
-     pass to attribute the GPU time it costs; the picture is wrong on purpose. */
-  static int skip_fb = -1, skip_layers = -1, skip_shadow = -1;
-  if (skip_fb < 0) {
-    const char *e = getenv("YAB_VK_SKIP");
-    /* "fb" covers the framebuffer composite and the shadow pass together; "fbc"
-       and "shadow" split them, since the two are separate full-screen draws. */
-    const int has_fb = (e != NULL && strstr(e, "fb") != NULL);
-    const int has_fbc = (e != NULL && strstr(e, "fbc") != NULL);
-    const int has_shadow = (e != NULL && strstr(e, "shadow") != NULL);
-    skip_fb = has_fb;
-    skip_shadow = has_shadow || (has_fb && !has_fbc && !has_shadow);
-    skip_layers = (e != NULL && strstr(e, "layers") != NULL);
-#if defined(YAB_VK_SKIP_FBC) || defined(YAB_VK_SKIP_SHADOW) || defined(YAB_VK_SKIP_LAYERS)
-    /* Build-time form for front ends that cannot set the environment (an Android
-       app).  The three are independent, so a build can combine them. */
-    if (e == NULL) {
-      skip_fb = 0;
-      skip_shadow = 0;
-      skip_layers = 0;
-#if defined(YAB_VK_SKIP_FBC)
-      skip_fb = 1;
-#endif
-#if defined(YAB_VK_SKIP_SHADOW)
-      skip_shadow = 1;
-#endif
-#if defined(YAB_VK_SKIP_LAYERS)
-      skip_layers = 1;
-#endif
-    }
-#endif
-  }
+  /* TEMPORARY probe (skipfb / skipshadow / skiplayers / skipback): drop one
+     draw group of the main pass to attribute the GPU time it costs; the picture
+     is wrong on purpose.  The same four names work in the GLES renderer, so a
+     bucket can be dropped on either side and the two numbers compared. */
+  const int skip_fb     = yab_probe_flag("skipfb");
+  const int skip_shadow = yab_probe_flag("skipshadow");
+  const int skip_layers = yab_probe_flag("skiplayers");
 
   /* Fill the per-line buffer before the upload command buffer below: its
      flush() uploads what prepareFrame() wrote, and the render pass must not
@@ -785,6 +765,13 @@ void VIDVulkan::Vdp2DrawEnd(void)
   render_area.offset.x = 0;
   render_area.offset.y = 0;
   render_area.extent = _renderer->getWindow()->GetVulkanSurfaceSize();
+  /* TEMPORARY probe (tinyarea): shrink the pass's render area, to see whether
+     what a pass costs outside its draws follows the pixel count or is a fixed
+     per-pass price.  The picture is wrong on purpose. */
+  if (yab_probe_flag("tinyarea")) {
+    render_area.extent.width = 8;
+    render_area.extent.height = 8;
+  }
 
   std::array<VkClearValue, 2> clear_values{};
   clear_values[1].depthStencil.depth = 0.0f;
@@ -800,13 +787,6 @@ void VIDVulkan::Vdp2DrawEnd(void)
      other field renders through the same pass with depth storeOp = DONT_CARE:
      same attachments, same subpass, so the pipelines stay compatible. */
   bool field_needs_depth_store = false;
-#ifdef YAB_VK_FORCE_NO_DEPTH_STORE
-  /* TEMPORARY probe: negative control -- always take the pass that does not
-     store the depth, so an effect field shows what the wrong choice looks like. */
-  const bool force_no_depth_store = true;
-#else
-  const bool force_no_depth_store = false;
-#endif
   for (size_t bi = 0; bi < layers.size() && !field_needs_depth_store; bi++)
     for (size_t li = 0; li < layers[bi].size(); li++)
       if (layers[bi][li] != NULL && layers[bi][li]->effect != VdpPipeline::LAYER_EFFECT_NONE) {
@@ -818,6 +798,10 @@ void VIDVulkan::Vdp2DrawEnd(void)
      its content reaches the effect-layer path at all.  One line per 240 fields. */
   {
     static unsigned eff_n, eff_fields, eff_prev;
+#ifdef YAB_VK_LOG_PASSES
+    static unsigned pass_n;
+    pass_n++;
+#endif
     eff_fields++;
     if (field_needs_depth_store) eff_n++;
     if ((eff_fields % 240) == 0) {
@@ -825,20 +809,40 @@ void VIDVulkan::Vdp2DrawEnd(void)
         LOG_INFO("vkr: effect fields %u/%u of the last 240", eff_n, 240u);
         eff_prev = eff_n;
       }
+#ifdef YAB_VK_LOG_PASSES
+      LOG_INFO("vkr: composite passes %u of the last 240 fields", pass_n);
+      pass_n = 0;
+#endif
+      LOG_INFO("vkr: window layers %u of the last 240 fields, pass variant %d",
+               s_win_draws, _renderer->getWindow()->GetVulkanPassVariant(false));
+      /* TEMPORARY probe: cumulative pipeline-creation cost, so two launches can
+         be compared (does the driver cache pipelines across launches?). */
+      {
+        static int pipe_prev = -1;
+        if (yab_pipe_n != pipe_prev) {
+          LOG_INFO("vkr: %d pipelines created, %.1f ms spent creating them",
+                   yab_pipe_n, yab_pipe_ms);
+          pipe_prev = yab_pipe_n;
+          /* Persist here as well as at close: a front end that ends the process
+             with a signal (or an app that gets force-stopped) never runs the
+             destructor, and the whole point of the blob is the next launch. */
+          yabVkPipelineCacheSave(device);
+        }
+      }
+      s_win_draws = 0;
       eff_n = 0;
     }
   }
 
-  if (force_no_depth_store) field_needs_depth_store = false;
-
   VkRenderPassBeginInfo render_pass_begin_info{};
   render_pass_begin_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-  render_pass_begin_info.renderPass = field_needs_depth_store
-      ? _renderer->getWindow()->GetVulkanRenderPass()
-      : _renderer->getWindow()->GetVulkanRenderPassNoDepthStore();
-  render_pass_begin_info.framebuffer = field_needs_depth_store
-      ? _renderer->getWindow()->GetVulkanActiveFramebuffer()
-      : _renderer->getWindow()->GetVulkanActiveFramebufferNoDepthStore();
+  {
+    /* One pass per depth variant (see Window::GetVulkanPassVariant); the
+       pipelines are compatible with all of them. */
+    int variant = _renderer->getWindow()->GetVulkanPassVariant(field_needs_depth_store);
+    render_pass_begin_info.renderPass = _renderer->getWindow()->GetVulkanRenderPassVariant(variant);
+    render_pass_begin_info.framebuffer = _renderer->getWindow()->GetVulkanFramebufferVariant(variant);
+  }
   render_pass_begin_info.renderArea = render_area;
   render_pass_begin_info.clearValueCount = clear_values.size();
   render_pass_begin_info.pClearValues = clear_values.data();
@@ -884,6 +888,13 @@ void VIDVulkan::Vdp2DrawEnd(void)
     windowRenderer->draw(_command_buffers[fi]);
 
     VkGpuProf::mark(_command_buffers[fi], VkGpuProf::SEG_SETUP_END);
+#ifdef YAB_VK_MARKCOST
+    /* TEMPORARY probe: eight timestamps with nothing between them, to measure
+       what a mark costs by itself.  Outside any render pass, like every other
+       mark, so the driver keeps them. */
+    for (int i = 0; i < 8; i++)
+      VkGpuProf::mark(_command_buffers[fi], VkGpuProf::SEG_MK0 + i);
+#endif
     if (resolutionMode != RES_NATIVE) {
       VkRect2D tmp_render_area{};
       tmp_render_area.offset.x = 0;
@@ -1069,6 +1080,7 @@ void VIDVulkan::Vdp2DrawEnd(void)
             ubo.offsety = viewport.y;
             ubo.windowWidth = viewport.width;
             ubo.windowHeight = viewport.height;
+            s_win_draws++;
 
           }
           else {
@@ -1083,17 +1095,10 @@ void VIDVulkan::Vdp2DrawEnd(void)
             if (ubo.winmode != -1) g_vk_area.wins += 1.0;
             if (prg->blendmode != 0) g_vk_area.blends += 1.0;
           }
-          /* TEMPORARY probe (YAB_VK_FORCE_NOWINDOW=1): disable the per-fragment
-             window test, to measure what its sampler fetch costs. */
-          { static int force_nowin = -1;
-            if (force_nowin < 0) {
-              const char *e = getenv("YAB_VK_FORCE_NOWINDOW");
-              force_nowin = (e != NULL && e[0] == '1');
-#ifdef YAB_VK_NOWINDOW_BUILD
-              force_nowin = 1;   /* build-time form for front ends without env */
-#endif
-            }
-            if (force_nowin) ubo.winmode = -1; }
+          /* TEMPORARY probe (nowindow): disable the per-fragment window test, to
+             measure what its sampler fetch costs.  The picture is wrong on
+             purpose; the draws still happen, so the GPU time is the point. */
+          if (yab_probe_flag("nowindow")) ubo.winmode = -1;
 
           /* GLES's two-step effect (Ygl_useTmpBuffer + YglBlit*) for mosaic,
              per-line colour calculation and blur; every other layer is drawn
@@ -1414,7 +1419,8 @@ void VIDVulkan::updateBackColor() {
     }
     *back_pixel_data++ = (a << 24) | ((b & 0xFF) << 16) | ((g & 0xFF) << 8) | (r & 0xFF);
   }
-  genPolygonBack();
+  /* TEMPORARY probe (skipback): drop the back screen's quad. */
+  if (!yab_probe_flag("skipback")) genPolygonBack();
 }
 
 
@@ -1486,7 +1492,13 @@ void VIDVulkan::Vdp2DrawScreens(void)
   static int vb_on = -1;
   static double vb_wall, vb_cpu, vb_seg[6]; static unsigned vb_n;
   static double vb_m[7];
-  if (vb_on < 0) { const char *e = getenv("YAB_BLOCK_PROBE"); vb_on = (e != NULL && e[0] != 0 && e[0] != '0'); }
+  if (vb_on < 0) {
+#ifdef YAB_CPU_SPLIT
+    vb_on = 1;   /* build-time form: an Android app cannot set the environment */
+#else
+    const char *e = getenv("YAB_BLOCK_PROBE"); vb_on = (e != NULL && e[0] != 0 && e[0] != '0');
+#endif
+  }
   struct timespec w0_, c0_;
   if (vb_on) {
     clock_gettime(CLOCK_MONOTONIC, &w0_); clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0_);
@@ -1521,11 +1533,11 @@ void VIDVulkan::Vdp2DrawScreens(void)
     vb_cpu  += (c1_.tv_sec - c0_.tv_sec) * 1e3 + (c1_.tv_nsec - c0_.tv_nsec) / 1e6;
     for (int i_ = 0; i_ < 6; i_++) vb_seg[i_] += vb_m[i_ + 1] - vb_m[i_];
     if (++vb_n % 60 == 0) {
-      fprintf(stderr, "vkscreens: n=%u wall=%.2f cpu=%.2f | pre=%.2f nbg3=%.2f nbg2=%.2f nbg1=%.2f nbg0=%.2f rbg0=%.2f\n",
+      LOG_INFO("vkscreens: n=%u wall=%.2f cpu=%.2f | pre=%.2f nbg3=%.2f nbg2=%.2f nbg1=%.2f nbg0=%.2f rbg0=%.2f",
               vb_n, vb_wall / 60.0, vb_cpu / 60.0,
               vb_seg[0] / 60.0, vb_seg[1] / 60.0, vb_seg[2] / 60.0, vb_seg[3] / 60.0,
               vb_seg[4] / 60.0, vb_seg[5] / 60.0);
-      fprintf(stderr, "vksplit: map=%.2f(%u) mapline=%.2f(%u) bmpscroll=%.2f(%u) bmpzoom=%.2f(%u) rotate=%.2f(%u)\n",
+      LOG_INFO("vksplit: map=%.2f(%u) mapline=%.2f(%u) bmpscroll=%.2f(%u) bmpzoom=%.2f(%u) rotate=%.2f(%u)",
               g_vk_split.ms[0] / 60.0, g_vk_split.n[0] / 60,
               g_vk_split.ms[1] / 60.0, g_vk_split.n[1] / 60,
               g_vk_split.ms[2] / 60.0, g_vk_split.n[2] / 60,
@@ -2269,6 +2281,13 @@ int VIDVulkan::genPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, Cha
       }
     }
 
+    /* Special-priority mode 2 takes the per-tile priority out of the pattern
+       byte and writes it as the fragment's depth, which needs a program that
+       writes gl_FragDepth.  The common layer program deliberately has no depth
+       write so it keeps early-Z; the GLES renderer selects a separate program
+       for this case as well. */
+    if (input->specialprimode == 2 && prg == PG_VDP2_NORMAL_CRAM)
+      prg = PG_VDP2_CRAM_SPECIAL_PRIORITY;
   }
 
   /* GLES's precedence in YglQuad_in: the line colour insert runs inside the

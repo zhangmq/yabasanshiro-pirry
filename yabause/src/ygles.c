@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <math.h>
 #include "ygl.h"
+#include "yab_probe.h"          /* TEMPORARY probe switchboard */
 #include "vdp1_tess.h"
 #include "yui.h"
 #include "vidshared.h"
@@ -4669,8 +4670,9 @@ static double g_glarea_byid[256];
 /* Per-layer breakdown: the program's id is the VDP2 layer (0..3 = NBG0..NBG3,
    4 = RBG0), so the same layer can be found in the Vulkan renderer's table. */
 static double g_glarea_byidL[8][256];
-/* TEMPORARY probe (YAB_GL_SKIP=layers): drop the VDP2 layer draws, to measure
-   what the pass costs without them (the Vulkan renderer's YAB_VK_SKIP). */
+/* TEMPORARY probes (skiplayers / skipfb / skipback): drop one draw group of
+   the field to attribute the GPU time it costs.  The names are shared with the
+   Vulkan renderer, so the same bucket can be dropped on either side. */
 static int g_glskip_layers = -1;
 static float g_glarea_sample[3][4];
 static int g_glarea_ns;
@@ -4711,8 +4713,7 @@ void YglRender(void)
   { const char *e = getenv("YAB_GL_AREA");
     if (g_glarea_on < 0) g_glarea_on = (e != NULL && e[0] == '1');
     if (g_glarea_on) g_glarea_fields++; }
-  { const char *e = getenv("YAB_GL_SKIP");
-    if (g_glskip_layers < 0) g_glskip_layers = (e != NULL && strstr(e, "layers") != NULL); }
+  if (g_glskip_layers < 0) g_glskip_layers = yab_probe_flag("skiplayers");
 
   if ((Vdp2TvmdForRender() & 0x8000) == 0)
   {
@@ -4779,7 +4780,7 @@ void YglRender(void)
     glScissor(0, 0, _Ygl->width, _Ygl->height);
   }
 
-  if ((fixVdp2Regs->BKTAU & 0x8000) != 0)
+  if ((fixVdp2Regs->BKTAU & 0x8000) != 0 && !yab_probe_flag("skipback"))
   {
     YglDrawBackScreen(GlWidth, GlHeight);
   }
@@ -4848,7 +4849,7 @@ void YglRender(void)
         glEnable(GL_BLEND);
         glBlendFunc(blendfunc_src, blendfunc_dst);
 
-        if (Vdp1External.disptoggle & 0x01)
+        if ((Vdp1External.disptoggle & 0x01) && !yab_probe_flag("skipfb"))
         {
           YglRenderFrameBuffer(from, to);
         }
@@ -5328,7 +5329,7 @@ void YglRenderDestinationAlpha(void)
       {
         glDisable(GL_BLEND);
       }
-      if (Vdp1External.disptoggle & 0x01)
+      if ((Vdp1External.disptoggle & 0x01) && !yab_probe_flag("skipfb"))
       {
         YglRenderFrameBuffer(from, to);
       }

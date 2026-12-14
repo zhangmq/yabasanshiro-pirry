@@ -34,6 +34,7 @@ static const int WINDOW_VERTEX_CAP = 2048;
 #include "VertexManager.h"
 #include "VdpPipelineFactory.h"
 #include "VdpPipeline.h"
+#include "../yab_probe.h"
 
 #define GLM_FORCE_RADIANS
 //#define GLM_FORCE_DEPTH_ZERO_TO_ONE
@@ -250,7 +251,24 @@ void WindowRenderer::flush(VkCommandBuffer commandbuffer) {
 
 
 void WindowRenderer::draw(VkCommandBuffer commandBuffer) {
+  /* TEMPORARY probe (nowinpass): drop the window-mask pass, to measure what it
+     costs.  The layers then test against a stale mask. */
+  if (yab_probe_flag("nowinpass")) return;
   if (window[0].isNeedDraw() || window[1].isNeedDraw()) {
+#ifdef YAB_VK_LOG_PASSES
+    /* TEMPORARY probe: how often the window-mask pass runs.  It is a third
+       render pass in the field, invisible in the segment table because it sits
+       before the setup mark, so its cost would be blamed on the next pass. */
+    {
+      static unsigned n, f;
+      f++;
+      n++;
+      if ((f % 240) == 0) {
+        LOG_INFO("vkr: window mask pass %u of the last 240 fields", n);
+        n = 0;
+      }
+    }
+#endif
     VkDevice device = vulkan->getDevice();
 
     std::array<VkClearValue, 2> clear_values{};

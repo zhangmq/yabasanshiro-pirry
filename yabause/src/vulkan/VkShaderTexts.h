@@ -69,6 +69,7 @@ const std::string & blurFrag();
 const std::string & specialPriorityColorOffsetFrag();
 const std::string & backFrag();
 const std::string & cramFrag();
+const std::string & cramDepthFrag();
 const std::string & cramSpecialPriorityFrag();
 const std::string & cramAddFrag();
 

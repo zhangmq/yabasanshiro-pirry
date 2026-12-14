@@ -47,7 +47,14 @@ extern "C" unsigned Vdp2FieldSeq(void);
 
 namespace VkGpuProf {
 
+/* TEMPORARY probe (YAB_VK_MARKCOST): eight extra slots, so a burst of marks with
+   nothing between them can be timed.  The ring layout of a normal build is
+   untouched. */
+#ifdef YAB_VK_MARKCOST
+enum { SEG_COUNT = 21, RING = 64 };
+#else
 enum { SEG_COUNT = 13, RING = 64 };
+#endif
 
 enum {
   SEG_FRAME_BEGIN = 0,
@@ -71,6 +78,10 @@ enum {
      slots per submission, or the later marks overwrite the earlier ones. */
   SEG_UPLOAD1_BEGIN = 11,
   SEG_UPLOAD1_END = 12
+#ifdef YAB_VK_MARKCOST
+  , SEG_MK0 = 13, SEG_MK1 = 14, SEG_MK2 = 15, SEG_MK3 = 16,
+  SEG_MK4 = 17, SEG_MK5 = 18, SEG_MK6 = 19, SEG_MK7 = 20
+#endif
 };
 
 /* Vulkan 1.3's global timestamp (stage NONE) is the only one a render pass
@@ -98,10 +109,16 @@ struct State {
   unsigned upload1N;
   unsigned uploadN;     /* upload submissions of the field being recorded */
   unsigned vdp1N;
+#ifdef YAB_VK_MARKCOST
+  double mkAcc[8];      /* per-mark span of the burst, average over the window */
+#endif
   State() : enabled(-1), device(VK_NULL_HANDLE), pool(VK_NULL_HANDLE), period(0.0f), ts2(NULL),
             frame(0), frames(0), uploadOpen(0), debugN(0), vdp1Acc(0.0), passBeginAcc(0.0), copyAcc(0.0), upload1Acc(0.0), upload1N(0), uploadN(0), vdp1N(0) {
     for (int i = 0; i < SEG_COUNT; i++) acc[i] = 0.0;
     for (int i = 0; i < 6; i++) cpuAcc[i] = 0.0;
+#ifdef YAB_VK_MARKCOST
+    for (int i = 0; i < 8; i++) mkAcc[i] = 0.0;
+#endif
   }
 };
 
@@ -186,6 +203,9 @@ inline void frameBegin(VkCommandBuffer cmd) {
      unavailable instead of returning the value of 64 fields ago. */
   vkCmdResetQueryPool(cmd, s.pool, ((s.frame + 1) % RING) * SEG_COUNT + SEG_VDP1_BEGIN,
                       SEG_UPLOAD1_END - SEG_VDP1_BEGIN + 1);
+#ifdef YAB_VK_MARKCOST
+  vkCmdResetQueryPool(cmd, s.pool, (s.frame % RING) * SEG_COUNT + SEG_MK0, 8);
+#endif
   mark(cmd, SEG_FRAME_BEGIN);
   s.uploadOpen = 0;
   s.uploadN = 0;
@@ -280,6 +300,11 @@ inline void afterSubmit() {
   for (unsigned i = 0; i < sizeof(used) / sizeof(used[0]); i++) {
     if (data[used[i] * 2 + 1] == 0) return;   /* not all of them are in yet */
   }
+#ifdef YAB_VK_MARKCOST
+  for (int i = 0; i < 8; i++) {
+    if (data[(SEG_MK0 + i) * 2 + 1] == 0) return;   /* the burst is not in yet */
+  }
+#endif
   static const double k = 1.0 / 1000.0; /* ns -> us */
   s.acc[0] += (double)(data[SEG_UPLOAD_END * 2] - data[SEG_UPLOAD_BEGIN * 2]) * s.period * k;
   /* The copy mark belongs to the second upload, so the span starts there. */
@@ -299,6 +324,12 @@ inline void afterSubmit() {
     s.vdp1Acc += (double)(data[SEG_VDP1_END * 2] - data[SEG_VDP1_BEGIN * 2]) * s.period * k;
     s.vdp1N++;
   }
+#ifdef YAB_VK_MARKCOST
+  for (int i = 0; i < 8; i++) {
+    const int prev = (i == 0) ? SEG_SETUP_END : (SEG_MK0 + i - 1);
+    s.mkAcc[i] += (double)(data[(SEG_MK0 + i) * 2] - data[prev * 2]) * s.period * k;
+  }
+#endif
   s.frames++;
   if (s.frames >= 240) {
     const double n = (double)s.frames;
@@ -314,6 +345,11 @@ inline void afterSubmit() {
          (s.acc[0] + upB + s.acc[1] + s.acc[2] + s.acc[3] + s.acc[4]) / n,
          s.cpuAcc[0] / n, s.cpuAcc[1] / n, s.cpuAcc[2] / n,
          s.cpuAcc[3] / n, s.cpuAcc[4] / n, s.cpuAcc[5] / n);
+#ifdef YAB_VK_MARKCOST
+    LOG_INFO("gpuprof: markcost mk=%.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f (first=SETUP_END->MK0)",
+             s.mkAcc[0] / n, s.mkAcc[1] / n, s.mkAcc[2] / n, s.mkAcc[3] / n,
+             s.mkAcc[4] / n, s.mkAcc[5] / n, s.mkAcc[6] / n, s.mkAcc[7] / n);
+#endif
     for (int i = 0; i < SEG_COUNT; i++) s.acc[i] = 0.0;
     for (int i = 0; i < 6; i++) s.cpuAcc[i] = 0.0;
     s.frames = 0;
@@ -323,6 +359,9 @@ inline void afterSubmit() {
     s.upload1Acc = 0.0;
     s.upload1N = 0;
     s.vdp1N = 0;
+#ifdef YAB_VK_MARKCOST
+    for (int i = 0; i < 8; i++) s.mkAcc[i] = 0.0;
+#endif
   }
 }
 

@@ -327,6 +327,11 @@ class VdpBack : public VdpPipeline {
 public:
   VdpBack(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm);
   virtual void createColorAttachment(VkPipelineColorBlendAttachmentState & colorAttachment);
+  /* The GLES renderer draws the back screen with the depth test off
+     (yglshaderes.c: YglDrawBackScreen does glDisable(GL_DEPTH_TEST)), and it is
+     the first thing a field draws at its lowest depth, so testing and writing
+     depth for it is work whose result nothing can observe. */
+  void createDpethStencil(VkPipelineDepthStencilStateCreateInfo & depthStencil);
 };
 
 

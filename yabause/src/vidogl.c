@@ -7068,6 +7068,31 @@ static double glprof_now(void) {
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
 }
+#ifdef YAB_CPU_SPLIT
+/* TEMPORARY probe (YAB_CPU_SPLIT): the GL side of the three stages the Vulkan
+   path reports (layer build / texture upload / draw), so the two backends' CPU
+   time can be compared block by block.  Printed next to the Vulkan line. */
+static double cs_m0, cs_m1, cs_m2, cs_m3, cs_build, cs_upload, cs_draw;
+static unsigned cs_n;
+static int cs_have0;   /* the layer build ran this field */
+/* Per-layer marks of the VDP2 build, the same layers the Vulkan probe breaks
+   down (pre / nbg3 / nbg2 / nbg1 / nbg0 / rbg0 / back+line). */
+static double cs_l[8];
+#define CS_LMARK(i) do { cs_l[i] = glprof_now(); } while (0)
+static void cs_gl_report(void) {
+  if (++cs_n % 240 != 0) return;
+  LOG_INFO("cpufl: build=%.3f upload=%.3f draw=%.3f sum=%.3f ms/field (n=%u)",
+           cs_build / 240.0, cs_upload / 240.0, cs_draw / 240.0,
+           (cs_build + cs_upload + cs_draw) / 240.0, 240u);
+  LOG_INFO("glscreens: pre=%.2f nbg3=%.2f nbg2=%.2f nbg1=%.2f nbg0=%.2f rbg0=%.2f back=%.2f ms/field",
+           (cs_l[1] - cs_l[0]), (cs_l[2] - cs_l[1]), (cs_l[3] - cs_l[2]), (cs_l[4] - cs_l[3]),
+           (cs_l[5] - cs_l[4]), (cs_l[6] - cs_l[5]), (cs_l[7] - cs_l[6]));
+  cs_build = cs_upload = cs_draw = 0.0;
+}
+#define CS_MARK(i) do { cs_m##i = glprof_now(); } while (0)
+#else
+#define CS_MARK(i) do { } while (0)
+#endif
 static void glprof_add(int which, double ms) {
   if (g_glprof_enabled < 0) {
     const char *e = getenv("YAB_GL_PROF");
@@ -7091,11 +7116,26 @@ void VIDOGLVdp2DrawEnd(void)
   Vdp2DrawRotationSync();
   FrameProfileAdd("Vdp2DrawRotationSync end");
 
+#ifdef YAB_CPU_SPLIT
+  if (cs_have0) {
+    cs_build += glprof_now() - cs_m0;
+    cs_have0 = 0;
+  }
+#endif
+  CS_MARK(1);
   YglTmPush(YglTM);
+  CS_MARK(2);
 
   { double t_ = glprof_now(); glgpu_mark(2); YglRender(); glgpu_mark(3);
     glgpu_mark(5);
     glprof_add(1, glprof_now() - t_); glgpu_field_end(); }
+#if defined(YAB_CPU_SPLIT) && defined(__LIBRETRO__)
+  {
+    cs_upload += cs_m2 - cs_m1;
+    cs_draw   += glprof_now() - cs_m2;
+    cs_gl_report();
+  }
+#endif
 
 
   /* It would be better to reset manualchange in a Vdp1SwapFrameBuffer
@@ -9045,29 +9085,40 @@ static void Vdp2DrawScreensPre(int access_mask)
 
 
   Vdp2DrawRBG0();
+  CS_LMARK(6);
   FrameProfileAdd("RBG0 end");
 
   Vdp2DrawBackScreen();
   Vdp2DrawLineColorScreen();
+  CS_LMARK(7);
 }
 
 static void Vdp2DrawScreensNbg(int with_nbg0)
 {
   EdgeScrollFrame();   /* g_rs_n[] per frame from fixVdp2Regs */
   Vdp2DrawNBG3();
+  CS_LMARK(2);
   FrameProfileAdd("NBG3 end");
   Vdp2DrawNBG2();
+  CS_LMARK(3);
   FrameProfileAdd("NBG2 end");
   Vdp2DrawNBG1();
+  CS_LMARK(4);
   FrameProfileAdd("NBG1 end");
   if (with_nbg0) {
     Vdp2DrawNBG0();
     FrameProfileAdd("NBG0 end");
   }
+  CS_LMARK(5);
 }
 
 void VIDOGLVdp2DrawScreens(void)
 {
+  CS_MARK(0);
+#ifdef YAB_CPU_SPLIT
+  cs_have0 = 1;
+  CS_LMARK(0);
+#endif
   glgpu_mark(4);   /* start of the VDP2 phase: layer builds may flush draws */
   /* In the serial path Vdp2DrawScreensPre(0) does not recompute the VRAM access mask oglAcVram; only
        VIDOGLVdp1DrawStart does, and only if VDP1 draws in that frame. A pure VDP2 bitmap player (FMV) with double
@@ -9085,6 +9136,7 @@ void VIDOGLVdp2DrawScreens(void)
       Vdp2DrawScreensPre(0);
     }
   }
+  CS_LMARK(1);
   Vdp2DrawScreensNbg(1);
   Vdp2DrawRotationSync();
   /* TEMPORARY probe (YAB_GL_READPIX=1): a one-pixel readback forces the driver

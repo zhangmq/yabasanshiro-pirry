@@ -297,6 +297,41 @@ static void pb_report_field(void) {
   }
 }
 
+/* TEMPORARY probe (YAB_CPU_SPLIT, build-time form for front ends that cannot set
+   the environment): split the render thread's per-field CPU time between the
+   three backend entry points, so Vulkan and GLES can be compared stage by stage
+   on one build.  The sprite side is the emulator's own draw-list walk plus the
+   backend's polygon generation; the VDP2 side is the whole field render. */
+#ifdef YAB_CPU_SPLIT
+static double cs_gen_ms, cs_rend_ms, cs_vdp2_ms;
+/* From the start of the layer drawing (VBlank-OUT) to the end of the field's
+   renderer call (VBlank-IN): the whole per-field renderer cost, with the same
+   meaning for both backends, since both build in Vdp2DrawScreens() and finish
+   in Vdp2DrawEnd(). */
+static double cs_t_screens, cs_field_ms;
+static unsigned cs_n;
+static void cs_report(void) {
+  if (++cs_n % 240 != 0) return;
+  /* logcat, not stderr: the front end does not capture stderr on Android. */
+  LOG_INFO("cpuf: vdp1gen=%.3f vdp1end=%.3f vdp2end=%.3f field=%.3f ms/field (n=%u)",
+           cs_gen_ms / 240.0, cs_rend_ms / 240.0, cs_vdp2_ms / 240.0,
+           cs_field_ms / 240.0, 240u);
+  cs_gen_ms = cs_rend_ms = cs_vdp2_ms = 0.0;
+  cs_field_ms = 0.0;
+}
+static void cs_screens_begin(void) { cs_t_screens = pb_now_ms(); }
+static void cs_vdp2_draw_end(void) {
+  const double t0_ = pb_now_ms();
+  VIDCore->Vdp2DrawEnd();
+  cs_vdp2_ms += pb_now_ms() - t0_;
+  if (cs_t_screens > 0.0) cs_field_ms += pb_now_ms() - cs_t_screens;
+  cs_report();
+}
+#else
+#define cs_vdp2_draw_end() VIDCore->Vdp2DrawEnd()
+#define cs_screens_begin() do { } while (0)
+#endif
+
 static void Vdp2JoinPendingVIN(void) {
   if (vin_render_pending) {
     if (g_join_abort) { vin_render_pending = 0; return; }
@@ -994,8 +1029,21 @@ static void Vdp2HandleEvent(int evcode) {
     case VDPEV_DIRECT_DRAW:
       FrameProfileAdd("DirectDraw start");
       FRAMELOG("VDP1: VDPEV_DIRECT_DRAW(T)");
+#ifdef YAB_CPU_SPLIT
+      {
+        double t0_ = pb_now_ms();
+        Vdp1Draw();
+        cs_gen_ms += pb_now_ms() - t0_;
+      }
+      {
+        double t0_ = pb_now_ms();
+        VIDCore->Vdp1DrawEnd();
+        cs_rend_ms += pb_now_ms() - t0_;
+      }
+#else
       Vdp1Draw();
       VIDCore->Vdp1DrawEnd();
+#endif
       Vdp1External.frame_change_plot = 0;
       FrameProfileAdd("DirectDraw end");
       Vdp1RcvSignal();
@@ -1315,7 +1363,7 @@ void vdp2VBlankIN(void) {
    now we're lying a little here as we're not swapping the framebuffers. */
    //if (Vdp1External.manualchange) Vdp1Regs->EDSR >>= 1;
 
-   VIDCore->Vdp2DrawEnd();
+   cs_vdp2_draw_end();
    /* In decoupled mode the emulation thread sets both itself (Vdp2VBlankIN); doing it here would
       fire a second time. */
    if (!g_vin_decoupled) {
@@ -1413,7 +1461,7 @@ void Vdp2VBlankIN(void) {
    now we're lying a little here as we're not swapping the framebuffers. */
    //if (Vdp1External.manualchange) Vdp1Regs->EDSR >>= 1;
 
-   VIDCore->Vdp2DrawEnd();
+   cs_vdp2_draw_end();
    frameSkipAndLimit();
    VIDCore->Sync();
    Vdp2Regs->TVSTAT |= 0x0008;
@@ -2183,6 +2231,9 @@ void vdp2VBlankOUT(void) {
     /* Runs on the VdpProc render thread, not on the emulation thread, hence the cross-thread macro
        with a local stack t0. */
     { double t_ = pb_enabled() ? pb_now_ms() : 0.0;
+#ifdef YAB_CPU_SPLIT
+      cs_screens_begin();
+#endif
       VIDCore->Vdp2DrawScreens();
       if (pb_on) pb_screens_ms += pb_now_ms() - t_; }
   }

@@ -108,6 +108,7 @@ int main(int argc, char ** argv) {
       {1, VkShaderTexts::specialPriorityColorOffsetFrag},
       {1, VkShaderTexts::backFrag},
       {1, VkShaderTexts::cramFrag},
+      {1, VkShaderTexts::cramDepthFrag},
       {1, VkShaderTexts::cramSpecialPriorityFrag},
       {1, VkShaderTexts::cramAddFrag},
       {1, VkShaderTexts::groundFrag},

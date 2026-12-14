@@ -1550,6 +1550,20 @@ static void core_log_sink(int level, const char *line)
    it is configured), so they are resolved again at every load instead of being
    cached from retro_set_environment.  The core never creates a directory: it
    writes into the save directory it was given. */
+
+/* The driver pipeline cache blob lives next to the rest of what this core
+   persists for a title.  The path is rebuilt from the save directory resolved
+   for this load; when the front end gave none, the renderer keeps the cache in
+   memory only. */
+const char *yabLibretroVkCachePath(void)
+{
+   static char path[sizeof(libretro_save_dir) + 32];
+   if (libretro_save_dir[0] == '\0')
+      return NULL;
+   snprintf(path, sizeof(path), "%s/yabasanshiro.vkpipe", libretro_save_dir);
+   return path;
+}
+
 static void resolve_frontend_paths(retro_environment_t cb, int log)
 {
    const char *save_dir = NULL;
