@@ -16,6 +16,13 @@
 #ifdef __LIBRETRO__
 
 #include "libretro/ygl_glproc.h"
+#include "libretro/log.h"
+
+/* Builds for a front end that cannot pass environment variables (an Android
+   app) turn the probe on by default with -DYAB_PROBE_DEFAULT_ON=1. */
+#ifndef YAB_PROBE_DEFAULT_ON
+#define YAB_PROBE_DEFAULT_ON 0
+#endif
 
 #ifndef GL_TIMESTAMP
 #define GL_TIMESTAMP 0x8E28
@@ -43,18 +50,18 @@ static ygl_pfn_getqueryobjectui64v_t glgpu_result;
 static void glgpu_init(void)
 {
   const char *e = getenv("YAB_GL_PROF");
-  glgpu_enabled = (e != NULL && e[0] == '1') ? 1 : 0;
+  glgpu_enabled = (e != NULL) ? (e[0] == '1') : (YAB_PROBE_DEFAULT_ON != 0);
   if (!glgpu_enabled) return;
   glgpu_counter = p_glQueryCounter ? p_glQueryCounter : p_glQueryCounterEXT;
   glgpu_result  = p_glGetQueryObjectui64v ? p_glGetQueryObjectui64v : p_glGetQueryObjectui64vEXT;
   if (p_glGenQueries == NULL || glgpu_counter == NULL || glgpu_result == NULL) {
     glgpu_enabled = 0;
-    fprintf(stderr, "glgpu: timer queries are not available, profile off\n");
+    LOG_INFO("glgpu: timer queries are not available, profile off");
     return;
   }
   memset(glgpu_query, 0, sizeof(glgpu_query));
   p_glGenQueries(GLGPUPROF_RING * GLGPUPROF_MARKS, &glgpu_query[0][0]);
-  fprintf(stderr, "glgpu: enabled\n");
+  LOG_INFO("glgpu: enabled");
 }
 
 static void glgpu_mark(int i)
@@ -100,10 +107,9 @@ static void glgpu_field_end(void)
   glgpu_frames++;
   if (glgpu_frames >= 240) {
     const double n = (double)glgpu_frames;
-    fprintf(stderr, "glgpu: fields=%u vdp1=%.1fus vdp2=%.1fus phase=%.1fus total=%.1fus\n",
-            glgpu_frames, glgpu_acc[0] / n, glgpu_acc[1] / n, glgpu_acc[2] / n,
-            (glgpu_acc[0] + glgpu_acc[2]) / n);
-    fflush(stderr);
+    LOG_INFO("glgpu: fields=%u vdp1=%.1fus vdp2=%.1fus phase=%.1fus total=%.1fus",
+             glgpu_frames, glgpu_acc[0] / n, glgpu_acc[1] / n, glgpu_acc[2] / n,
+             (glgpu_acc[0] + glgpu_acc[2]) / n);
     glgpu_acc[0] = glgpu_acc[1] = glgpu_acc[2] = glgpu_acc[3] = 0.0;
     glgpu_frames = 0;
   }

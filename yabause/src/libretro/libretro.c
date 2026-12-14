@@ -187,6 +187,7 @@ static int cmd_disc_eject;
 static char cmd_disc_path[YAB_PATH_MAX];
 
 extern int YabSaveStateBuffer(void **buffer, size_t *size);
+extern size_t YabSaveStateBufferMax(void);
 extern int YabLoadStateBuffer(const void *buffer, size_t size);
 /* Engine-side repair after a state load/reset: the state restores Vdp1Regs/
    Vdp2Regs/RAM but not the renderer's field state machine (queues, snapshots,
@@ -232,6 +233,7 @@ static int yab_cmd_exec(int type, const void *load, size_t load_size,
       }
    } else if (type == YAB_CMD_LOAD) {
       ok = (YabLoadStateBuffer(load, load_size) == 0) ? 1 : 0;
+      LOG_INFO("engine: state load %s (%u bytes)", ok ? "ok" : "FAILED", (unsigned)load_size);
       if (ok) {
          Vdp2AfterLoadState();
          SNDLibretroDropBacklog();
@@ -2547,13 +2549,13 @@ RETRO_API size_t retro_serialize_size(void)
 {
    if (!engine_up)
       return 0;
-   if (state_size == 0) {
-      if (yab_cmd_wait(YAB_CMD_SAVE, NULL, 0) && cmd_save_buf != NULL)
-         state_size = cmd_save_size + (2u << 20);
-      free(cmd_save_buf);
-      cmd_save_buf = NULL;
-      cmd_save_size = 0;
-   }
+   /* Probing a save here under-measures badly: the front end asks this while
+      the machine is still initialising (the first probe measured 48 bytes for
+      a state that is 4.9 MB once the game runs), and the front end then holds
+      a buffer far too small for the real state.  Report the buffer the saver
+      can write instead; a state that fills it fails the save on both sides. */
+   if (state_size == 0)
+      state_size = YabSaveStateBufferMax();
    return state_size;
 }
 
@@ -2578,13 +2580,10 @@ RETRO_API bool retro_serialize(void *data, size_t size)
    memcpy(data, cmd_save_buf, cmd_save_size);
    if (size > cmd_save_size)
       memset((uint8_t *)data + cmd_save_size, 0, size - cmd_save_size);
-   /* YabLoadStateStream() requires header.size == (bytes - 0x14); the frontend
-      allocated exactly the size we reported, so rewrite that field for the
-      padded buffer (the engine's own value is the unpadded payload size). */
-   {
-      uint32_t payload = (uint32_t)(size - 0x14);
-      memcpy((uint8_t *)data + 8, &payload, sizeof(payload));
-   }
+   /* The engine's header keeps the size of the state it actually wrote; the
+      tail of the front end's buffer stays zero.  (Rewriting it to the padded
+      length made loading depend on the front end handing back exactly that
+      many bytes, which RetroArch's RZIP container does not.) */
    free(cmd_save_buf);
    cmd_save_buf = NULL;
    cmd_save_size = 0;
@@ -2593,8 +2592,11 @@ RETRO_API bool retro_serialize(void *data, size_t size)
 
 RETRO_API bool retro_unserialize(const void *data, size_t size)
 {
-   if (!engine_up || data == NULL || size == 0)
+   if (!engine_up || data == NULL || size == 0) {
+      LOG_INFO("engine: retro_unserialize refused (engine_up=%d data=%d size=%u)",
+               engine_up ? 1 : 0, data != NULL ? 1 : 0, (unsigned)size);
       return false;
+   }
    return yab_cmd_wait(YAB_CMD_LOAD, data, size) ? true : false;
 }
 
@@ -3096,6 +3098,8 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
       unsigned pref = RETRO_HW_CONTEXT_NONE;
       if (environ_cb != NULL)
          environ_cb(RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, &pref);
+      /* The front end's hint (6 = Vulkan); it is what decides here. */
+      LOG_INFO("engine: preferred hw render hint = %u", pref);
       if (pref == RETRO_HW_CONTEXT_VULKAN) {
          /* Tell the front end which instance version the shaders need before it
             creates the instance, and before SET_HW_RENDER asks for the context.

@@ -93,12 +93,18 @@ inline State &state() { static State s; return s; }
 
 /* Creates the query pool the first time it is asked for.  Returns false when
    the device cannot do timestamps at all or the env var is not set. */
+/* Builds for a front end that cannot pass environment variables turn the probe
+   on by default with -DYAB_PROBE_DEFAULT_ON=1. */
+#ifndef YAB_PROBE_DEFAULT_ON
+#define YAB_PROBE_DEFAULT_ON 0
+#endif
+
 inline bool init(VkDevice device, VkPhysicalDevice physical) {
   State &s = state();
   if (s.enabled >= 0) return s.enabled != 0;
   s.enabled = 0;
   const char *e = getenv("YAB_VK_PROF");
-  if (e == NULL || e[0] != '1') return false;
+  if (e != NULL ? (e[0] != '1') : (YAB_PROBE_DEFAULT_ON == 0)) return false;
   if (device == VK_NULL_HANDLE || physical == VK_NULL_HANDLE) return false;
 
   VkPhysicalDeviceProperties props;
