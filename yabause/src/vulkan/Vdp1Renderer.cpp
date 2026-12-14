@@ -447,15 +447,21 @@ void Vdp1Renderer::drawStart(void) {
   piplelines.clear();
   currentPipeLine = nullptr;
 
-#ifdef __LIBRETRO__
-  /* Every field recycles the pool, the descriptor sets and the staging buffers
-     this renderer wrote while recording the previous one.  The front end owns
-     the submission, so there is no fence to wait on for that frame; draining
-     the queue is what makes the reset below legal ("All VkCommandBuffer
-     objects allocated from commandPool must not be in the pending state"). */
-  yabLibretroVkQueueWaitIdle();
-#endif
+#ifndef __LIBRETRO__
+  /* Standalone: the window's present waits for the queue, so nothing can be
+     pending here and the pool is discarded as a whole (original behaviour). */
   vkResetCommandPool(vulkan->getDevice(),this->_command_pool,0);
+#else
+  /* No pool-wide reset here.  These submissions carry no fence, so "is anything
+     still executing?" is not known at this point; resetting the pool would
+     discard command buffers that may still be pending -- and the front end also
+     references one of its own per slot, so a pool reset is not ours to do
+     anyway.  The 32-entry ring in getNextCommandBuffer() is what makes this
+     safe instead: a field takes one or two buffers, so a given buffer comes
+     round again about 16 fields later, while the front end's image ring keeps
+     the CPU at most about three fields ahead of the GPU.  Each buffer is reset
+     individually when it is handed out again, by which time it is long done. */
+#endif
   tm->reset();
   vm->reset();
 

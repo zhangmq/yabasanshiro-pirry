@@ -84,6 +84,7 @@ extern "C" {
      specification is only allowed at namespace scope. */
   /* The frame is recorded here and handed over in YuiSwapBuffers(). */
   void yabLibretroVkFrameRecorded(VkCommandBuffer cmd, unsigned slot);
+  extern "C" VkSemaphore yabLibretroVkSlotSemaphore(unsigned slot);
   /* Optional YAB_VK_DUMP readback, recorded into the frame before it ends. */
   void yabLibretroVkRecordFrameDump(VkCommandBuffer cmd, unsigned slot);
 
@@ -596,9 +597,10 @@ void VIDVulkan::Vdp2DrawEnd(void)
 
 
 #ifdef __LIBRETRO__
-  /* This slot's buffer was handed to the front end (or submitted by us and its
-     fence waited in BeginRender above), so it is finished and can be re-recorded
-     on its own -- no pool-wide reset, which would touch the other two slots. */
+  /* This slot's buffer was handed to the front end, and the front end hands a
+     slot back only once the frame that used it is done -- so it is finished and
+     can be re-recorded on its own.  No pool-wide reset: it would touch the other
+     two slots, which may still be in flight. */
   vkResetCommandBuffer(_command_buffers[fi], 0);
 #endif
   vkBeginCommandBuffer(_command_buffers[fi], &command_buffer_begin_info);
@@ -939,12 +941,34 @@ void VIDVulkan::Vdp2DrawEnd(void)
   vkEndCommandBuffer(_command_buffers[fi]);
 
 #ifdef __LIBRETRO__
-  /* libretro: nothing is submitted here.  The field's command buffer is handed
-     to the front end at the engine's present point, YuiSwapBuffers() below --
-     the same hook the standalone and the Android host present from, and the same
-     one the reference libretro core hands its image over in.  Everything between
-     here and there is the standalone renderer's own submission, which has no
-     swapchain to present to under a libretro front end. */
+  /* libretro: the renderer submits the field itself, here, and signals the
+     slot's completion semaphore; the front end is handed only the finished image
+     plus that semaphore at the present point.  Submitting at present time
+     instead (handing the command buffer over) made the front end's swap carry
+     this field's whole workload and put the VDP1 and VDP2 submissions in an
+     order nobody guarantees. */
+  {
+    vector<VkSemaphore> waitSem;
+    VkSemaphore texSem = tm->getCompleteSemaphore();
+    if (texSem != VK_NULL_HANDLE)
+      waitSem.push_back(texSem);
+    VkSemaphore rbgSem = rbgGenerator->getCompleteSemaphore();
+    if (rbgSem != VK_NULL_HANDLE)
+      waitSem.push_back(rbgSem);
+
+    VkSemaphore doneSem = yabLibretroVkSlotSemaphore((unsigned)fi);
+    VkSubmitInfo submit_info{};
+    submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit_info.waitSemaphoreCount = (uint32_t)waitSem.size();
+    submit_info.pWaitSemaphores = waitSem.empty() ? nullptr : waitSem.data();
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    submit_info.pWaitDstStageMask = waitSem.empty() ? nullptr : &wait_stage;
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &_command_buffers[fi];
+    submit_info.signalSemaphoreCount = doneSem != VK_NULL_HANDLE ? 1u : 0u;
+    submit_info.pSignalSemaphores = doneSem != VK_NULL_HANDLE ? &doneSem : nullptr;
+    yabLibretroVkQueueSubmit(getVulkanQueue(), 1, &submit_info, VK_NULL_HANDLE);
+  }
   yabLibretroVkFrameRecorded(_command_buffers[fi], (unsigned)fi);
 #else
   vector<VkSemaphore> waitSem;
