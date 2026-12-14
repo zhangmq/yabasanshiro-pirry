@@ -168,6 +168,9 @@ VdpPipeline * VdpPipelineFactory::getPipeline(
   case PG_VDP2_MOSAIC:
     current = new VdpPipelineMosaic(vulkan, tm, vm);
     break;
+  case PG_VDP2_BLUR:
+    current = new VdpPipelineBlur(vulkan, tm, vm);
+    break;
   case PG_VDP1_SYSTEM_CLIP:
     current = new VDP1SystemClip(vulkan, tm, vm);
     break;
@@ -185,9 +188,6 @@ VdpPipeline * VdpPipelineFactory::getPipeline(
     break;
   case PG_VDP2_NOBLEND_CRAM:
     current = new VdpPipelineCramNoblend(vulkan, tm, vm);
-    break;
-  case PG_VDP2_PER_LINE_ALPHA_CRAM:
-    current = new VdpPipelinePreLineAlphaCram(vulkan, tm, vm);
     break;
   case PG_VDP2_NORMAL_CRAM_SPECIAL_PRIORITY_COLOROFFSET:
     current = new VdpPipelineSpecialPriorityColorOffset(vulkan, tm, vm);

@@ -147,9 +147,10 @@ VkRenderPass Window::GetVulkanRenderPass()
 	return _render_pass;
 }
 
-VkRenderPass Window::GetVulkanKeepRenderPass()
+/* The standalone pass presents from its colour attachment. */
+VkImageLayout Window::getColorFinalLayout()
 {
-  return _render_pass_keep;
+  return VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 }
 
 
@@ -415,7 +416,12 @@ void Window::_InitRenderPass()
 	attachments[ 1 ].format						= _depth_stencil_format;
 	attachments[ 1 ].samples					= VK_SAMPLE_COUNT_1_BIT;
 	attachments[ 1 ].loadOp						= VK_ATTACHMENT_LOAD_OP_CLEAR;
-	attachments[ 1 ].storeOp					= VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	/* STORE, although nothing reads the depth after the field: a VDP2 effect
+	   layer ends this pass in the middle of the field and resumes it with a pass
+	   that loads the depth.  With DONT_CARE the priority staircase the layers
+	   wrote is gone at that point and the remaining layers test against
+	   undefined values. */
+	attachments[ 1 ].storeOp					= VK_ATTACHMENT_STORE_OP_STORE;
 	attachments[ 1 ].stencilLoadOp				= VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 	attachments[ 1 ].stencilStoreOp				= VK_ATTACHMENT_STORE_OP_STORE;
 	attachments[ 1 ].initialLayout				= VK_IMAGE_LAYOUT_UNDEFINED;
@@ -438,26 +444,34 @@ void Window::_InitRenderPass()
 	sub_passes[ 0 ].pDepthStencilAttachment		= &sub_pass_0_depth_stencil_attachment;
 
 
+	/* One dependency, the same one the libretro window's pass declares: the
+	   renderer's resume pass (loadOp = LOAD, used when a VDP2 effect layer ends
+	   the field pass mid-frame) is only compatible with this pass if the set
+	   matches. */
+	VkSubpassDependency dependency {};
+	dependency.srcSubpass		= VK_SUBPASS_EXTERNAL;
+	dependency.dstSubpass		= 0;
+	dependency.srcStageMask		= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	dependency.dstStageMask		= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	dependency.srcAccessMask	= 0;
+	dependency.dstAccessMask	= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
 	VkRenderPassCreateInfo render_pass_create_info {};
 	render_pass_create_info.sType				= VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
 	render_pass_create_info.attachmentCount		= attachments.size();
 	render_pass_create_info.pAttachments		= attachments.data();
 	render_pass_create_info.subpassCount		= sub_passes.size();
 	render_pass_create_info.pSubpasses			= sub_passes.data();
+	render_pass_create_info.dependencyCount		= 1;
+	render_pass_create_info.pDependencies		= &dependency;
 
 	ErrorCheck( vkCreateRenderPass( _renderer->GetVulkanDevice(), &render_pass_create_info, nullptr, &_render_pass ) );
-
-  attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-  attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-
-  ErrorCheck(vkCreateRenderPass(_renderer->GetVulkanDevice(), &render_pass_create_info, nullptr, &_render_pass_keep));
 
 }
 
 void Window::_DeInitRenderPass()
 {
 	vkDestroyRenderPass( _renderer->GetVulkanDevice(), _render_pass, nullptr );
-  vkDestroyRenderPass(_renderer->GetVulkanDevice(), _render_pass_keep, nullptr);
 }
 
 void Window::_InitFramebuffers()

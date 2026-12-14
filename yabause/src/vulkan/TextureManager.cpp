@@ -19,6 +19,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 */
 
 #include "TextureManager.h"
+#include "VkGpuProf.h"
 #include "VIDVulkan.h"
 #include "vulkan/vulkan.hpp"
 
@@ -196,30 +197,50 @@ void TextureManager::setCharBankMask(uint32_t mask) {
   g_vdp2_char_bank_mask = mask;
 }
 
-void TextureManager::markDirty(unsigned int y, unsigned int h) {
-  int y0, y1, i, j;
-  if (!persist() || h == 0) return;
-  y0 = (int)y; y1 = (int)(y + h);
-  if (_dirtyN >= 4) {   /* full: merge the two closest bands, then add */
-    int a = 0, b = 1, best = 0x7FFFFFFF;
-    for (i = 0; i < 4; i++) for (j = 0; j < 4; j++) if (i != j) {
-      int gap = _dirtyY0[j] - _dirtyY1[i];
-      if (gap >= 0 && gap < best) { best = gap; a = i; b = j; }
+void TextureManager::markDirty(unsigned int x, unsigned int y, unsigned int w, unsigned int h) {
+  int x0, x1, y0, y1, i;
+  if (!persist() || w == 0 || h == 0) return;
+  x0 = (int)x; y0 = (int)y;
+  x1 = (int)(x + w); y1 = (int)(y + h);
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > (int)_width) x1 = (int)_width;
+  if (y1 > (int)_height) y1 = (int)_height;
+  if (x0 >= x1 || y0 >= y1) return;
+
+  if (_dirtyN >= 8) {   /* full: fall back to one rectangle over everything */
+    for (i = 1; i < _dirtyN; i++) {
+      if (_dirtyX0[i] < _dirtyX0[0]) _dirtyX0[0] = _dirtyX0[i];
+      if (_dirtyY0[i] < _dirtyY0[0]) _dirtyY0[0] = _dirtyY0[i];
+      if (_dirtyX1[i] > _dirtyX1[0]) _dirtyX1[0] = _dirtyX1[i];
+      if (_dirtyY1[i] > _dirtyY1[0]) _dirtyY1[0] = _dirtyY1[i];
     }
-    if (_dirtyY0[b] < _dirtyY0[a]) _dirtyY0[a] = _dirtyY0[b];
-    if (_dirtyY1[b] > _dirtyY1[a]) _dirtyY1[a] = _dirtyY1[b];
-    _dirtyY0[b] = _dirtyY0[3]; _dirtyY1[b] = _dirtyY1[3];
-    _dirtyN = 3;
+    _dirtyN = 1;
   }
-  _dirtyY0[_dirtyN] = y0; _dirtyY1[_dirtyN] = y1; _dirtyN++;
-  /* merge bands that touch (gaps up to 8 rows are cheaper to upload than to split) */
-  for (i = 0; i < _dirtyN; i++) {
-    for (j = i + 1; j < _dirtyN; j++) {
-      if (_dirtyY0[j] <= _dirtyY1[i] + 8 && _dirtyY0[i] <= _dirtyY1[j] + 8) {
-        if (_dirtyY0[j] < _dirtyY0[i]) _dirtyY0[i] = _dirtyY0[j];
-        if (_dirtyY1[j] > _dirtyY1[i]) _dirtyY1[i] = _dirtyY1[j];
-        _dirtyY0[j] = _dirtyY0[_dirtyN - 1]; _dirtyY1[j] = _dirtyY1[_dirtyN - 1];
-        _dirtyN--; j = i;   /* re-check from this band */
+  _dirtyX0[_dirtyN] = x0; _dirtyY0[_dirtyN] = y0;
+  _dirtyX1[_dirtyN] = x1; _dirtyY1[_dirtyN] = y1;
+  _dirtyN++;
+  mergeDirtyRects();
+}
+
+/* Rectangles that touch (up to 8 pixels of slack on either axis) are cheaper to
+   upload as one box than to split into two copies. */
+void TextureManager::mergeDirtyRects() {
+  int i, j, changed = 1;
+  while (changed) {
+    changed = 0;
+    for (i = 0; i < _dirtyN; i++) {
+      for (j = i + 1; j < _dirtyN; j++) {
+        if (_dirtyX0[j] <= _dirtyX1[i] + 8 && _dirtyX0[i] <= _dirtyX1[j] + 8 &&
+            _dirtyY0[j] <= _dirtyY1[i] + 8 && _dirtyY0[i] <= _dirtyY1[j] + 8) {
+          if (_dirtyX0[j] < _dirtyX0[i]) _dirtyX0[i] = _dirtyX0[j];
+          if (_dirtyY0[j] < _dirtyY0[i]) _dirtyY0[i] = _dirtyY0[j];
+          if (_dirtyX1[j] > _dirtyX1[i]) _dirtyX1[i] = _dirtyX1[j];
+          if (_dirtyY1[j] > _dirtyY1[i]) _dirtyY1[i] = _dirtyY1[j];
+          _dirtyX0[j] = _dirtyX0[_dirtyN - 1]; _dirtyY0[j] = _dirtyY0[_dirtyN - 1];
+          _dirtyX1[j] = _dirtyX1[_dirtyN - 1]; _dirtyY1[j] = _dirtyY1[_dirtyN - 1];
+          _dirtyN--; changed = 1; j = i;   /* re-check from this rectangle */
+        }
       }
     }
   }
@@ -232,7 +253,7 @@ int TextureManager::slotLookup(uint64_t key, unsigned int w, unsigned int h, uns
   if (1 == isCached(key, &c)) {
     *x = (unsigned int)c.x;
     *y = (unsigned int)c.y;
-    if (mark_dirty) markDirty(*y, h);
+    if (mark_dirty) markDirty(*x, *y, w, h);
     return 1;
   }
   return 0;
@@ -267,7 +288,7 @@ void TextureManager::allocate(CharTexture * output, unsigned int w, unsigned int
   }
 
   if ((_width - _currentX) >= w) {
-    markDirty(_currentY, h);
+    markDirty(_currentX, _currentY, w, h);
     *x = _currentX;
     *y = _currentY;
     output->w = _width - w;
@@ -503,7 +524,7 @@ void TextureManager::updateTextureImage(const std::function<void(VkCommandBuffer
      and it always runs before the next field writes the staging buffers.  If a
      caller ever gets here with the previous submission still out, re-beginning
      the one command buffer would be illegal, so wait instead. */
-  if (_uploadPending) waitUploads();
+  if (_uploadPending) { const double tw_ = VkGpuProf::nowMs(); waitUploads(); VkGpuProf::cpuAdd(5, VkGpuProf::nowMs() - tw_); }
 
   vkUnmapMemory(device, stagingBufferMemory);
 
@@ -512,18 +533,32 @@ void TextureManager::updateTextureImage(const std::function<void(VkCommandBuffer
   beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
   //beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   vkBeginCommandBuffer(commandBuffer, &beginInfo);
+  VkGpuProf::uploadBegin(commandBuffer);
 
   //------------------------------------------------------------------------
+  /* TEMPORARY probe (YAB_VK_UPBYTES=1): how many rectangles the atlas copy
+     commands per field and how many bytes they move.  The upload submission is
+     a fixed cost of the Vulkan path -- the GL path uploads inline -- so the
+     volume is what decides whether it is a copy cost or a per-submit cost. */
+  static int upb_on = -1;
+  if (upb_on < 0) { const char *e = getenv("YAB_VK_UPBYTES"); upb_on = (e != NULL && e[0] == '1'); }
+  long long upb_bytes = 0;
+  unsigned upb_regions = 0;
+
   /* Rows to copy: with persistence on, only the bands this field wrote; otherwise
      the whole 0.._yMax range, exactly as before. */
-  int copyY0[4], copyY1[4], copyN = 0;
+  int copyX0[8], copyY0[8], copyX1[8], copyY1[8], copyN = 0;
   if (persist()) {
     int i;
-    for (i = 0; i < _dirtyN; i++) { copyY0[copyN] = _dirtyY0[i]; copyY1[copyN] = _dirtyY1[i]; copyN++; }
+    for (i = 0; i < _dirtyN; i++) {
+      copyX0[copyN] = _dirtyX0[i]; copyY0[copyN] = _dirtyY0[i];
+      copyX1[copyN] = _dirtyX1[i]; copyY1[copyN] = _dirtyY1[i];
+      copyN++;
+    }
     _dirtyN = 0;
   }
   else if (this->_yMax > 0) {
-    copyY0[0] = 0; copyY1[0] = (int)this->_yMax; copyN = 1;
+    copyX0[0] = 0; copyY0[0] = 0; copyX1[0] = (int)_width; copyY1[0] = (int)this->_yMax; copyN = 1;
   }
 
   if (copyN > 0) {
@@ -561,13 +596,17 @@ void TextureManager::updateTextureImage(const std::function<void(VkCommandBuffer
     );
 
     for (int ci = 0; ci < copyN; ci++) {
-      int y0 = copyY0[ci], y1 = copyY1[ci];
+      int x0 = copyX0[ci], x1 = copyX1[ci], y0 = copyY0[ci], y1 = copyY1[ci];
+      if (x0 < 0) x0 = 0;
       if (y0 < 0) y0 = 0;
+      if (x1 > (int)_width) x1 = (int)_width;
       if (y1 > (int)_height) y1 = (int)_height;
-      if (y0 >= y1) continue;
+      if (x0 >= x1 || y0 >= y1) continue;
       VkBufferImageCopy region = {};
-      region.bufferOffset = (VkDeviceSize)y0 * _width * 4;
-      region.bufferRowLength = 0;
+      /* The staging buffer holds the whole atlas, so rows stay _width apart even
+         when only a slot's columns are copied. */
+      region.bufferOffset = ((VkDeviceSize)y0 * _width + (VkDeviceSize)x0) * 4;
+      region.bufferRowLength = _width;
       region.bufferImageHeight = 0;
 
       region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -575,12 +614,14 @@ void TextureManager::updateTextureImage(const std::function<void(VkCommandBuffer
       region.imageSubresource.baseArrayLayer = 0;
       region.imageSubresource.layerCount = 1;
 
-      region.imageOffset = { 0, y0, 0 };
+      region.imageOffset = { x0, y0, 0 };
       region.imageExtent = {
-        _width,
+        (uint32_t)(x1 - x0),
         (uint32_t)(y1 - y0),
         1
       };
+      upb_bytes += (long long)(x1 - x0) * (y1 - y0) * 4;
+      upb_regions++;
       vkCmdCopyBufferToImage(
         commandBuffer,
         stagingBuffer,
@@ -611,9 +652,12 @@ void TextureManager::updateTextureImage(const std::function<void(VkCommandBuffer
     );
   }
 
+  VkGpuProf::uploadCopyEnd(commandBuffer);
+
   f(commandBuffer);
 
 
+  VkGpuProf::uploadEnd(commandBuffer);
   vkEndCommandBuffer(commandBuffer);
   VkSubmitInfo submitInfo = {};
   submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -632,5 +676,19 @@ void TextureManager::updateTextureImage(const std::function<void(VkCommandBuffer
 
   _texture = (unsigned int *)imageBuffer;
 
+  /* TEMPORARY probe (YAB_VK_UPBYTES=1): one line per 240 fields. */
+  if (upb_on) {
+    static unsigned upb_fields;
+    static long long upb_total;
+    static unsigned upb_rtotal;
+    upb_fields++;
+    upb_total += upb_bytes;
+    upb_rtotal += upb_regions;
+    if (upb_fields % 240 == 0)
+      LOG_INFO("upbytes: fields=%u regions=%.2f bytes=%.0f atlas=%dx%d persist=%d",
+               upb_fields, (double)upb_rtotal / 240.0, (double)upb_total / 240.0,
+               (int)_width, (int)_height, persist() ? 1 : 0);
+    if (upb_fields % 240 == 0) { upb_total = 0; upb_rtotal = 0; }
+  }
 }
 

@@ -55,6 +55,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "vdp2.h"
 #include "yabause.h"
 #include "ygl.h"
+#include "GlGpuProf.h"
 #include "threads.h"
 #include "yui.h"
 #include "frameprofile.h"
@@ -2023,7 +2024,12 @@ INLINE void Vdp2SetSpecialPriority(vdp2draw_struct *info, u8 dot, u32 * craminde
 INLINE u32 Vdp2GetAlpha(vdp2draw_struct *info, u8 dot, u32 cramindex) {
   u32 alpha = info->alpha;
   const int CCMD = ((fixVdp2Regs->CCCTL >> 8) & 0x01);  // hard/vdp2/hon/p12_14.htm#CCMD_
-  if (CCMD == 0) {  // Calculate Rate mode
+  const int CCRTMD = ((fixVdp2Regs->CCCTL >> 9) & 0x01); // bit 9: ratio from the second image side
+  /* SFCCMD modes 1-3 are defined for the top image only; a non-top image is
+     fixed to mode 0.  With CCRTMD=1 the alpha written here is consumed by the
+     layer above as the second image's ratio, so the per-dot gates must not
+     apply; with CCRTMD=0 it is the layer's own (top image) weight. */
+  if (CCMD == 0 && CCRTMD == 0) {  // Calculate Rate mode, ratio on the top image side
     switch (info->specialcolormode)
     {
     case 1: if (info->specialcolorfunction == 0) { alpha = 0xFF; } break;
@@ -2032,16 +2038,11 @@ INLINE u32 Vdp2GetAlpha(vdp2draw_struct *info, u8 dot, u32 cramindex) {
       else { if ((info->specialcode & (1 << ((dot & 0xF) >> 1))) == 0) { alpha = 0xFF; } }
       break;
     case 3:
-      /* No color calculation on this layer: the alpha only travels into the next
-         layer's destination-alpha blend, so keep the layer's own ratio instead of
-         the "no calculation" sentinel (the Decathlete title logo band). */
-      if (((Vdp2ColorRamGetColorRaw(cramindex) & 0x8000) == 0)) {
-        alpha = ((info->blendmode & 0x03) == VDP2_CC_NONE) ? info->alpha : 0xFF;
-      }
+      if (((Vdp2ColorRamGetColorRaw(cramindex) & 0x8000) == 0)) { alpha = 0xFF; }
       break;
     }
   }
-  else {  // Calculate Add mode
+  else if (CCRTMD == 0) {  // Calculate Add mode, ratio on the top image side
     alpha = 0xFF;
     switch (info->specialcolormode)
     {
@@ -2053,9 +2054,7 @@ INLINE u32 Vdp2GetAlpha(vdp2draw_struct *info, u8 dot, u32 cramindex) {
       else { if ((info->specialcode & (1 << ((dot & 0xF) >> 1))) == 0) { alpha = 0x40; } }
       break;
     case 3:
-      if (((Vdp2ColorRamGetColorRaw(cramindex) & 0x8000) == 0)) {
-        alpha = ((info->blendmode & 0x03) == VDP2_CC_NONE) ? info->alpha : 0x40;
-      }
+      if (((Vdp2ColorRamGetColorRaw(cramindex) & 0x8000) == 0)) { alpha = 0x40; }
       break;
     }
   }
@@ -5188,6 +5187,8 @@ void VIDOGLVdp1DrawStart(void)
   Vdp2GetAccessPattern(fixVdp2Regs, oglAcVram);
   memcpy(&baseVdp2Regs, fixVdp2Regs, sizeof(Vdp2));
   fixVdp2Regs = &baseVdp2Regs;
+  /* Test hook: YAB_VDP2_FORCE=mz:0x3301,cc:0xA (see Vdp2ApplyDebugOverrides). */
+  Vdp2ApplyDebugOverrides(fixVdp2Regs);
 
   /* SPCTL and CCCTL decide what is baked into the atlas texels (priority, color calculation index, shadow flag via
      VDP1COLOR). They are neither in the cache key nor in the VRAM freshness check, so this generation counter
@@ -5239,10 +5240,17 @@ void VIDOGLVdp1DrawStart(void)
 
 //////////////////////////////////////////////////////////////////////////////
 
+static double glprof_now(void);
+static void glprof_add(int which, double ms);
+
 void VIDOGLVdp1DrawEnd(void)
 {
+  double t_ = glprof_now();
   YglTmPush(YglTM);
+  glgpu_mark(0);
   YglRenderVDP1();
+  glgpu_mark(1);
+  glprof_add(0, glprof_now() - t_);
   _Ygl->vpd1_running = 0;
 }
 
@@ -7049,6 +7057,34 @@ void VIDOGLVdp2DrawStart(void)
 
 //////////////////////////////////////////////////////////////////////////////
 
+/* CPU-side stage timers for the renderer (YAB_GL_PROF=1): the GL path does its
+   rasterisation on the CPU, so these two numbers are where a field's time goes.
+   Nothing here waits on the GPU; the GPU work is left to the driver's queue. */
+static int g_glprof_enabled = -1;
+static double g_glprof_vdp1, g_glprof_vdp2;
+static unsigned g_glprof_n;
+static double glprof_now(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+}
+static void glprof_add(int which, double ms) {
+  if (g_glprof_enabled < 0) {
+    const char *e = getenv("YAB_GL_PROF");
+    g_glprof_enabled = (e != NULL && e[0] == '1') ? 1 : 0;
+  }
+  if (!g_glprof_enabled) return;
+  if (which == 0) { g_glprof_vdp1 += ms; g_glprof_n++; }
+  else g_glprof_vdp2 += ms;
+  if (g_glprof_n >= 240) {
+    fprintf(stderr, "glprof: fields=%u vdp1=%.3fms vdp2=%.3fms total=%.3fms\n", g_glprof_n,
+           g_glprof_vdp1 / g_glprof_n, g_glprof_vdp2 / g_glprof_n,
+           (g_glprof_vdp1 + g_glprof_vdp2) / g_glprof_n);
+    fflush(stderr);
+    g_glprof_vdp1 = g_glprof_vdp2 = 0.0; g_glprof_n = 0;
+  }
+}
+
 void VIDOGLVdp2DrawEnd(void)
 {
   if (fixVdp2Regs == NULL) return;
@@ -7057,7 +7093,9 @@ void VIDOGLVdp2DrawEnd(void)
 
   YglTmPush(YglTM);
 
-  YglRender();
+  { double t_ = glprof_now(); glgpu_mark(2); YglRender(); glgpu_mark(3);
+    glgpu_mark(5);
+    glprof_add(1, glprof_now() - t_); glgpu_field_end(); }
 
 
   /* It would be better to reset manualchange in a Vdp1SwapFrameBuffer
@@ -7541,6 +7579,11 @@ static int OnewayQuad(vdp2draw_struct *it, YglTexture *tex, YglCache *c, int pos
     if (rs) { RsPages(); sig = RsSig(it);
       quad_only = s_rs[pos_val].valid && s_rs[pos_val].sig == sig && s_rs[pos_val].tm == (void *)_Ygl->texture_manager
                   && s_rs[pos_val].skips < 60 && RsGenHash(s_rs[pos_val].mask) == s_rs[pos_val].gh; }
+    /* TEMPORARY probe: YAB_GL_NO_RS=1 disables the render skip so the cost of
+       the software raster itself can be measured. */
+    { static int no_rs_ = -1;
+      if (no_rs_ < 0) { const char *e_ = getenv("YAB_GL_NO_RS"); no_rs_ = (e_ != NULL && e_[0] == '1'); }
+      if (no_rs_) quad_only = 0; }
     r = YglQuadSlot(it, tex, c, 0xC0000000CADull ^ ((u64)(pos_val + 1) << 44), quad_only);
     if (rs) {
       if (r == 1) { s_rs[pos_val].skips++; return 0; }
@@ -8993,6 +9036,8 @@ static void Vdp2DrawScreensPre(int access_mask)
   if (access_mask) Vdp2GetAccessPattern(fixVdp2Regs, oglAcVram);   /* otherwise Vdp1DrawStart sets it */
   memcpy(&baseVdp2Regs, fixVdp2Regs, sizeof(Vdp2));
   fixVdp2Regs = &baseVdp2Regs;
+  /* Test hook: YAB_VDP2_FORCE=mz:0x3301,cc:0xA (see Vdp2ApplyDebugOverrides). */
+  Vdp2ApplyDebugOverrides(fixVdp2Regs);
 
   YglUpdateColorRam();
 
@@ -9023,6 +9068,7 @@ static void Vdp2DrawScreensNbg(int with_nbg0)
 
 void VIDOGLVdp2DrawScreens(void)
 {
+  glgpu_mark(4);   /* start of the VDP2 phase: layer builds may flush draws */
   /* In the serial path Vdp2DrawScreensPre(0) does not recompute the VRAM access mask oglAcVram; only
        VIDOGLVdp1DrawStart does, and only if VDP1 draws in that frame. A pure VDP2 bitmap player (FMV) with double
        buffering switches the bank accesses; with a stale mask the displayed bank counts as invalid and
@@ -9041,6 +9087,26 @@ void VIDOGLVdp2DrawScreens(void)
   }
   Vdp2DrawScreensNbg(1);
   Vdp2DrawRotationSync();
+  /* TEMPORARY probe (YAB_GL_READPIX=1): a one-pixel readback forces the driver
+     to finish this field's GPU work, so the wall time is the real GPU cost of
+     the composition (plain glFinish() returned 0.02 ms on this driver and
+     cannot be trusted).  Serialises the pipeline: it measures, it does not
+     optimise. */
+  {
+    static int on = -1;
+    static unsigned n;
+    static double acc;
+    if (on < 0) { const char *e = getenv("YAB_GL_READPIX"); on = (e != NULL && e[0] == '1'); }
+    if (on) {
+      struct timespec t0, t1;
+      unsigned char px[4];
+      clock_gettime(CLOCK_MONOTONIC, &t0);
+      glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      clock_gettime(CLOCK_MONOTONIC, &t1);
+      acc += (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+      if (++n % 60 == 0) { fprintf(stderr, "glreadpix: n=%u gpu_ms=%.2f\n", n, acc / 60.0); acc = 0.0; }
+    }
+  }
 }
 
 //////////////////////////////////////////////////////////////////////////////

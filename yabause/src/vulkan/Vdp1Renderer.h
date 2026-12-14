@@ -149,6 +149,16 @@ public:
     return msbShadowCount[readframe];
   }
 
+  /* True when this field's sprites can land inside the [from,to] VDP2 priority
+     band, i.e. when compositing the VDP1 frame buffer into that band is not a
+     no-op.  The composite program discards every fragment whose sprite priority
+     falls outside the band, so drawing a band with no sprites in it costs a
+     full-screen pass for nothing; the GLES path returns early from
+     YglRenderFrameBuffer on the same test. */
+  bool hasSpritePriorityIn(int from, int to) const {
+    return !(vdp1_maxpri < from || vdp1_minpri > to);
+  }
+
   void setPolygonMode(POLYGONMODE p) {
     proygonMode = p;
   }
@@ -294,6 +304,11 @@ protected:
   void blitCpuWrittenFramebuffer(int target);
 
   int msbShadowCount[2] = {};
+
+  /* Sprites of the field being drawn: the lowest/highest priority any entry of
+     the PRIS block selects.  Set in drawStart from the render snapshot. */
+  int vdp1_maxpri = 0;
+  int vdp1_minpri = 7;
 
   /* Set from the video core's polygon mode.  It used to be left uninitialised
      until a mode *change* arrived, so the first renderer of a session ran the

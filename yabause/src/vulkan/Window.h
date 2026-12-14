@@ -51,7 +51,6 @@ public:
   void								EndRender(std::vector<VkSemaphore> wait_semaphores);
 
   VkRenderPass	 GetVulkanRenderPass();
-  VkRenderPass   GetVulkanKeepRenderPass();
   VkFramebuffer						GetVulkanActiveFramebuffer();
   VkExtent2D							GetVulkanSurfaceSize();
   VkSwapchainKHR getSwapChain() { return _swapchain; }
@@ -64,6 +63,16 @@ public:
   VkFormat getColorFormat() {
     return _surface_format.format;
   }
+  /* Depth format of the window's pass.  A pass the renderer creates over the
+     same attachments must use the same formats to stay compatible with the
+     pipelines built for the window's pass. */
+  VkFormat getDepthFormat() {
+    return _depth_stencil_format;
+  }
+  /* Layout the window's pass leaves the colour attachment in.  A pass that
+     resumes the field mid-frame must name this in its initialLayout, or it
+     claims the image is somewhere it is not. */
+  VkImageLayout getColorFinalLayout();
 /* The Android branch belongs to the standalone app, which owns an
    ANativeWindow.  A libretro build takes its surface from the front end, so it
    uses the same path as every other libretro target. */
@@ -114,7 +123,6 @@ private:
   VkSurfaceKHR						_surface = VK_NULL_HANDLE;
   VkSwapchainKHR						_swapchain = VK_NULL_HANDLE;
   VkRenderPass						_render_pass = VK_NULL_HANDLE;
-  VkRenderPass				   _render_pass_keep = VK_NULL_HANDLE;
 
   uint32_t							_surface_size_x = 512;
   uint32_t							_surface_size_y = 512;

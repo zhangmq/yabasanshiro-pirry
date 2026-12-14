@@ -74,6 +74,20 @@ extern PFNGLCOPYBUFFERSUBDATAPROC p_glCopyBufferSubData;
 extern PFNGLCREATEPROGRAMPROC p_glCreateProgram;
 extern PFNGLCREATESHADERPROC p_glCreateShader;
 extern PFNGLCULLFACEPROC p_glCullFace;
+/* Timer queries for the GPU-side stage profile (GlGpuProf.h).  The build
+   headers are ES 3.2, which only declares the query creation pair; the two
+   64-bit result entry points are desktop names and get their own types. */
+typedef void (*ygl_pfn_querycounter_t)(GLuint id, GLenum target);
+typedef void (*ygl_pfn_getqueryobjectui64v_t)(GLuint id, GLenum pname, GLuint64 *params);
+extern PFNGLGENQUERIESPROC p_glGenQueries;
+extern PFNGLDELETEQUERIESPROC p_glDeleteQueries;
+extern ygl_pfn_querycounter_t p_glQueryCounter;
+extern ygl_pfn_getqueryobjectui64v_t p_glGetQueryObjectui64v;
+/* GL_EXT_disjoint_timer_query spells the same two entry points with an EXT
+   suffix; that is the only form this GLES driver exports (it has no desktop
+   glQueryCounter/glGetQueryObjectui64v), so the profile resolves these too. */
+extern ygl_pfn_querycounter_t p_glQueryCounterEXT;
+extern ygl_pfn_getqueryobjectui64v_t p_glGetQueryObjectui64vEXT;
 extern PFNGLDELETEBUFFERSPROC p_glDeleteBuffers;
 extern PFNGLDELETEFRAMEBUFFERSPROC p_glDeleteFramebuffers;
 extern PFNGLDELETEPROGRAMPROC p_glDeleteProgram;

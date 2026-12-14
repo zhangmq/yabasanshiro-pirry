@@ -30,6 +30,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "VdpPipeline.h"
 #include "VkShaderTexts.h"
 #include "VkShaderAot.h"
+#include "VkGpuProf.h"
 #include "VkShaderCompile.h"
 #include "../vdp1_tess.h"
 
@@ -753,6 +754,23 @@ void Vdp1Renderer::drawStart(void) {
     if (id_val != last_id) { last_id = id_val; g_vdp1_decode_gen++; }
   }
 
+  /* The sprite priority band this field can put on screen, from the same render
+     snapshot the command list is decoded from (the GLES renderer computes the
+     identical range in VIDOGLVdp1DrawStart).  The VDP2 layer pass composites
+     the VDP1 frame buffer into one band at a time; a band outside this range
+     would be discarded in full, so the caller skips that draw. */
+  {
+    u8 *sprprilist = (u8 *)&fixVdp2Regs->PRISA;
+    maxpri = 0x00;
+    minpri = 0x07;
+    for (int i = 0; i < 8; i++) {
+      if ((sprprilist[i] & 0x07) < minpri) minpri = (sprprilist[i] & 0x07);
+      if ((sprprilist[i] & 0x07) > maxpri) maxpri = (sprprilist[i] & 0x07);
+    }
+    vdp1_maxpri = maxpri;
+    vdp1_minpri = minpri;
+  }
+
   msbShadowCount[drawframe] = 0;
 
   cpuBlitTarget = -1;
@@ -1039,6 +1057,7 @@ void Vdp1Renderer::drawEnd(void) {
 
   VkCommandBufferBeginInfo cmdBufInfo = vks::initializers::commandBufferBeginInfo();
   vkBeginCommandBuffer(cb, &cmdBufInfo);
+  VkGpuProf::vdp1Begin(cb);
 
   //tm->updateTextureImage();
 
@@ -1143,6 +1162,7 @@ void Vdp1Renderer::drawEnd(void) {
 
   vkCmdEndRenderPass(cb);
 
+  VkGpuProf::vdp1End(cb);
 
   vkEndCommandBuffer(cb);
 

@@ -4171,6 +4171,12 @@ void YglUpdateVdp2Reg()
 }
 
 
+/* TEMPORARY probe (YAB_GL_AREA=1): full-screen VDP1 framebuffer composites,
+   counted where they are drawn so the Vulkan renderer's fb count has a
+   counterpart.  One call draws one full-screen quad (two on the cc-window
+   path that draws the surface twice). */
+static unsigned g_glarea_fbdraws;
+
 void YglRenderFrameBuffer(int from, int to)
 {
   GLint vertices[12];
@@ -4369,6 +4375,7 @@ void YglRenderFrameBuffer(int from, int to)
     glVertexAttribPointer(_Ygl->renderfb.vertexp, 2, GL_INT, GL_FALSE, 0, (GLvoid *)vertices);
     glVertexAttribPointer(_Ygl->renderfb.texcoordp, 2, GL_FLOAT, GL_FALSE, 0, (GLvoid *)texcord);
     glDrawArrays(GL_TRIANGLES, 0, 6);
+    g_glarea_fbdraws++;
 
     glDepthFunc(GL_GREATER);
     glDisable(GL_BLEND);
@@ -4412,6 +4419,7 @@ void YglRenderFrameBuffer(int from, int to)
     glVertexAttribPointer(_Ygl->renderfb.vertexp, 2, GL_INT, GL_FALSE, 0, (GLvoid *)vertices);
     glVertexAttribPointer(_Ygl->renderfb.texcoordp, 2, GL_FLOAT, GL_FALSE, 0, (GLvoid *)texcord);
     glDrawArrays(GL_TRIANGLES, 0, 6);
+    g_glarea_fbdraws++;
 
     glDepthFunc(GL_GEQUAL);
     glEnable(GL_BLEND);
@@ -4457,6 +4465,7 @@ void YglRenderFrameBuffer(int from, int to)
   glVertexAttribPointer(_Ygl->renderfb.vertexp, 2, GL_INT, GL_FALSE, 0, (GLvoid *)vertices);
   glVertexAttribPointer(_Ygl->renderfb.texcoordp, 2, GL_FLOAT, GL_FALSE, 0, (GLvoid *)texcord);
   glDrawArrays(GL_TRIANGLES, 0, 6);
+  g_glarea_fbdraws++;
 
 #if 0
    if (is_addcolor == 1){
@@ -4575,6 +4584,23 @@ static void EdgeBlack(int gw, int gh)
   glDisable(GL_SCISSOR_TEST);
 }
 
+/* TEMPORARY probe (YAB_GL_AREA=1): the same per-field draw/quad/area
+   accounting the Vulkan renderer prints, so the two fill factors are
+   comparable.  The quad positions are already in screen pixels. */
+static int g_glarea_on = -1;
+static double g_glarea_area;
+static unsigned g_glarea_draws, g_glarea_quads, g_glarea_fields;
+static float g_glarea_bb[4];   /* xmin, ymin, xmax, ymax over the window */
+static double g_glarea_byid[256];
+/* Per-layer breakdown: the program's id is the VDP2 layer (0..3 = NBG0..NBG3,
+   4 = RBG0), so the same layer can be found in the Vulkan renderer's table. */
+static double g_glarea_byidL[8][256];
+/* TEMPORARY probe (YAB_GL_SKIP=layers): drop the VDP2 layer draws, to measure
+   what the pass costs without them (the Vulkan renderer's YAB_VK_SKIP). */
+static int g_glskip_layers = -1;
+static float g_glarea_sample[3][4];
+static int g_glarea_ns;
+
 void YglRender(void)
 {
   YglLevel *level;
@@ -4607,6 +4633,12 @@ void YglRender(void)
   // the start of YglRenderVDP1): second guard at the VDP1 sprites -> VDP2 composition boundary.
   YglInvalidateProgramCache();
   FrameProfileAdd("YglRender start");
+
+  { const char *e = getenv("YAB_GL_AREA");
+    if (g_glarea_on < 0) g_glarea_on = (e != NULL && e[0] == '1');
+    if (g_glarea_on) g_glarea_fields++; }
+  { const char *e = getenv("YAB_GL_SKIP");
+    if (g_glskip_layers < 0) g_glskip_layers = (e != NULL && strstr(e, "layers") != NULL); }
 
   if ((Vdp2TvmdForRender() & 0x8000) == 0)
   {
@@ -4838,7 +4870,38 @@ void YglRender(void)
           {
             glVertexAttribPointer(level->prg[j].vaid, 4, GL_FLOAT, GL_FALSE, 0, level->prg[j].vertexAttribute);
           }
-          glDrawArrays(GL_TRIANGLES, 0, level->prg[j].currentQuad / 2);
+          if (!g_glskip_layers) glDrawArrays(GL_TRIANGLES, 0, level->prg[j].currentQuad / 2);
+
+          if (g_glarea_on == 1) {
+            const int nq = level->prg[j].currentQuad / 12;
+            const float *q = level->prg[j].quads;
+            for (int k = 0; k < nq; k++) {
+              const float *v = q + k * 12;
+              float x0 = v[0], x1 = v[0], y0 = v[1], y1 = v[1];
+              for (int t = 1; t < 6; t++) {
+                const float x = v[t * 2], y = v[t * 2 + 1];
+                if (x < x0) x0 = x; if (x > x1) x1 = x;
+                if (y < y0) y0 = y; if (y > y1) y1 = y;
+              }
+              { const double a_ = (double)(x1 - x0) * (double)(y1 - y0);
+                g_glarea_area += a_;
+                { const int id_ = (int)level->prg[j].prgid;
+                  int lay_ = (int)level->prg[j].id;
+                  if (lay_ < 0 || lay_ > 7) lay_ = 7;
+                  if (id_ >= 0 && id_ < 256) g_glarea_byid[id_] += a_;
+                  if (id_ >= 0 && id_ < 256) g_glarea_byidL[lay_][id_] += a_; } }
+              if (g_glarea_ns == 0) { g_glarea_bb[0] = x0; g_glarea_bb[1] = y0; g_glarea_bb[2] = x1; g_glarea_bb[3] = y1; }
+              if (x0 < g_glarea_bb[0]) g_glarea_bb[0] = x0;
+              if (y0 < g_glarea_bb[1]) g_glarea_bb[1] = y0;
+              if (x1 > g_glarea_bb[2]) g_glarea_bb[2] = x1;
+              if (y1 > g_glarea_bb[3]) g_glarea_bb[3] = y1;
+              if (g_glarea_ns < 3) { g_glarea_sample[g_glarea_ns][0] = x0; g_glarea_sample[g_glarea_ns][1] = y0;
+                                     g_glarea_sample[g_glarea_ns][2] = x1; g_glarea_sample[g_glarea_ns][3] = y1;
+                                     g_glarea_ns++; }
+            }
+            g_glarea_draws++;
+            g_glarea_quads += (unsigned)nq;
+          }
 
           if (level->prg[j].bwin0 != 0 || level->prg[j].bwin1 != 0 || level->prg[j].bwinsp != 0 || (level->prg[j].blendmode != VDP2_CC_NONE && ccwindow))
           {
@@ -4864,6 +4927,28 @@ void YglRender(void)
     {
       YglRenderFrameBuffer(from, 8);
     }
+  }
+
+  if (g_glarea_on == 1 && (g_glarea_fields % 60) == 0) {
+    const double px = (double)_Ygl->rwidth * (double)_Ygl->rheight;
+    fprintf(stderr, "glarea: n=%u draws=%.1f quads=%.0f area=%.2f screens fb=%.2f (%dx%d) bbox=%.0f,%.0f-%.0f,%.0f q0=%.0f,%.0f-%.0f,%.0f\n",
+            g_glarea_fields, g_glarea_draws / 60.0, g_glarea_quads / 60.0,
+            px > 0.0 ? g_glarea_area / 60.0 / px : 0.0, g_glarea_fbdraws / 60.0,
+            _Ygl->rwidth, _Ygl->rheight,
+            g_glarea_bb[0], g_glarea_bb[1], g_glarea_bb[2], g_glarea_bb[3],
+            g_glarea_sample[0][0], g_glarea_sample[0][1], g_glarea_sample[0][2], g_glarea_sample[0][3]);
+    g_glarea_area = 0.0;
+    g_glarea_draws = g_glarea_quads = g_glarea_fbdraws = 0;
+    g_glarea_ns = 0;
+    { fprintf(stderr, "gldraw:");
+      for (int lay_ = 0; lay_ < 8; lay_++)
+        for (int i_ = 0; i_ < 256; i_++)
+          if (px > 0.0 && g_glarea_byidL[lay_][i_] > px * 0.005)
+            fprintf(stderr, " L%d:%d=%.2f", lay_, i_, g_glarea_byidL[lay_][i_] / 60.0 / px);
+      fprintf(stderr, "\n");
+      for (int lay_ = 0; lay_ < 8; lay_++)
+        for (int i_ = 0; i_ < 256; i_++) g_glarea_byidL[lay_][i_] = 0.0;
+      for (int i_ = 0; i_ < 256; i_++) g_glarea_byid[i_] = 0.0; }
   }
 
   if ((fixVdp2Regs->SDCTL & 0xFF) != 0 || _Ygl->msb_shadow_count_[_Ygl->readframe] != 0)
@@ -5244,6 +5329,23 @@ void YglRenderDestinationAlpha(void)
           glVertexAttribPointer(level->prg[j].vaid, 4, GL_FLOAT, GL_FALSE, 0, level->prg[j].vertexAttribute);
         }
         glDrawArrays(GL_TRIANGLES, 0, level->prg[j].currentQuad / 2);
+
+        if (g_glarea_on == 1) {
+          const int nq = level->prg[j].currentQuad / 12;
+          const float *q = level->prg[j].quads;
+          for (int k = 0; k < nq; k++) {
+            const float *v = q + k * 12;
+            float x0 = v[0], x1 = v[0], y0 = v[1], y1 = v[1];
+            for (int t = 1; t < 6; t++) {
+              const float x = v[t * 2], y = v[t * 2 + 1];
+              if (x < x0) x0 = x; if (x > x1) x1 = x;
+              if (y < y0) y0 = y; if (y > y1) y1 = y;
+            }
+            g_glarea_area += (double)(x1 - x0) * (double)(y1 - y0);
+          }
+          g_glarea_draws++;
+          g_glarea_quads += (unsigned)nq;
+        }
 
         if (level->prg[j].bwin0 != 0 || level->prg[j].bwin1 != 0 || level->prg[j].bwinsp != 0 || (level->prg[j].blendmode != VDP2_CC_NONE && ccwindow))
         {

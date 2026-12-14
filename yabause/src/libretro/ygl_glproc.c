@@ -81,6 +81,12 @@ PFNGLCOPYBUFFERSUBDATAPROC p_glCopyBufferSubData;
 PFNGLCREATEPROGRAMPROC p_glCreateProgram;
 PFNGLCREATESHADERPROC p_glCreateShader;
 PFNGLCULLFACEPROC p_glCullFace;
+PFNGLGENQUERIESPROC p_glGenQueries;
+PFNGLDELETEQUERIESPROC p_glDeleteQueries;
+ygl_pfn_querycounter_t p_glQueryCounter;
+ygl_pfn_getqueryobjectui64v_t p_glGetQueryObjectui64v;
+ygl_pfn_querycounter_t p_glQueryCounterEXT;
+ygl_pfn_getqueryobjectui64v_t p_glGetQueryObjectui64vEXT;
 PFNGLDELETEBUFFERSPROC p_glDeleteBuffers;
 PFNGLDELETEFRAMEBUFFERSPROC p_glDeleteFramebuffers;
 PFNGLDELETEPROGRAMPROC p_glDeleteProgram;
@@ -185,6 +191,12 @@ static const struct ygl_gl_sym ygl_gl_syms[] = {
    { "glCreateProgram", &p_glCreateProgram },
    { "glCreateShader", &p_glCreateShader },
    { "glCullFace", &p_glCullFace },
+   { "glGenQueries", &p_glGenQueries },
+   { "glDeleteQueries", &p_glDeleteQueries },
+   { "glQueryCounter", &p_glQueryCounter },
+   { "glGetQueryObjectui64v", &p_glGetQueryObjectui64v },
+   { "glQueryCounterEXT", &p_glQueryCounterEXT },
+   { "glGetQueryObjectui64vEXT", &p_glGetQueryObjectui64vEXT },
    { "glDeleteBuffers", &p_glDeleteBuffers },
    { "glDeleteFramebuffers", &p_glDeleteFramebuffers },
    { "glDeleteProgram", &p_glDeleteProgram },

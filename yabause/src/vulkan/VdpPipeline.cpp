@@ -163,6 +163,13 @@ VdpPipeline::~VdpPipeline() {
     _descriptorPool = VK_NULL_HANDLE;
   }
 
+  for (size_t i = 0; i < _uniformRing.size(); i++) {
+    vkDestroyBuffer(device, _uniformRing[i], nullptr);
+    vkFreeMemory(device, _uniformRingMemory[i], nullptr);
+  }
+  _uniformRing.clear();
+  _uniformRingMemory.clear();
+
   if (owns_own_objects) {
     /* Built for itself (the back pipeline and the ones outside the factory):
        this object still owns them. */
@@ -226,14 +233,27 @@ void VdpPipeline::moveToVertexBuffer(const vector<Vertex> & vertices, const vect
 
 void VdpPipeline::setUBO(const void * ubo, int size) {
   const VkDevice device = vulkan->getDevice();
-  void* data;
-  vkMapMemory(device, _uniformBufferMemory, 0, size, 0, &data);
-  memcpy(data, ubo, size);
-  vkUnmapMemory(device, _uniformBufferMemory);
-  uboSize = size;
-  if (MAX_UBO_SIZE < uboSize) {
+  if (MAX_UBO_SIZE < size) {
     throw std::runtime_error("MAX_UBO_SIZE over!!");
   }
+  /* Slot per draw, see the comment on the ring in the header. */
+  static const size_t kSlots = 8;
+  const size_t slot = (size_t)(_uniformSeq++ % kSlots);
+  while (_uniformRing.size() <= slot) {
+    VkBuffer b = VK_NULL_HANDLE;
+    VkDeviceMemory m = VK_NULL_HANDLE;
+    vulkan->createBuffer(MAX_UBO_SIZE,
+      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, b, m);
+    _uniformRing.push_back(b);
+    _uniformRingMemory.push_back(m);
+  }
+  void* data;
+  vkMapMemory(device, _uniformRingMemory[slot], 0, size, 0, &data);
+  memcpy(data, ubo, size);
+  vkUnmapMemory(device, _uniformRingMemory[slot]);
+  _uniformLast = slot;
+  uboSize = size;
 }
 
 
@@ -287,6 +307,13 @@ void VdpPipeline::createGraphicsPipeline() {
   vertShaderStageInfo.module = _vertShaderModule;
   vertShaderStageInfo.pName = "main";
 
+  /* TEMPORARY probe (YAB_VK_FORCE_BACKFRAG=1): give every pipeline the back
+     screen's fragment shader (one texture fetch, no discard, no CRAM, no
+     gl_FragDepth), to separate the layer shader's cost from the raster/blend/
+     write path.  The picture is wrong on purpose. */
+  { static int on = -1;
+    if (on < 0) { const char *e = getenv("YAB_VK_FORCE_BACKFRAG"); on = (e != NULL && e[0] == '1'); }
+    if (on) fragShaderName = VkShaderTexts::backFrag(); }
   _fragShaderModule = compileShader(fragShaderName, VKSC_FRAGMENT);
   VkPipelineShaderStageCreateInfo fragShaderStageInfo = {};
   fragShaderStageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -396,6 +423,16 @@ void VdpPipeline::createGraphicsPipeline() {
 
   VkPipelineColorBlendAttachmentState colorBlendAttachment = {};
   createColorAttachment(colorBlendAttachment);
+
+  /* TEMPORARY probe (YAB_VK_FORCE_NOBLEND=1): build every pipeline without
+     blending, to attribute the blend path's share of the layer pass.  The
+     picture is wrong on purpose. */
+  { static int force_noblend = -1;
+    if (force_noblend < 0) {
+      const char *e = getenv("YAB_VK_FORCE_NOBLEND");
+      force_noblend = (e != NULL && e[0] == '1');
+    }
+    if (force_noblend) colorBlendAttachment.blendEnable = VK_FALSE; }
 
 
   VkPipelineColorBlendStateCreateInfo colorBlending = {};
@@ -579,6 +616,13 @@ void VdpPipeline::createDpethStencil(VkPipelineDepthStencilStateCreateInfo & dep
   depthStencil.stencilTestEnable = VK_FALSE;
   depthStencil.front = {}; // Optional
   depthStencil.back = {}; // Optional
+
+  /* TEMPORARY probe (YAB_VK_NO_DEPTHSTATE=1): drop the depth test and write for
+     the VDP2 pipelines, to attribute the depth read-modify-write cost.  The
+     picture is wrong on purpose (the priority ladder is gone). */
+  { static int on = -1;
+    if (on < 0) { const char *e = getenv("YAB_VK_NO_DEPTHSTATE"); on = (e != NULL && e[0] == '1'); }
+    if (on) { depthStencil.depthTestEnable = VK_FALSE; depthStencil.depthWriteEnable = VK_FALSE; } }
 }
 
 void VdpPipeline::createColorBlending(VkPipelineColorBlendStateCreateInfo & colorBlending, VkPipelineColorBlendAttachmentState & colorAttachment) {
@@ -759,7 +803,7 @@ void VdpPipeline::updateDescriptorSets()
 
 
   VkDescriptorBufferInfo bufferInfo = {};
-  bufferInfo.buffer = _uniformBuffer;
+  bufferInfo.buffer = _uniformRing.empty() ? _uniformBuffer : _uniformRing[_uniformLast];
   bufferInfo.offset = 0;
   bufferInfo.range = uboSize;
 
@@ -795,7 +839,8 @@ void VdpPipeline::updateDescriptorSets()
 
 }
 
-VdpPipelineMosaic::VdpPipelineMosaic(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm) : VdpPipelineBlit(vulkan, tm, vm) {
+VdpPipelineMosaic::VdpPipelineMosaic(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm,
+                                     BlitBlend blend) : VdpPipelineBlit(vulkan, tm, vm, blend) {
   bindid.clear();
   bindid.push_back(bindIdTexture);
   bindid.push_back(bindIdWindow);
@@ -806,7 +851,8 @@ VdpPipelineMosaic::VdpPipelineMosaic(VIDVulkan * vulkan, TextureManager * tm, Ve
 
 }
 
-VdpPipelinePerLine::VdpPipelinePerLine(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm) : VdpPipelineBlit(vulkan, tm, vm) {
+VdpPipelinePerLine::VdpPipelinePerLine(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm,
+                                       BlitBlend blend) : VdpPipelineBlit(vulkan, tm, vm, blend) {
   bindid.clear();
   bindid.push_back(bindIdTexture);
   bindid.push_back(bindIdLine);
@@ -832,6 +878,16 @@ VdpPipelineSpecialPriorityColorOffset::VdpPipelineSpecialPriorityColorOffset(VID
 
 VdpPipelinePerLineDst::VdpPipelinePerLineDst(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm) : VdpPipelinePerLine(vulkan, tm, vm) {
   prgid = PG_VDP2_PER_LINE_ALPHA_DST;
+}
+
+VdpPipelineBlur::VdpPipelineBlur(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm,
+                                 BlitBlend blend) : VdpPipelineBlit(vulkan, tm, vm, blend) {
+  bindid.clear();
+  bindid.push_back(bindIdTexture);
+
+  fragShaderName = VkShaderTexts::blurFrag();
+
+  prgid = PG_VDP2_BLUR;
 }
 
 void VdpPipelinePerLineDst::createColorAttachment(VkPipelineColorBlendAttachmentState & color) {
@@ -886,24 +942,6 @@ VdpPipelineCram::VdpPipelineCram(
   fragShaderName = VkShaderTexts::cramFrag();
 
   prgid = PG_VDP2_NORMAL_CRAM;
-}
-
-
-VdpPipelinePreLineAlphaCram::VdpPipelinePreLineAlphaCram(
-  VIDVulkan * vulkan,
-  TextureManager * tm,
-  VertexManager * vm
-) : VdpPipeline(vulkan, tm, vm) {
-
-  bindid.clear();
-  bindid.push_back(bindIdTexture);
-  bindid.push_back(bindIdColorRam);
-  bindid.push_back(bindIdLine);
-  bindid.push_back(bindIdWindow);
-
-  fragShaderName = VkShaderTexts::preLineAlphaCramFrag();
-
-  prgid = PG_VDP2_PER_LINE_ALPHA_CRAM;
 }
 
 
@@ -988,7 +1026,30 @@ void VdpPipelineCramDst::createColorAttachment(VkPipelineColorBlendAttachmentSta
 }
 
 
-VdpPipelineBlit::VdpPipelineBlit(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm) : VdpPipeline(vulkan, tm, vm) {
+void VdpPipelineBlit::createColorAttachment(VkPipelineColorBlendAttachmentState & color) {
+  VdpPipeline::createColorAttachment(color);
+  switch (blend) {
+  case BLIT_BLEND_NONE: color.blendEnable = VK_FALSE; break;
+  case BLIT_BLEND_DST:
+    color.srcColorBlendFactor = VK_BLEND_FACTOR_DST_ALPHA;
+    color.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+    color.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    color.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    break;
+  case BLIT_BLEND_ADD_SRC:
+    color.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    color.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    break;
+  case BLIT_BLEND_ADD_ONE:
+    color.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    color.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    break;
+  default: break;
+  }
+}
+
+VdpPipelineBlit::VdpPipelineBlit(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm,
+                                 BlitBlend blend) : VdpPipeline(vulkan, tm, vm), blend(blend) {
   bindid.clear();
   bindid.push_back(bindIdTexture);
 

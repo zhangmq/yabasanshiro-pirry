@@ -272,10 +272,37 @@ static volatile int g_join_abort = 0;
 static unsigned g_field_seq = 0;
 extern "C" unsigned Vdp2FieldSeq(void) { return g_field_seq; }
 
+/* TEMPORARY probe (YAB_BLOCK_PROBE=1): per-field breakdown of where the machine
+   thread's wall time goes and how long it waits at each renderer handshake. */
+extern "C" int YabIsRenderThread(void);
+static double pb_vin_ms, pb_join_ms, pb_vout_ms, pb_dw_ms, pb_vram_ms;
+static double pb_vdp1_ms, pb_screens_ms, pb_drawend_ms;
+static unsigned pb_vram_n, pb_fields;
+static int pb_on = -1;
+static double pb_now_ms(void) { struct timespec t_; clock_gettime(CLOCK_MONOTONIC, &t_); return t_.tv_sec * 1e3 + t_.tv_nsec / 1e6; }
+static int pb_enabled(void) {
+  if (pb_on < 0) { const char *e = getenv("YAB_BLOCK_PROBE"); pb_on = (e != NULL && e[0] != 0 && e[0] != '0'); }
+  return pb_on;
+}
+static void pb_report_field(void) {
+  if (!pb_enabled()) return;
+  if (++pb_fields % 60 == 0) {
+    fprintf(stderr, "blockprobe: n=%u vin=%.2f join=%.2f vout=%.2f(vdp1=%.2f screens=%.2f drawend=%.2f) dwwait=%.2f vram=%.2f vram_n=%u\n",
+            pb_fields, pb_vin_ms / 60.0, pb_join_ms / 60.0, pb_vout_ms / 60.0,
+            pb_vdp1_ms / 60.0, pb_screens_ms / 60.0, pb_drawend_ms / 60.0,
+            pb_dw_ms / 60.0, pb_vram_ms / 60.0, pb_vram_n / 60);
+    pb_vin_ms = pb_join_ms = pb_vout_ms = pb_dw_ms = pb_vram_ms = 0.0;
+    pb_vdp1_ms = pb_screens_ms = pb_drawend_ms = 0.0;
+    pb_vram_n = 0;
+  }
+}
+
 static void Vdp2JoinPendingVIN(void) {
   if (vin_render_pending) {
     if (g_join_abort) { vin_render_pending = 0; return; }
-    YabWaitEventQueue(rcv_evqueue);
+    { double t0_ = pb_enabled() ? pb_now_ms() : 0.0;
+      YabWaitEventQueue(rcv_evqueue);
+      if (pb_on) pb_vin_ms += pb_now_ms() - t0_; }
     vin_render_pending = 0;
   }
 }
@@ -346,6 +373,7 @@ static void Vdp1MarkRenderRetired(void) {
 
 static void Vdp1JoinPendingRenders(void) {
   int pending = 1;
+  double t0_ = pb_enabled() ? pb_now_ms() : 0.0;
   if (g_join_abort)
     return;
   for (int i = 0; i < 2000; i++) {
@@ -365,6 +393,7 @@ static void Vdp1JoinPendingRenders(void) {
     }
     pthread_mutex_unlock(&vdp1_join_mtx);
   }
+  if (pb_on) pb_join_ms += pb_now_ms() - t0_;
 }
 
 
@@ -387,8 +416,14 @@ void Vdp1_onHblank();
    DrawEnd). An emulation thread access during rendering therefore waits for the rest of the frame
    calculation. */
 
+/* Back the VRAM mutex acquisition: the machine thread waiting here is the
+   suspected stall (the renderer holds it across the whole VOUT dispatch). */
 void VdpLockVram() {
+  const int mt_ = !YabIsRenderThread();
+  double t0_ = (mt_ && pb_enabled()) ? pb_now_ms() : 0.0;
+  if (mt_ && pb_on) pb_vram_n++;
   YabThreadLock(vrammutex);
+  if (mt_ && pb_on) pb_vram_ms += pb_now_ms() - t0_;
 }
 
 void VdpUnLockVram() {
@@ -949,7 +984,9 @@ static void Vdp2HandleEvent(int evcode) {
       break;
     case VDPEV_VBLANK_OUT:
       FrameProfileAdd("VOUT start");
-      vdp2VBlankOUT();
+      { double vo_ = pb_enabled() ? pb_now_ms() : 0.0;
+        vdp2VBlankOUT();
+        if (pb_on) pb_vout_ms += pb_now_ms() - vo_; }
       FrameProfileAdd("VOUT end");
       Vdp1MarkRenderRetired();
       //YabAddEventQueue(vout_rcv_evqueue, 0);
@@ -1352,6 +1389,7 @@ void Vdp2VBlankIN(void) {
     Vdp2NotifyPosted();
     vin_render_pending = 1;
     FrameProfileAdd("VIN decoupled");
+    pb_report_field();
     return;
   }
 
@@ -1633,7 +1671,9 @@ void Vdp2HBlankOUT(void) {
   if (yabsys.wait_line_count != -1 && yabsys.LineCount == yabsys.wait_line_count) {
       if (Vdp1External.status == VDP1_STATUS_IDLE && !DrawEndStillEndless()) {
         FRAMELOG("**WAIT START %d %d**", yabsys.wait_line_count, YaGetQueueSize(vdp1_rcv_evqueue));
-        YabWaitEventQueue(vdp1_rcv_evqueue); // sync VOUT
+        { double dw0_ = pb_enabled() ? pb_now_ms() : 0.0;
+          YabWaitEventQueue(vdp1_rcv_evqueue); // sync VOUT
+          if (pb_on) pb_dw_ms += pb_now_ms() - dw0_; }
         YabClearEventQueue(vdp1_rcv_evqueue);
         FRAMELOG("**WAIT END**");
         FrameProfileAdd("DirectDraw sync");        
@@ -1677,6 +1717,42 @@ void Vdp2HBlankOUT(void) {
 Vdp2 * Vdp2RestoreRegs(int line, Vdp2* lines) {
    return line > 270 ? NULL : lines + line;
 }
+
+/* Debug override for the VDP2 effect tests: YAB_VDP2_FORCE=mz:0x3301,cc:0xA
+   replaces the field's MZCTL (full 16 bits) and the blur/gradation field of
+   CCCTL (bits 15-12) in the register set a renderer works from.  The games in
+   the test set either never enable mosaic or write it mid-frame, and there is
+   no homebrew test disc that this port can boot yet, so this is how the same
+   content reaches the mosaic/blur path in both the GL and the Vulkan renderer.
+   Parsed once; unset means the registers are left alone. */
+void Vdp2ApplyDebugOverrides(Vdp2 * regs) {
+   static int parsed = 0;
+   static int has_mz = 0, has_cc = 0;
+   static u16 mz = 0, cc = 0;
+
+   if (regs == NULL) return;
+
+   if (!parsed) {
+      const char * env = getenv("YAB_VDP2_FORCE");
+      parsed = 1;
+      if (env != NULL && env[0] != '\0') {
+         char * copy = strdup(env);
+         char * save = NULL;
+         char * tok;
+         for (tok = strtok_r(copy, ",", &save); tok != NULL; tok = strtok_r(NULL, ",", &save)) {
+            if (strncmp(tok, "mz:", 3) == 0) { mz = (u16)strtoul(tok + 3, NULL, 0); has_mz = 1; }
+            else if (strncmp(tok, "cc:", 3) == 0) { cc = (u16)strtoul(tok + 3, NULL, 0); has_cc = 1; }
+         }
+         free(copy);
+         if (has_mz) fprintf(stderr, "vdp2: forced MZCTL=0x%04x\n", mz);
+         if (has_cc) fprintf(stderr, "vdp2: forced CCCTL bits 15-12=0x%x\n", cc & 0xF);
+      }
+   }
+
+   if (has_mz) regs->MZCTL = mz;
+   if (has_cc) regs->CCCTL = (u16)((regs->CCCTL & 0x0FFF) | ((cc & 0xF) << 12));
+}
+
 
 //////////////////////////////////////////////////////////////////////////////
 int vdp1_frame = 0;
@@ -2076,14 +2152,18 @@ void vdp2VBlankOUT(void) {
       LOG("[VDP1] Start Drawing");
       Vdp1Regs->addr = 0;
       Vdp1Regs->COPR = 0;
-      Vdp1Draw();
+      { double t_ = pb_enabled() ? pb_now_ms() : 0.0;
+        Vdp1Draw();
+        if (pb_on) pb_vdp1_ms += pb_now_ms() - t_; }
       isrender = 1;
     }
   }
   else {
     if ( Vdp1External.status == VDP1_STATUS_RUNNING) {
       LOG("[VDP1] Start Drawing continue");
-      Vdp1Draw();
+      { double t_ = pb_enabled() ? pb_now_ms() : 0.0;
+        Vdp1Draw();
+        if (pb_on) pb_vdp1_ms += pb_now_ms() - t_; }
       isrender = 1;
     }
   }
@@ -2102,12 +2182,16 @@ void vdp2VBlankOUT(void) {
      FRAMELOG("Vdp2DrawScreens");
     /* Runs on the VdpProc render thread, not on the emulation thread, hence the cross-thread macro
        with a local stack t0. */
-    VIDCore->Vdp2DrawScreens();
+    { double t_ = pb_enabled() ? pb_now_ms() : 0.0;
+      VIDCore->Vdp2DrawScreens();
+      if (pb_on) pb_screens_ms += pb_now_ms() - t_; }
   }
 
   if (isrender){
      FRAMELOG("Vdp1DrawEnd");
-    VIDCore->Vdp1DrawEnd();
+    { double t_ = pb_enabled() ? pb_now_ms() : 0.0;
+      VIDCore->Vdp1DrawEnd();
+      if (pb_on) pb_drawend_ms += pb_now_ms() - t_; }
 #if !defined(YAB_ASYNC_RENDERING)
     yabsys.wait_line_count += 45;
     yabsys.wait_line_count %= yabsys.VBlankLineCount;

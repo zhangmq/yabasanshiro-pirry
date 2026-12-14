@@ -466,6 +466,8 @@ void VdpResume(void);
 void VDP2SetFrameLimit(int mode);
 
 Vdp2 * Vdp2RestoreRegs(int line, Vdp2* lines);
+/* YAB_VDP2_FORCE=mz:0x...,cc:0x... : override MZCTL / CCCTL blur bits for tests. */
+void Vdp2ApplyDebugOverrides(Vdp2 * regs);
 
 #include "threads.h"
 void * VdpProc( void *arg );

@@ -161,6 +161,18 @@ public:
   VkBuffer _uniformBuffer;
   VkDeviceMemory _uniformBufferMemory;
 
+  /* Several draws can share one pipeline object: the effect blits (mosaic,
+     per-line, blur) are single objects used by every layer that needs them, and
+     the whole field's draws are recorded before the command buffer is submitted,
+     so a single uniform buffer would make all of them read the last write --
+     the per-line blit then wrote the second layer's depth over the whole frame.
+     One buffer per draw, rotating over a small ring (draws in flight are at
+     most a few fields' worth), keeps each draw's uniforms its own. */
+  std::vector<VkBuffer> _uniformRing;
+  std::vector<VkDeviceMemory> _uniformRingMemory;
+  unsigned _uniformSeq = 0;
+  size_t _uniformLast = 0;
+
 
   struct SamplerSet {
     VkImageView img;
@@ -205,10 +217,30 @@ public:
 
   YglVdp1CommonParam * ids;
   float * matrix;
+  /*
+   * What the field does with this layer after drawing it.  GLES keeps this in
+   * the program id (PG_VDP2_MOSAIC / PG_VDP2_BLUR / PG_VDP2_PER_LINE_ALPHA) and
+   * aliases that id to the normal program, so the id never selects a different
+   * shader; here the layer is drawn with its normal program and this field says
+   * which effect pass composites it afterwards.  One effect at most, and the
+   * parameters it needs are already here (mosaic[], lineTexture,
+   * specialcolormode).
+   */
+  enum LayerEffect {
+    LAYER_EFFECT_NONE = 0,
+    LAYER_EFFECT_MOSAIC,
+    LAYER_EFFECT_BLUR,
+    LAYER_EFFECT_PER_LINE,
+  };
+  LayerEffect effect = LAYER_EFFECT_NONE;
   int mosaic[2];
   VkImageView lineTexture = VK_NULL_HANDLE;
   int id;
   int colornumber;
+  /* TEMPORARY probe (YAB_VK_BLOCK_PROBE=1): which VDP2 layer (0..3 = NBG0..
+     NBG3, 4 = RBG0) contributes the quads, so the draw/area table can be read
+     per layer the way the GL renderer's program id allows. */
+  int probeLayer = -1;
 
   void createGraphicsPipeline();
   virtual void updateDescriptorSets();
@@ -339,11 +371,6 @@ public:
   VdpPipelineCram(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm);
 };
 
-class VdpPipelinePreLineAlphaCram : public VdpPipeline {
-public:
-  VdpPipelinePreLineAlphaCram(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm);
-};
-
 class VdpPipelineSpecialPriorityColorOffset : public VdpPipeline {
 public:
   VdpPipelineSpecialPriorityColorOffset(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm);
@@ -386,25 +413,51 @@ public:
 };
 
 
+/* GLES's YglBlit* never set a blend state, so an effect blit inherits whatever
+   the layer draw left behind.  YglCleanUpWindow (called after the draw when the
+   layer has a window) ends with a bare glEnable(GL_BLEND), which is why the
+   blend is on even for a layer drawn with blending off, with the factors of the
+   last draw that set any.  One blit per inheritable state, chosen per layer. */
+enum BlitBlend {
+  BLIT_BLEND_SRC = 0,   /* SRC_ALPHA / ONE_MINUS_SRC_ALPHA */
+  BLIT_BLEND_NONE,      /* blending off */
+  BLIT_BLEND_DST,       /* DST_ALPHA / ONE_MINUS_DST_ALPHA */
+  BLIT_BLEND_ADD_SRC,   /* ONE / SRC_ALPHA */
+  BLIT_BLEND_ADD_ONE,   /* ONE / ONE */
+  BLIT_BLEND_COUNT
+};
+
 class VdpPipelineBlit : public VdpPipeline {
 public:
-  VdpPipelineBlit(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm);
+  VdpPipelineBlit(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm,
+                  BlitBlend blend = BLIT_BLEND_SRC);
+  void createColorAttachment(VkPipelineColorBlendAttachmentState & color);
+  BlitBlend blend;
 };
 
 class VdpPipelineMosaic : public VdpPipelineBlit {
 public:
-  VdpPipelineMosaic(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm);
+  VdpPipelineMosaic(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm,
+      BlitBlend blend = BLIT_BLEND_SRC);
 };
 
 class VdpPipelinePerLine : public VdpPipelineBlit {
 public:
-  VdpPipelinePerLine(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm);
+  VdpPipelinePerLine(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm,
+      BlitBlend blend = BLIT_BLEND_SRC);
 };
 
 class VdpPipelinePerLineDst : public VdpPipelinePerLine {
 public:
   VdpPipelinePerLineDst(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm);
   void createColorAttachment(VkPipelineColorBlendAttachmentState & color);
+};
+
+/* GLES blur_blit_f: a horizontal three-tap blur of the effect target. */
+class VdpPipelineBlur : public VdpPipelineBlit {
+public:
+  VdpPipelineBlur(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm,
+      BlitBlend blend = BLIT_BLEND_SRC);
 };
 
 

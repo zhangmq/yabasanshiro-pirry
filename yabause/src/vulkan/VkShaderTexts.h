@@ -65,10 +65,10 @@ const std::string & cramLineFrag();
 /* VDP2 compositing programs. */
 const std::string & mosaicFrag();
 const std::string & perLineFrag();
+const std::string & blurFrag();
 const std::string & specialPriorityColorOffsetFrag();
 const std::string & backFrag();
 const std::string & cramFrag();
-const std::string & preLineAlphaCramFrag();
 const std::string & cramSpecialPriorityFrag();
 const std::string & cramAddFrag();
 

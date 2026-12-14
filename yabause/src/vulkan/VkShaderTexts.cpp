@@ -1282,9 +1282,13 @@ vdp2Uniform() + R"S(
     //checkWindow();
     ivec2 addr;
     addr.x = int(u_tw * v_texcoord.x);
-    addr.y = int(u_th * v_texcoord.y);
+    /* GLES (mosaic_blit_f) picks the block in its bottom-up target
+       (addr.y = u_th - u_th * v.y, then addr.y / size * size).  The target here
+       has its first texel row at the top, so flip, quantise, flip back. */
+    addr.y = int(u_th) - int(u_th * v_texcoord.y);
     addr.x = addr.x / u_mosaic_x * u_mosaic_x;
     addr.y = addr.y / u_mosaic_y * u_mosaic_y;
+    addr.y = int(u_th) - 1 - addr.y;
     vec4 txcol = texelFetch( s_texture, addr,0 ) ;
     if(txcol.a > 0.0)
       fragColor = txcol;
@@ -1310,7 +1314,9 @@ vdp2Uniform() + R"S(
     checkWindow();
     ivec2 addr;
     addr.x = int(u_tw * v_texcoord.x);
-    addr.y = int(u_th * v_texcoord.y);
+    /* GLES reads the bottom-up row u_th - u_th * v.y, which is this row - 1.
+       The line table is indexed by the same v.y without any flip. */
+    addr.y = int(u_th * v_texcoord.y) - 1;
     vec4 txcol = texelFetch( s_texture, addr,0 ) ;
     if(txcol.a > 0.0){
       addr.x = int(u_th * v_texcoord.y);
@@ -1332,6 +1338,50 @@ vdp2Uniform() + R"S(
     }
     //if( specialPriority == 2 ){ gl_FragDepth = txindex.b*255.0/10.0; }else{ gl_FragDepth = gl_FragCoord.z; }
    }
+  )s";
+  return text;
+}
+
+/* GLES blur_blit_f: a horizontal three-tap filter over the target -- the centre
+   texel at 2/4 and the two to its left at 1/4 each -- with the alpha taken from
+   the centre texel and the fragment dropped where that alpha is zero.  Every
+   blit shader here reads the target's own rows; GLES's "u_th - u_th * v.y" is
+   the bottom-up spelling of row (u_th * v.y) - 1, which is what these use. */
+const std::string & blurFrag() {
+  static const std::string text =
+vdp2Uniform() + R"S(
+    layout(location = 0) in vec4 v_texcoord;
+    layout(binding = 1) uniform highp sampler2D s_texture;
+    layout(location = 0) out vec4 fragColor;
+  )S" +
+    R"s(
+  void main() {
+    ivec2 addr;
+    addr.x = int(u_tw * v_texcoord.x);
+    /* GLES reads the bottom-up row u_th - u_th * v.y, which is this row - 1. */
+    addr.y = int(u_th * v_texcoord.y) - 1;
+    vec4 txcol = texelFetch( s_texture, addr, 0 );
+    txcol.r = txcol.r / 4.0 * 2.0;
+    txcol.g = txcol.g / 4.0 * 2.0;
+    txcol.b = txcol.b / 4.0 * 2.0;
+    addr.x -= 1;
+    vec4 txcoll = texelFetch( s_texture, addr, 0 );
+    txcoll.r = txcoll.r / 4.0;
+    txcoll.g = txcoll.g / 4.0;
+    txcoll.b = txcoll.b / 4.0;
+    addr.x -= 1;
+    vec4 txcolll = texelFetch( s_texture, addr, 0 );
+    txcolll.r = txcolll.r / 4.0;
+    txcolll.g = txcolll.g / 4.0;
+    txcolll.b = txcolll.b / 4.0;
+    txcol.r = txcol.r + txcoll.r + txcolll.r;
+    txcol.g = txcol.g + txcoll.g + txcolll.g;
+    txcol.b = txcol.b + txcoll.b + txcolll.b;
+    if( txcol.a > 0.0 )
+      fragColor = txcol;
+    else
+      discard;
+  }
   )s";
   return text;
 }
@@ -1413,38 +1463,6 @@ vdp2Uniform() + R"S(
   return text;
 }
 
-const std::string & preLineAlphaCramFrag() {
-  static const std::string text =
-vdp2Uniform() + R"S(
-    layout(location = 0) in vec4 v_texcoord;
-    layout(binding = 1) uniform highp sampler2D s_texture;
-    layout(binding = 2) uniform highp sampler2D s_color;
-    layout(binding = 3) uniform highp sampler2D s_line;
-    layout(binding = 4) uniform highp sampler2D windowSampler;
-    layout(location = 0) out vec4 fragColor;
-    layout(location = 1) out float fargDepth;
-  )S" +
-    fragFuncCheckWindow()
-    + R"s(
-  void main() {
-    checkWindow();
-        vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
-        if(txindex.a == 0.0) { discard; }
-        vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
-        ivec2 addr;
-        addr.x = int(u_th * v_texcoord.y);
-        addr.y = 0;
-        txcol.r += (texelFetch( s_line, addr,0 ).r-0.5)*2.0;
-        txcol.g += (texelFetch( s_line, addr,0 ).g-0.5)*2.0;
-        txcol.b += (texelFetch( s_line, addr,0 ).b-0.5)*2.0;
-        fragColor = txcol;
-        fragColor.a = txindex.a;
-        if( specialPriority == 2 ){ gl_FragDepth = txindex.b*255.0/10.0; }else{ gl_FragDepth = gl_FragCoord.z; }
-    }
-  )s";
-  return text;
-}
-
 const std::string & cramSpecialPriorityFrag() {
   static const std::string text =
 vdp2Uniform() + R"S(
@@ -1502,6 +1520,12 @@ vdp2Uniform() + R"s(
     void main() {
         v_texcoord  = a_texcoord;
         gl_Position = a_position;
+        /* GLES's blit quads run from one line above the field's top to one line
+           above its bottom (x: 0..w, y: -1..h-1 in VDP2 pixels), so the field's
+           last line is never written.  One emulated line is 2 / u_th in clip
+           space at any render scale, since the projection maps u_th lines onto
+           the field. */
+        gl_Position.y -= 2.0 / u_th;
         gl_Position.z = u_vheight;
     }
 

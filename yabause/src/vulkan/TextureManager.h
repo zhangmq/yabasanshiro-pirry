@@ -56,12 +56,16 @@ protected:
   unsigned int _currentX = 0;
   unsigned int _currentY = 0;
   unsigned int _yMax = 0;
-  /* Upload bookkeeping: the rows this field has written, as at most four bands
-     (same merge rule as the GLES side, see YglTMDirtyRect). Only used while
+  /* Upload bookkeeping: the rectangles this field has written, as at most eight
+     (same merge rule as the GLES side, see YglTMDirtyRectXY). Only used while
      persistence is on; otherwise the whole 0.._yMax range is copied, exactly as
-     before. */
-  int _dirtyY0[4] = { -1, -1, -1, -1 };
-  int _dirtyY1[4] = { 0, 0, 0, 0 };
+     before. Keeping the columns as well as the rows matters because a slot is
+     narrower than the atlas: a row band alone copies the unused right part of
+     every row. */
+  int _dirtyX0[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+  int _dirtyY0[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+  int _dirtyX1[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+  int _dirtyY1[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
   int _dirtyN = 0;
   bool _flushRequested = false;
   /* Atlas growth predictor (port of vidogl.c's field-start estimate): growth per
@@ -108,8 +112,11 @@ public:
      character-bank mask it is decoded with (see yglcache.c). */
   void setSource(uint32_t srcaddr, uint32_t srclen, uint32_t srcaddr2, uint32_t srclen2, int unit);
   void setCharBankMask(uint32_t mask);
-  /* Marks rows [y, y+h) as written this field; used by updateTextureImage(). */
-  void markDirty(unsigned int y, unsigned int h);
+  /* Marks the rectangle (x, y, w, h) as written this field; used by
+     updateTextureImage(). */
+  void markDirty(unsigned int x, unsigned int y, unsigned int w, unsigned int h);
+  /* Merges dirty rectangles that touch within 8 pixels; called after every add. */
+  void mergeDirtyRects();
   void requestFlush() { _flushRequested = true; }
   /* Fixed-position slot for full-frame content that is rewritten every field
      (port of YglQuadSlot): 1 = hit, the caller must rebuild texdata at (x,y) and

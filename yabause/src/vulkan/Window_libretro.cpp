@@ -109,7 +109,12 @@ VkRenderPass make_window_pass(VkFormat depth_format)
    attachments[1].format        = depth_format;
    attachments[1].samples       = VK_SAMPLE_COUNT_1_BIT;
    attachments[1].loadOp        = VK_ATTACHMENT_LOAD_OP_CLEAR;
-   attachments[1].storeOp       = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   /* STORE, although nothing reads the depth after the field: a VDP2 effect
+      layer ends this pass in the middle of the field and resumes it with a pass
+      that loads the depth.  With DONT_CARE the priority staircase the layers
+      wrote is gone at that point and the remaining layers test against
+      undefined values. */
+   attachments[1].storeOp       = VK_ATTACHMENT_STORE_OP_STORE;
    attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
    attachments[1].stencilStoreOp= VK_ATTACHMENT_STORE_OP_DONT_CARE;
    attachments[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -680,7 +685,6 @@ int Window::BeginRender()
          _swapchain_images[i] = g_slot[i].image;
       _swapchain_image_count = g_slot_count;
       g_up = true;
-      _render_pass_keep = _render_pass;
       LOG_INFO("vkr: %u sync slot(s), the front end submits the frame", g_slot_count);
    }
 
@@ -732,7 +736,10 @@ VkRenderPass Window::GetVulkanRenderPass()
       _render_pass = make_window_pass(_depth_stencil_format);
    return _render_pass;
 }
-VkRenderPass Window::GetVulkanKeepRenderPass()  { return _render_pass; }
+/* The pass ends in GENERAL: blitSubRenderTarget() moves the picture into the
+   front end's image and leaves that image in GENERAL, and the field's own
+   colour attachment is where the renderer resumes it. */
+VkImageLayout Window::getColorFinalLayout()  { return VK_IMAGE_LAYOUT_GENERAL; }
 VkExtent2D Window::GetVulkanSurfaceSize()
 {
    VkExtent2D e;

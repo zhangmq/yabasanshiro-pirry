@@ -84,8 +84,14 @@ static unsigned ev_posted, ev_seen;
 static pthread_mutex_t st_mtx = PTHREAD_MUTEX_INITIALIZER;
 static double acc_draw_ms, acc_present_ms, acc_wait_ms;
 static double acc_machine_ms;
+static double acc_machine_cpu_ms;
 static unsigned acc_machine_n;
 static unsigned acc_calls;
+/* Temporary probe: whole retro_run call, the gap before it (front end side) and
+   the Vdp2FinishField slice (limiter + Sync + VIN token). */
+static double acc_call_ms, acc_gap_ms, acc_finish_ms;
+static struct timespec rr_prev_out;
+static int rr_have_prev;
 
 static void on_event_posted(void)
 {
@@ -441,7 +447,9 @@ static void *machine_main(void *arg)
       cheat_apply_pending();/* front end reset()/set() since the last field */
       if (!machine_run)
          break;
+      struct timespec c0, c1;
       clock_gettime(CLOCK_MONOTONIC, &m0);
+      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
       /* One machine frame through the peripheral core: PERDummy just runs
          YabauseExec(), PERLIBRETRO applies the published pad state first. */
       if (PERCore != NULL)
@@ -450,8 +458,10 @@ static void *machine_main(void *arg)
          YabauseExec();
       sram_sync();
       clock_gettime(CLOCK_MONOTONIC, &m1);
+      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
       pthread_mutex_lock(&st_mtx);
       acc_machine_ms += (m1.tv_sec - m0.tv_sec) * 1e3 + (m1.tv_nsec - m0.tv_nsec) / 1e6;
+      acc_machine_cpu_ms += (c1.tv_sec - c0.tv_sec) * 1e3 + (c1.tv_nsec - c0.tv_nsec) / 1e6;
       acc_machine_n++;
       pthread_mutex_unlock(&st_mtx);
    }
@@ -2267,6 +2277,11 @@ RETRO_API void retro_run(void)
       the field loop below (and once here for the no-engine path).  No audio
       heartbeat: the SCSP runs on the machine's clock, so a front end that stops
       calling us stops production by itself (sndlibretro.c). */
+   struct timespec rr_in;
+   clock_gettime(CLOCK_MONOTONIC, &rr_in);
+   if (rr_have_prev) {
+      acc_gap_ms += (rr_in.tv_sec - rr_prev_out.tv_sec) * 1e3 + (rr_in.tv_nsec - rr_prev_out.tv_nsec) / 1e6;
+   }
    yab_in_run = 1;
 
    /* Diagnostic only (RAX_SAVETEST): drive the savestate path a menu resume
@@ -2382,7 +2397,11 @@ RETRO_API void retro_run(void)
             clock_gettime(CLOCK_MONOTONIC, &t2);
             acc_present_ms += (t2.tv_sec - t1.tv_sec) * 1e3 + (t2.tv_nsec - t1.tv_nsec) / 1e6;
          }
-         Vdp2FinishField();   /* limiter (clock + skip decision + sleep), Sync, VIN token */
+         { struct timespec f0, f1;
+           clock_gettime(CLOCK_MONOTONIC, &f0);
+           Vdp2FinishField();   /* limiter (clock + skip decision + sleep), Sync, VIN token */
+           clock_gettime(CLOCK_MONOTONIC, &f1);
+           acc_finish_ms += (f1.tv_sec - f0.tv_sec) * 1e3 + (f1.tv_nsec - f0.tv_nsec) / 1e6; }
          if (drew)
             break;
       }
@@ -2444,10 +2463,12 @@ RETRO_API void retro_run(void)
                /* draw/wait/swap are per retro_run call; machine is per field.
                   swap = time inside video_cb, i.e. the front end's present
                   including its vsync wait (not core work). */
-               LOG_INFO("segment: calls/s=%.0f draw_ms=%.2f wait_ms=%.2f machine_ms=%.2f (n=%u) swap_ms=%.2f",
+               LOG_INFO("segment: calls/s=%.0f draw_ms=%.2f wait_ms=%.2f machine_ms=%.2f (n=%u) swap_ms=%.2f machine_cpu_ms=%.2f call_ms=%.2f gap_ms=%.2f finish_ms=%.2f",
                         acc_calls / dt, acc_draw_ms / c, acc_wait_ms / c, acc_machine_ms / mc,
-                        acc_machine_n, acc_present_ms / c);
-               acc_draw_ms = acc_present_ms = acc_wait_ms = acc_machine_ms = 0.0;
+                        acc_machine_n, acc_present_ms / c, acc_machine_cpu_ms / mc,
+                        acc_call_ms / c, acc_gap_ms / c, acc_finish_ms / c);
+               acc_draw_ms = acc_present_ms = acc_wait_ms = acc_machine_ms = acc_machine_cpu_ms = 0.0;
+               acc_call_ms = acc_gap_ms = acc_finish_ms = 0.0;
                acc_calls = acc_machine_n = 0;
             }
             {
@@ -2511,6 +2532,11 @@ RETRO_API void retro_run(void)
    if (frame_count % FRAME_LOG_INTERVAL == 0)
       LOG_DEBUG("run=%u ready=%u sent=%u drained=%u none=%u vin=%u",
                 frame_count, frame_ready, frame_sent, drained_total, drained_none, engine_up);
+   { struct timespec rr_out;
+     clock_gettime(CLOCK_MONOTONIC, &rr_out);
+     acc_call_ms += (rr_out.tv_sec - rr_in.tv_sec) * 1e3 + (rr_out.tv_nsec - rr_in.tv_nsec) / 1e6;
+     rr_prev_out = rr_out;
+     rr_have_prev = 1; }
    yab_in_run = 0;
 }
 
