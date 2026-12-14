@@ -52,13 +52,6 @@ struct UniformBufferObject {
   glm::mat4 mvp;
   glm::vec4 color_offset;
   int blendmode;
-  int offsetx;
-  int offsety;
-  int windowWidth;
-  int windowHeight;
-  int winmask;
-  int winflag;
-  int winmode;
   float emu_height;
   float vheight;
   float viewport_offset;
@@ -407,13 +400,15 @@ protected:
   void generateOffscreenRenderer();
   /* Binds a program's descriptor set, program, vertex and index buffer and
      draws its polygons.  The caller owns the UBO and the descriptor update. */
-  void bindAndDraw(VkCommandBuffer commandBuffer, VdpPipeline * p);
+  void bindAndDraw(VkCommandBuffer commandBuffer, VdpPipeline * p,
+                   int windowTest = VDP_WINDOW_TEST_NONE);
   /* GLES's two-step effect draw for one layer: the layer into the offscreen
      target (Ygl_useTmpBuffer) and then the effect quad into the field pass
      (YglBlit*).  Returns with the field pass begun again.  layer_depth is the
      clip-space z of the quad, which keeps the field's depth staircase intact. */
   void drawLayerWithEffect(VkCommandBuffer commandBuffer, VdpPipeline * layer,
                            const UniformBufferObject & ubo, float layer_depth,
+                           int window_test,
                            bool is_destination_alpha, const VkRect2D & render_area,
                            const VkViewport & viewport, const VkRect2D & scissor);
   void deleteOfscreenPath();

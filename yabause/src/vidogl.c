@@ -7092,6 +7092,7 @@ static void cs_gl_report(void) {
 #define CS_MARK(i) do { cs_m##i = glprof_now(); } while (0)
 #else
 #define CS_MARK(i) do { } while (0)
+#define CS_LMARK(i) do { } while (0)
 #endif
 static void glprof_add(int which, double ms) {
   if (g_glprof_enabled < 0) {

@@ -259,8 +259,8 @@ void VdpPipelineFactory::garbage(VdpPipeline * p) {
     }
   }
 
-  p->indices.clear();
-  p->vertices.clear();
+  /* Keeps the storage: the object is pooled per id and re-filled next field. */
+  p->clearQuads();
   garbageCollction.push_back(p);
 }
 

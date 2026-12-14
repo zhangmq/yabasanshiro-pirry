@@ -1087,13 +1087,6 @@ R"u(
     mat4 mvp;
     vec4 u_color_offset;
     int u_blendmode;
-    int offsetx;
-    int offsety;
-    int windowWidth;
-    int windowHeight;
-    int winmask;
-    int winflag;
-    int winmode;
     float u_emu_height;
     float u_vheight;
     float u_viewport_offset;
@@ -1125,44 +1118,15 @@ vdp2Uniform() + R"s(
   return text;
 }
 
-const std::string & fragFuncCheckWindow() {
-  static const std::string text =
-R"S(
-  void checkWindow() {
-    if( winmode != -1 ){
-      vec2 winaddr = vec2( (gl_FragCoord.x-float(offsetx)) /float(windowWidth), (gl_FragCoord.y-float(offsety)) /float(windowHeight));
-      vec4 wintexture = texture(windowSampler,winaddr);
-      int winvalue = int(wintexture.r * 255.0);
-
-        // and
-        if( winmode == 0 ){ 
-            if( (winvalue & winmask) != winflag ){
-                discard;
-            }
-        // or
-        }else{
-            if( (winvalue & winmask) == winflag ){
-                discard;
-            }
-        }
-    }
-  }
-  )S";
-  return text;
-}
-
 const std::string & pipelineFrag() {
   static const std::string text =
 vdp2Uniform() + R"s(
   layout(location = 0) in vec4 fragTexCoord;
   layout(binding = 1) uniform highp sampler2D texSampler;
   layout(location = 0) out vec4 outColor;
-  layout(binding = 4) uniform highp sampler2D windowSampler;
   )s" +
-    fragFuncCheckWindow()
-    + R"s(
+    R"s(
   void main() {
-    checkWindow();
     ivec2 addr;
     addr.x = int(fragTexCoord.x);
     addr.y = int(fragTexCoord.y);
@@ -1219,13 +1183,11 @@ vdp2Uniform() + R"S(
     layout(binding = 1) uniform highp sampler2D s_texture;
     layout(binding = 2) uniform highp sampler2D s_color;
     layout(binding = 3) uniform highp sampler2D s_line;
-    layout(binding = 4) uniform highp sampler2D windowSampler;
     layout(location = 0) out vec4 fragColor;
 
-    )S" + fragFuncCheckWindow()
+    )S"
 
     + R"s(  void main() {
-      checkWindow();
       ivec2 addr;
       addr.x = int(v_texcoord.x);
       addr.y = int(v_texcoord.y);
@@ -1273,13 +1235,10 @@ const std::string & mosaicFrag() {
 vdp2Uniform() + R"S(
     layout(location = 0) in vec4 v_texcoord;
     layout(binding = 1) uniform highp sampler2D s_texture;
-    layout(binding = 4) uniform highp sampler2D windowSampler;
     layout(location = 0) out vec4 fragColor;
   )S" +
-    fragFuncCheckWindow()
-    + R"s(
+    R"s(
   void main() {
-    //checkWindow();
     ivec2 addr;
     addr.x = int(u_tw * v_texcoord.x);
     /* GLES (mosaic_blit_f) picks the block in its bottom-up target
@@ -1305,13 +1264,10 @@ vdp2Uniform() + R"S(
     layout(location = 0) in vec4 v_texcoord;
     layout(binding = 1) uniform highp sampler2D s_texture;
     layout(binding = 3) uniform highp sampler2D s_line;
-    layout(binding = 4) uniform highp sampler2D windowSampler;
     layout(location = 0) out vec4 fragColor;
   )S" +
-    fragFuncCheckWindow()
-    + R"s(
+    R"s(
   void main() {
-    checkWindow();
     ivec2 addr;
     addr.x = int(u_tw * v_texcoord.x);
     /* GLES reads the bottom-up row u_th - u_th * v.y, which is this row - 1.
@@ -1393,13 +1349,10 @@ vdp2Uniform() + R"S(
     layout(binding = 1) uniform highp sampler2D s_texture;
     layout(binding = 2) uniform highp sampler2D s_color;
     layout(binding = 3) uniform highp sampler2D s_linetexture;
-    layout(binding = 4) uniform highp sampler2D windowSampler;
     layout(location = 0) out vec4 fragColor;
   )S" +
-    fragFuncCheckWindow()
-    + R"s(
+    R"s(
   void main() {
-    checkWindow();
         vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
         if(txindex.a == 0.0) { discard; }
         vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
@@ -1443,13 +1396,10 @@ vdp2Uniform() + R"S(
     layout(location = 0) in vec4 v_texcoord;
     layout(binding = 1) uniform highp sampler2D s_texture;
     layout(binding = 2) uniform highp sampler2D s_color;
-    layout(binding = 4) uniform highp sampler2D windowSampler;
     layout(location = 0) out vec4 fragColor;
   )S" +
-    fragFuncCheckWindow()
-    + R"s(
+    R"s(
   void main() {
-    checkWindow();
         vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
         if(txindex.a == 0.0) { discard; }
         vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
@@ -1473,13 +1423,10 @@ vdp2Uniform() + R"S(
     layout(location = 0) in vec4 v_texcoord;
     layout(binding = 1) uniform highp sampler2D s_texture;
     layout(binding = 2) uniform highp sampler2D s_color;
-    layout(binding = 4) uniform highp sampler2D windowSampler;
     layout(location = 0) out vec4 fragColor;
   )S" +
-    fragFuncCheckWindow()
-    + R"s(
+    R"s(
   void main() {
-    checkWindow();
         vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
         if(txindex.a == 0.0) { discard; }
         vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
@@ -1497,13 +1444,10 @@ vdp2Uniform() + R"S(
     layout(location = 0) in vec4 v_texcoord;
     layout(binding = 1) uniform highp sampler2D s_texture;
     layout(binding = 2) uniform highp sampler2D s_color;
-    layout(binding = 4) uniform highp sampler2D windowSampler;
     layout(location = 0) out vec4 fragColor;
   )S" +
-    fragFuncCheckWindow()
-    + R"S(
+    R"S(
   void main() {
-    checkWindow();
     vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
     if(txindex.a == 0.0) { discard; }
     vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
@@ -1521,13 +1465,10 @@ vdp2Uniform() + R"S(
     layout(location = 0) in vec4 v_texcoord;
     layout(binding = 1) uniform highp sampler2D s_texture;
     layout(binding = 2) uniform highp sampler2D s_color;
-    layout(binding = 4) uniform highp sampler2D windowSampler;
     layout(location = 0) out vec4 fragColor;
   )S" +
-    fragFuncCheckWindow()
-    + R"S(
+    R"S(
   void main() {
-    checkWindow();
         vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );
         if(txindex.a == 0.0) { discard; }
         vec4 txcol = texelFetch( s_color,  ivec2( ( int(round(txindex.g*65280.0)) | int(round(txindex.r*255.0)) ) ,0 )  , 0 );
@@ -1580,7 +1521,6 @@ const std::string & windowVertex() {
 R"s(
   layout(binding = 0) uniform UniformBufferObject {
     mat4 mvp;
-    int windowBit;
   };
 
   layout(location = 0) in vec4 a_position;
@@ -1595,18 +1535,17 @@ R"s(
   return text;
 }
 
+/* The window mask program writes nothing but the stencil plane: the pipeline
+   turns colour writes off and replaces the stencil with the window's own bit
+   (VdpPipelineWindowStencil).  The fragment shader still has to declare the
+   colour output the pipeline's pass expects. */
 const std::string & windowFrag() {
   static const std::string text =
 R"s(
-  layout(binding = 0) uniform UniformBufferObject {
-    mat4 mvp;
-    int windowBit;
-  };
-
   layout(location = 0) out vec4 outColor;
 
   void main() {
-    outColor = vec4(float(windowBit) / 255.0 ,0.0,0.0,0.0);
+    outColor = vec4(0.0);
   }
 
   )s";
@@ -1971,27 +1910,9 @@ vdp2Uniform() +
     "layout(binding = 1) uniform highp sampler2D s_texture;\n"
     "layout(binding = 2) uniform highp sampler2D s_color;\n"
     "layout(binding = 3) uniform highp sampler2D s_line_texture;\n"
-    "layout(binding = 4) uniform highp sampler2D windowSampler;"
     "layout (location = 0) out vec4 fragColor;\n"
     "void main()\n"
     "{\n"
-    "    if (winmode != -1) { \n"
-    "      vec2 winaddr = vec2(gl_FragCoord.x / float(windowWidth), gl_FragCoord.y / float(windowHeight)); \n"
-    "      vec4 wintexture = texture(windowSampler, winaddr); \n"
-    "      int winvalue = int(wintexture.r * 255.0); \n"
-    "      // and \n"
-    "      if (winmode == 0) {    \n"
-    "       if ((winvalue & winmask) != winflag) { \n"
-    "         discard; \n"
-    "       } \n"
-    "       // or \n"
-    "     } \n"
-    "     else { \n"
-    "       if ((winvalue & winmask) == winflag) { \n"
-    "         discard; \n"
-    "       } \n"
-    "     } \n"
-    "   } \n"
     "  vec4 txindex = texelFetch( s_texture, ivec2(int(v_texcoord.x),int(v_texcoord.y)) ,0 );         \n"
     "  if(txindex.a > 0.0) {\n"
     "    highp int highg = int(round(txindex.g*255.0));"

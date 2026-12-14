@@ -69,6 +69,14 @@ class Vdp1Renderer {
        identical, so one set of pipelines serves both. */
     VkFramebuffer frameBuffer[2];
     VkFramebuffer frameBufferClear[2];
+    /* The same colour attachment without a depth/stencil one, for the fields
+       that need no user clip: the system clip becomes a scissor rectangle and
+       the stencil mask is never read (it cost 38.8% of the VDP1 pass to keep the
+       attachments).  Its attachment set differs from the two passes above, so it
+       is not compatible with them and the sprite pipelines need a variant per
+       program id (VdpPipeline::getGraphicsPipeline). */
+    VkRenderPass renderPassNoDepth;
+    VkFramebuffer frameBufferNoDepth[2];
     FrameBufferAttachment color[2], depth;
     VkRenderPass renderPass;
     VkRenderPass renderPassClear;

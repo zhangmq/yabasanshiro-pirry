@@ -95,17 +95,17 @@ bool format_has_stencil(VkFormat format)
           format == VK_FORMAT_D16_UNORM_S8_UINT;
 }
 
-/* TEMPORARY probe (depthfmt=d16|d32|d24s8): the window's depth attachment
-   format, so its cost can be measured without a build per format.  The default
-   is what this port has always used. */
+/* TEMPORARY probe (depthfmt=d16|d24s8): the window's depth attachment format,
+   so its cost can be measured without a build per format.  The default is what
+   this port has always used.  Every choice carries a stencil plane: the VDP2
+   window masks live in it, so a depth format without S8 cannot render them
+   (that is why the probe no longer offers a plain D16/D32). */
 VkFormat probe_depth_format(void)
 {
    const char *v = yab_probe_value("depthfmt");
    if (v != NULL) {
       if (strcmp(v, "d16") == 0)
-         return VK_FORMAT_D16_UNORM;
-      if (strcmp(v, "d32") == 0)
-         return VK_FORMAT_D32_SFLOAT;
+         return VK_FORMAT_D16_UNORM_S8_UINT;
       if (strcmp(v, "d24s8") == 0)
          return VK_FORMAT_D24_UNORM_S8_UINT;
    }
@@ -118,7 +118,7 @@ const char *depth_format_name(VkFormat format)
    case VK_FORMAT_D32_SFLOAT_S8_UINT: return "D32S8";
    case VK_FORMAT_D24_UNORM_S8_UINT:  return "D24S8";
    case VK_FORMAT_D32_SFLOAT:         return "D32";
-   case VK_FORMAT_D16_UNORM:          return "D16";
+   case VK_FORMAT_D16_UNORM_S8_UINT:  return "D16S8";
    default:                           return "?";
    }
 }
@@ -128,7 +128,8 @@ const char *depth_format_name(VkFormat format)
    pass object would make those pipelines incompatible. */
 VkRenderPass make_window_pass(VkFormat depth_format, VkAttachmentLoadOp color_load,
                               VkAttachmentLoadOp depth_load,
-                              VkAttachmentStoreOp depth_store)
+                              VkAttachmentStoreOp depth_store,
+                              VkAttachmentLoadOp stencil_load)
 {
    VkAttachmentDescription attachments[2];
    VkAttachmentReference color_ref, depth_ref;
@@ -163,8 +164,14 @@ VkRenderPass make_window_pass(VkFormat depth_format, VkAttachmentLoadOp color_lo
       chosen per field rather than a second pipeline set. */
    attachments[1].loadOp        = depth_load;
    attachments[1].storeOp       = depth_store;
-   attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-   attachments[1].stencilStoreOp= VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   /* The VDP2 window masks are rasterised into this plane at the top of the
+      pass and every layer tests it (see VdpWindowTest), so it is cleared with
+      the depth.  A pass that resumes the field after a VDP2 effect layer keeps
+      what the earlier half of the field wrote, which is why the load op is a
+      parameter: those masks are as much a part of the field as the depth
+      staircase the layers wrote. */
+   attachments[1].stencilLoadOp = stencil_load;
+   attachments[1].stencilStoreOp= depth_store;
    attachments[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
    attachments[1].finalLayout   = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
@@ -210,19 +217,24 @@ bool create_window_passes(VkFormat depth_format, VkRenderPass out[5])
 {
    out[0] = make_window_pass(depth_format, VK_ATTACHMENT_LOAD_OP_CLEAR,
                              VK_ATTACHMENT_LOAD_OP_CLEAR,
-                             VK_ATTACHMENT_STORE_OP_STORE);
+                             VK_ATTACHMENT_STORE_OP_STORE,
+                             VK_ATTACHMENT_LOAD_OP_CLEAR);
    out[1] = make_window_pass(depth_format, VK_ATTACHMENT_LOAD_OP_CLEAR,
                              VK_ATTACHMENT_LOAD_OP_CLEAR,
-                             VK_ATTACHMENT_STORE_OP_DONT_CARE);
+                             VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                             VK_ATTACHMENT_LOAD_OP_CLEAR);
    out[2] = make_window_pass(depth_format, VK_ATTACHMENT_LOAD_OP_CLEAR,
                              VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-                             VK_ATTACHMENT_STORE_OP_DONT_CARE);
+                             VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                             VK_ATTACHMENT_LOAD_OP_CLEAR);
    out[3] = make_window_pass(depth_format, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                              VK_ATTACHMENT_LOAD_OP_CLEAR,
-                             VK_ATTACHMENT_STORE_OP_DONT_CARE);
+                             VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                             VK_ATTACHMENT_LOAD_OP_CLEAR);
    out[4] = make_window_pass(depth_format, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                              VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-                             VK_ATTACHMENT_STORE_OP_DONT_CARE);
+                             VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                             VK_ATTACHMENT_LOAD_OP_CLEAR);
    for (int v = 0; v < 5; v++)
       if (out[v] == VK_NULL_HANDLE) {
          for (int w = 0; w < 5; w++)

@@ -65,12 +65,6 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 static double g_vdp1area_q, g_vdp1area_px, g_vdp1area_fields;
 static int g_vdp1area_on = -1;
 
-/* The sprite pass for fields without a user clip: colour only, no depth/stencil.
-   The system clip is a rectangle, so a scissor does the job and the field does
-   not pay for a stencil plane it never reads. */
-static VkRenderPass g_nods_pass = VK_NULL_HANDLE;
-static VkFramebuffer g_nods_fb[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
-
 #define FB_COLOR_FORMAT VK_FORMAT_R8G8B8A8_UNORM
 
 /* Optional dump of the VDP1 quads that go through genPolygon(), enabled with
@@ -197,8 +191,14 @@ Vdp1Renderer::~Vdp1Renderer() {
   vkDestroyFramebuffer(device, offscreenPass.frameBuffer[1], nullptr);
   vkDestroyFramebuffer(device, offscreenPass.frameBufferClear[0], nullptr);
   vkDestroyFramebuffer(device, offscreenPass.frameBufferClear[1], nullptr);
+  vkDestroyFramebuffer(device, offscreenPass.frameBufferNoDepth[0], nullptr);
+  vkDestroyFramebuffer(device, offscreenPass.frameBufferNoDepth[1], nullptr);
   vkDestroyRenderPass(device, offscreenPass.renderPass, nullptr);
+  offscreenPass.renderPass = VK_NULL_HANDLE;
   vkDestroyRenderPass(device, offscreenPass.renderPassClear, nullptr);
+  offscreenPass.renderPassClear = VK_NULL_HANDLE;
+  vkDestroyRenderPass(device, offscreenPass.renderPassNoDepth, nullptr);
+  offscreenPass.renderPassNoDepth = VK_NULL_HANDLE;
 
   if (dstImage != VK_NULL_HANDLE) { vkDestroyImage(device, dstImage, nullptr); }
   if (dstImageMemory != VK_NULL_HANDLE) { vkFreeMemory(device, dstImageMemory, nullptr); }
@@ -225,7 +225,7 @@ void Vdp1Renderer::setUp() {
   tm->init(512, 512);
 
   vm = new VertexManager(vulkan);
-  vm->init(1024 * 128, 1024 * 128);
+  vm->init(1024 * 128);
 
   genClearPipeline();
 
@@ -282,6 +282,8 @@ void Vdp1Renderer::changeResolution(int width, int height) {
   vkDestroyFramebuffer(device, offscreenPass.frameBuffer[1], nullptr);
   vkDestroyFramebuffer(device, offscreenPass.frameBufferClear[0], nullptr);
   vkDestroyFramebuffer(device, offscreenPass.frameBufferClear[1], nullptr);
+  vkDestroyFramebuffer(device, offscreenPass.frameBufferNoDepth[0], nullptr);
+  vkDestroyFramebuffer(device, offscreenPass.frameBufferNoDepth[1], nullptr);
 
   prepareOffscreen();
 }
@@ -596,7 +598,11 @@ void Vdp1Renderer::prepareOffscreen() {
   attachments[1] = offscreenPass.depth.view;
   VK_CHECK_RESULT(vkCreateFramebuffer(device, &fbufCreateInfo, nullptr, &offscreenPass.frameBufferClear[1]));
 
-  {
+  /* The colour-only pass for fields without a user clip.  It depends on the
+     attachment format only, so it is created once (a resolution change rebuilds
+     the images and the framebuffers, not the pass); the framebuffers reference
+     this resolution's colour views and are rebuilt every time. */
+  if (offscreenPass.renderPassNoDepth == VK_NULL_HANDLE) {
     std::array<VkAttachmentDescription, 1> one = {};
     one[0].format = FB_COLOR_FORMAT;
     one[0].samples = VK_SAMPLE_COUNT_1_BIT;
@@ -634,19 +640,19 @@ void Vdp1Renderer::prepareOffscreen() {
     dep[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
     info.dependencyCount = 2;
     info.pDependencies = dep;
-    VK_CHECK_RESULT(vkCreateRenderPass(device, &info, nullptr, &g_nods_pass));
-    for (int i = 0; i < 2; i++) {
-      VkImageView view = offscreenPass.color[i].view;
-      VkFramebufferCreateInfo fi = vks::initializers::framebufferCreateInfo();
-      fi.renderPass = g_nods_pass;
-      fi.attachmentCount = 1;
-      fi.pAttachments = &view;
-      fi.width = offscreenPass.width;
-      fi.height = offscreenPass.height;
-      fi.layers = 1;
-      VK_CHECK_RESULT(vkCreateFramebuffer(device, &fi, nullptr, &g_nods_fb[i]));
-    }
+    VK_CHECK_RESULT(vkCreateRenderPass(device, &info, nullptr, &offscreenPass.renderPassNoDepth));
     LOG_INFO("vkr: VDP1 pass without depth/stencil created (scissor clipping)");
+  }
+  for (int i = 0; i < 2; i++) {
+    VkImageView view = offscreenPass.color[i].view;
+    VkFramebufferCreateInfo fi = vks::initializers::framebufferCreateInfo();
+    fi.renderPass = offscreenPass.renderPassNoDepth;
+    fi.attachmentCount = 1;
+    fi.pAttachments = &view;
+    fi.width = offscreenPass.width;
+    fi.height = offscreenPass.height;
+    fi.layers = 1;
+    VK_CHECK_RESULT(vkCreateFramebuffer(device, &fi, nullptr, &offscreenPass.frameBufferNoDepth[i]));
   }
 
   VkSemaphoreCreateInfo semaphore_create_info{};
@@ -1092,7 +1098,7 @@ void Vdp1Renderer::drawEnd(void) {
     piplelines.push_back(currentPipeLine);
   }
   for (int i = 0; i < piplelines.size(); i++) {
-    piplelines[i]->moveToVertexBuffer(piplelines[i]->vertices, piplelines[i]->indices);
+    piplelines[i]->moveToVertexBuffer();
     piplelines[i]->setUBO(&ubo, sizeof(vdp1Ubo));
     piplelines[i]->setSampler(VdpPipeline::bindIdTexture, tm->geTextureImageView(), tm->getTextureSampler());
     piplelines[i]->setSampler(VdpPipeline::bindIdFbo, offscreenPass.color[drawframe].view, offscreenPass.sampler);
@@ -1144,10 +1150,18 @@ void Vdp1Renderer::drawEnd(void) {
     renderPassBeginInfo.framebuffer =
       keepColor ? offscreenPass.frameBuffer[drawframe] : offscreenPass.frameBufferClear[drawframe];
   } else {
-    renderPassBeginInfo.renderPass = g_nods_pass;
-    renderPassBeginInfo.framebuffer = g_nods_fb[drawframe];
+    renderPassBeginInfo.renderPass = offscreenPass.renderPassNoDepth;
+    renderPassBeginInfo.framebuffer = offscreenPass.frameBufferNoDepth[drawframe];
     renderPassBeginInfo.clearValueCount = 1;
   }
+
+  /* The pass the sprites are drawn in, as the pipeline's key: the colour-only
+     pass has no depth/stencil attachment, so the pipelines built for the
+     depth/stencil one are not compatible with it and each id needs its own
+     variant there.  renderPassClear differs from renderPass only in its load
+     op, which compatibility ignores, so it uses the same pipelines. */
+  const VkRenderPass sprite_pass = useStencil ? offscreenPass.renderPass
+                                              : offscreenPass.renderPassNoDepth;
   renderPassBeginInfo.renderArea.extent.width = offscreenPass.width;
   renderPassBeginInfo.renderArea.extent.height = offscreenPass.height;
   renderPassBeginInfo.clearValueCount = 2;
@@ -1240,7 +1254,7 @@ void Vdp1Renderer::drawEnd(void) {
     if (vdp1_probe) {
       double d = 0, v = 0;
       for (uint32_t i = 0; i < piplelines.size(); i++)
-        if (piplelines[i]->vertexSize > 0) { d += 1.0; v += (double)piplelines[i]->vertexSize; }
+        if (piplelines[i]->getVertexCount() > 0) { d += 1.0; v += (double)piplelines[i]->getVertexCount(); }
       acc_draws += d; acc_verts += v; acc_pipes += (double)piplelines.size(); acc_n += 1.0;
       if (((int)acc_n % 240) == 0) {
         LOG_INFO("vdp1probe: fields=%.0f draws=%.2f pipes=%.2f verts=%.0f",
@@ -1258,7 +1272,7 @@ void Vdp1Renderer::drawEnd(void) {
       continue;
     }
 
-    if (piplelines[i]->vertexSize > 0) {
+    if (piplelines[i]->getVertexCount() > 0) {
 
       piplelines[i]->updateDescriptorSets();
 
@@ -1293,7 +1307,7 @@ void Vdp1Renderer::drawEnd(void) {
 
       vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
         piplelines[i]->getPipelineLayout(), 0, 1, &piplelines[i]->_descriptorSet, 0, nullptr);
-      vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, piplelines[i]->getGraphicsPipeline());
+      vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, piplelines[i]->getGraphicsPipeline(sprite_pass));
 
       VkBuffer vertexBuffers[] = { vm->getVertexBuffer(piplelines[i]->vectexBlock) };
       VkDeviceSize offsets[] = { piplelines[i]->vertexOffset };
@@ -1311,9 +1325,18 @@ void Vdp1Renderer::drawEnd(void) {
       }
 #endif
 
-      /* Vertices are emitted in triangle order, so no index buffer is needed
-         (the GLES path draws the same way). */
-      vkCmdDraw(cb, piplelines[i]->vertexSize, 1, 0, 0);
+      if (piplelines[i]->isPatchList()) {
+        /* Four control points per patch, never indexed. */
+        vkCmdDraw(cb, piplelines[i]->getVertexCount(), 1, 0, 0);
+      }
+      else {
+        /* Four corners per quad and the one shared index pattern (see
+           VertexManager::getQuadIndexBuffer): the GLES path expands every quad
+           into six vertices and draws them with glDrawArrays. */
+        uint32_t quads = piplelines[i]->getQuadCount();
+        vkCmdBindIndexBuffer(cb, vm->getQuadIndexBuffer(quads), 0, VK_INDEX_TYPE_UINT16);
+        vkCmdDrawIndexed(cb, quads * 6, 1, 0, 0, 0);
+      }
 
       if (piplelines[i]->prgid != PG_VDP1_SYSTEM_CLIP && piplelines[i]->prgid != PG_VDP1_USER_CLIP) {
         this->cpuFramebufferWriteCount[0] = 0;
@@ -1328,12 +1351,12 @@ void Vdp1Renderer::drawEnd(void) {
   }
 
   {
-    /* Optional probe for B1.  The plain quad branch indexes program->vertices
-       with uint16, so a pass that grows past 65536 vertices wraps and aliases
-       earlier geometry; count instead of clamping to find out whether any title
-       gets close.  Also reports the MSB shadow count of both slots: it is
-       accumulated for the field being drawn and sampled for the field being
-       read, so a difference means the shadow pass trails one field. */
+    /* Optional probe for B1.  Every draw indexes the shared quad pattern with
+       uint16, so a pass that grows past 65536 vertices cannot be addressed;
+       count instead of clamping to find out whether any title gets close.  Also
+       reports the MSB shadow count of both slots: it is accumulated for the
+       field being drawn and sampled for the field being read, so a difference
+       means the shadow pass trails one field. */
     const char *e = getenv("YAB_VK_B1");
     if (e != NULL && e[0] == '1') {
       static unsigned long long n = 0;
@@ -1349,7 +1372,7 @@ void Vdp1Renderer::drawEnd(void) {
     if (vdp1_probe) {
       double d = 0, v = 0;
       for (uint32_t i = 0; i < piplelines.size(); i++)
-        if (piplelines[i]->vertexSize > 0) { d += 1.0; v += (double)piplelines[i]->vertexSize; }
+        if (piplelines[i]->getVertexCount() > 0) { d += 1.0; v += (double)piplelines[i]->getVertexCount(); }
       acc_draws += d; acc_verts += v; acc_n += 1.0;
       if (((int)acc_n % 60) == 0) {
         fprintf(stderr, "vdp1probe: fields=%.0f draws=%.1f verts=%.0f\n", acc_n, acc_draws / acc_n, acc_verts / acc_n);
@@ -1358,7 +1381,7 @@ void Vdp1Renderer::drawEnd(void) {
     }
   }
   for (uint32_t i = 0; i < piplelines.size(); i++) {
-        const unsigned v = (unsigned)piplelines[i]->vertices.size();
+        const unsigned v = (unsigned)piplelines[i]->getVertexCount();
         if (v > maxv) maxv = v;
         if (v > 65536u) over++;
       }
@@ -4283,10 +4306,8 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
     tmp[3].texCoord[2] = 0.0f;
     tmp[3].texCoord[3] = 1.0f;
 
-    program->vertices.push_back(tmp[0]);
-    program->vertices.push_back(tmp[1]);
-    program->vertices.push_back(tmp[2]);
-    program->vertices.push_back(tmp[3]);
+    /* One four-point patch. */
+    program->addVertices(tmp, 4);
 
   }else{
 
@@ -4332,32 +4353,33 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
             const float dbx = dax + abx,     dby = day + aby;
             const float ddx = dx + dcx * tu, ddy = dy + dcy * tu;
             const float dcx2 = ddx + dcx,    dcy2 = ddy + dcy;
-            /* cell corners: lower left, lower right, upper right, then the two
-               shared ones for the second triangle (same order as ygles.c) */
-            const float cpx[6] = { dax, dbx, dcx2, dax, dcx2, ddx };
-            const float cpy[6] = { day, dby, dcy2, day, dcy2, ddy };
-            const int   cpu2[6] = { 0, 1, 1, 0, 1, 0 };
-            const int   cpv2[6] = { 0, 0, 1, 0, 1, 1 };
+            /* Cell corners: lower left, lower right, upper right, upper left
+               (same winding as ygles.c).  The quad draw splits them into the two
+               triangles it used to be expanded into here. */
+            const float cpx[4] = { dax, dbx, dcx2, ddx };
+            const float cpy[4] = { day, dby, dcy2, ddy };
+            const int   cpu2[4] = { 0, 1, 1, 0 };
+            const int   cpv2[4] = { 0, 0, 1, 1 };
             const float s0 = tmp[0].texCoord[0] + s_step * tu;
             const float t0 = tmp[0].texCoord[1] + t_step * tv;
-            for (int k = 0; k < 6; k++) {
-              Vertex nv;
-              nv.pos[0] = cpx[k];  nv.pos[1] = cpy[k];
-              nv.pos[2] = 0.0f;    nv.pos[3] = 1.0f;
-              nv.texCoord[0] = s0 + s_step * cpu2[k];
-              nv.texCoord[1] = t0 + t_step * cpv2[k];
-              nv.texCoord[2] = 0.0f;
-              nv.texCoord[3] = 1.0f;
+            Vertex quad[4];
+            for (int k = 0; k < 4; k++) {
+              quad[k].pos[0] = cpx[k];  quad[k].pos[1] = cpy[k];
+              quad[k].pos[2] = 0.0f;    quad[k].pos[3] = 1.0f;
+              quad[k].texCoord[0] = s0 + s_step * cpu2[k];
+              quad[k].texCoord[1] = t0 + t_step * cpv2[k];
+              quad[k].texCoord[2] = 0.0f;
+              quad[k].texCoord[3] = 1.0f;
               if (colors != NULL) {
                 const float uu = (float)(tu + cpu2[k]), vv = (float)(tv + cpv2[k]);
                 for (int ch = 0; ch < 4; ch++) {
                   /* bilinear vertex colour, same weights as ygles.c */
-                  nv.color[ch] = (((tmp[0].color[ch] * (T - uu) + tmp[1].color[ch] * uu) / (float)T * (T - vv))
-                                + ((tmp[3].color[ch] * (T - uu) + tmp[2].color[ch] * uu) / (float)T * vv)) / (float)T;
+                  quad[k].color[ch] = (((tmp[0].color[ch] * (T - uu) + tmp[1].color[ch] * uu) / (float)T * (T - vv))
+                                     + ((tmp[3].color[ch] * (T - uu) + tmp[2].color[ch] * uu) / (float)T * vv)) / (float)T;
                 }
               }
-              program->vertices.push_back(nv);
             }
+            program->addQuad(quad);
           }
         }
         return 0;
@@ -4399,14 +4421,7 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
     }
 
 
-    /* Six vertices in triangle order: the VDP1 path has no index buffer (see
-       the comment on the grid below). */
-    program->vertices.push_back(tmp[0]);
-    program->vertices.push_back(tmp[1]);
-    program->vertices.push_back(tmp[2]);
-    program->vertices.push_back(tmp[2]);
-    program->vertices.push_back(tmp[3]);
-    program->vertices.push_back(tmp[0]);
+    program->addQuad(tmp);
   }
 
   return 0;

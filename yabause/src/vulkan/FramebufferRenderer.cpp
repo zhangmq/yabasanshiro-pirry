@@ -217,7 +217,6 @@ void FramebufferRenderer::prepareFrame(Vdp2 * fixVdp2Regs) {
            (unsigned)Vdp1Regs->FBCR);
     }
   }
-  renderCount = 0;
   updateVdp2Reg(fixVdp2Regs);
 }
 
@@ -424,13 +423,14 @@ void FramebufferRenderer::drawWithDestAlphaMode(Vdp2 * fixVdp2Regs, VkCommandBuf
     if (i > maxpri) break;
     if ((i + 1) < minpri) continue;
 
+    const int slot = allocRenderSlot();
     void* data;
-    vkMapMemory(device, ubuffer[renderCount].mem, 0, sizeof(ubo), 0, &data);
+    vkMapMemory(device, ubuffer[slot].mem, 0, sizeof(ubo), 0, &data);
     memcpy(data, &ubo, sizeof(ubo));
-    vkUnmapMemory(device, ubuffer[renderCount].mem);
-    updateDescriptorSets(renderCount);
+    vkUnmapMemory(device, ubuffer[slot].mem);
+    updateDescriptorSets(slot);
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-      _pipelineLayout, 0, 1, &_descriptorSet[this->renderCount], 0, nullptr);
+      _pipelineLayout, 0, 1, &_descriptorSet[slot], 0, nullptr);
 
 
     if (((fixVdp2Regs->CCCTL >> 6) & 0x01) == 0x01) {
@@ -507,8 +507,6 @@ void FramebufferRenderer::drawWithDestAlphaMode(Vdp2 * fixVdp2Regs, VkCommandBuf
 
     vkCmdDrawIndexed(commandBuffer, indices.size(), 1, 0, 0, 0);
 
-    renderCount++;
-
   }
 }
 
@@ -521,15 +519,16 @@ void FramebufferRenderer::draw(Vdp2 * fixVdp2Regs, VkCommandBuffer commandBuffer
   ubo.from = from / 10.0f;
   ubo.to = to / 10.0f;
 
+  const int slot = allocRenderSlot();
   void* data;
-  vkMapMemory(device, ubuffer[renderCount].mem, 0, sizeof(ubo), 0, &data);
+  vkMapMemory(device, ubuffer[slot].mem, 0, sizeof(ubo), 0, &data);
   memcpy(data, &ubo, sizeof(ubo));
-  vkUnmapMemory(device, ubuffer[renderCount].mem);
+  vkUnmapMemory(device, ubuffer[slot].mem);
 
-  updateDescriptorSets(renderCount);
+  updateDescriptorSets(slot);
 
   vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-    _pipelineLayout, 0, 1, &_descriptorSet[this->renderCount], 0, nullptr);
+    _pipelineLayout, 0, 1, &_descriptorSet[slot], 0, nullptr);
 
   //----------------------------------------------------------------------------------
   VkPipeline pgid = findShader("no_color_col", Yglprg_vdp2_drawfb_cram_no_color_col_f, NONE);
@@ -728,8 +727,6 @@ void FramebufferRenderer::draw(Vdp2 * fixVdp2Regs, VkCommandBuffer commandBuffer
     0, VK_INDEX_TYPE_UINT16);
 
   vkCmdDrawIndexed(commandBuffer, indices.size(), 1, 0, 0, 0);
-
-  renderCount++;
 }
 
 
@@ -742,16 +739,17 @@ void FramebufferRenderer::drawShadow(Vdp2 * fixVdp2Regs, VkCommandBuffer command
   ubo.from = from / 10.0f;
   ubo.to = to / 10.0f;
 
+  const int slot = allocRenderSlot();
   void* data;
-  vkMapMemory(device, ubuffer[renderCount].mem, 0, sizeof(ubo), 0, &data);
+  vkMapMemory(device, ubuffer[slot].mem, 0, sizeof(ubo), 0, &data);
   memcpy(data, &ubo, sizeof(ubo));
-  vkUnmapMemory(device, ubuffer[renderCount].mem);
+  vkUnmapMemory(device, ubuffer[slot].mem);
 
 
-  updateDescriptorSets(renderCount);
+  updateDescriptorSets(slot);
 
   vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-    _pipelineLayout, 0, 1, &_descriptorSet[this->renderCount], 0, nullptr);
+    _pipelineLayout, 0, 1, &_descriptorSet[slot], 0, nullptr);
 
   //----------------------------------------------------------------------------------
   VkPipeline pgid = findShader("shadow", drawfb_shadow_f, SRC_ALPHA);
@@ -769,8 +767,6 @@ void FramebufferRenderer::drawShadow(Vdp2 * fixVdp2Regs, VkCommandBuffer command
     0, VK_INDEX_TYPE_UINT16);
 
   vkCmdDrawIndexed(commandBuffer, indices.size(), 1, 0, 0, 0);
-
-  renderCount++;
 }
 
 

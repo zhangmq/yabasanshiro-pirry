@@ -37,6 +37,7 @@ int yab_pipe_n = 0;
 #include "../libretro/log.h"
 
 #include <chrono>
+#include <cstring>
 
 #include <iostream>
 using std::cout;
@@ -46,7 +47,6 @@ const int VdpPipeline::bindIdTexture = 1;
 const int VdpPipeline::bindIdColorRam = 2;
 const int VdpPipeline::bindIdFbo = 2;
 const int VdpPipeline::bindIdLine = 3;
-const int VdpPipeline::bindIdWindow = 4;
 
 
 
@@ -121,8 +121,6 @@ VdpPipeline::VdpPipeline(
   logwin0 = 0;
   bwin1 = 0;
   logwin1 = 0;
-  bwinsp = 0;
-  logwinsp = 0;
   winmode = -1;
 
   vertexShaderName = VkShaderTexts::pipelineVertex();
@@ -131,7 +129,6 @@ VdpPipeline::VdpPipeline(
 
   bindid.clear();
   bindid.push_back(bindIdTexture);
-  bindid.push_back(bindIdWindow);
 
   fragShaderName = VkShaderTexts::pipelineFrag();
 
@@ -193,6 +190,11 @@ VdpPipeline::~VdpPipeline() {
       vkDestroyPipeline(device, _graphicsPipeline, nullptr);
       _graphicsPipeline = VK_NULL_HANDLE;
     }
+    for (std::map<std::pair<VkRenderPass, int>, VkPipeline>::iterator it = _ownVariants.begin();
+         it != _ownVariants.end(); ++it) {
+      if (it->second != VK_NULL_HANDLE) vkDestroyPipeline(device, it->second, nullptr);
+    }
+    _ownVariants.clear();
   }
 
 #if 0
@@ -233,20 +235,42 @@ VkShaderModule VdpPipeline::compileShader(const string & code, int type) {
   return sm->getOrCompileShader(code, type);
 }
 
-void VdpPipeline::moveToVertexBuffer(const vector<Vertex> & vertices, const vector<uint16_t> & indices) {
-  if (vertices.size() > 0) {
-    vm->add(vertices, indices, vectexBlock, vertexOffset, vertexSize, indexOffset, indexSize);
+void VdpPipeline::addVertices(const Vertex * v, uint32_t count) {
+  if (v == NULL || count == 0) return;
+  const size_t need = (size_t)vertexCount + count;
+  if (need > vertices.size()) {
+    /* Grow by doubling from one field's usual layer size (64 quads) up to the
+       high-water mark; the objects are pooled, so this happens once per object
+       and then the copy below is the whole cost of a quad. */
+    size_t capacity = vertices.empty() ? 256u : vertices.size();
+    while (capacity < need) capacity *= 2;
+    vertices.resize(capacity);
+  }
+  memcpy(&vertices[vertexCount], v, sizeof(Vertex) * count);
+  vertexCount += count;
+}
+
+void VdpPipeline::moveToVertexBuffer() {
+  if (vertexCount > 0) {
+    vm->add(vertexData(), vertexCount, vectexBlock, vertexOffset);
   }
 }
+
+/* Uniform ring depth, per pipeline object: one slot per draw of that object.
+   A slot may only be reused once the command buffers that read it have
+   finished; the vertex buffer sets assume at most four fields in flight
+   (VertexManager::init), and the busiest object (an effect blit, one draw per
+   effect layer) is used a handful of times per field, so 32 slots is several
+   fields of slack.  Each slot needs its own descriptor set as well, see
+   VdpPipeline::_descriptorSets. */
+const size_t VdpPipeline::kUniformSlots = 32;
 
 void VdpPipeline::setUBO(const void * ubo, int size) {
   const VkDevice device = vulkan->getDevice();
   if (MAX_UBO_SIZE < size) {
     throw std::runtime_error("MAX_UBO_SIZE over!!");
   }
-  /* Slot per draw, see the comment on the ring in the header. */
-  static const size_t kSlots = 8;
-  const size_t slot = (size_t)(_uniformSeq++ % kSlots);
+  const size_t slot = (size_t)(_uniformSeq++ % kUniformSlots);
   while (_uniformRing.size() <= slot) {
     VkBuffer b = VK_NULL_HANDLE;
     VkDeviceMemory m = VK_NULL_HANDLE;
@@ -262,6 +286,11 @@ void VdpPipeline::setUBO(const void * ubo, int size) {
   vkUnmapMemory(device, _uniformRingMemory[slot]);
   _uniformLast = slot;
   uboSize = size;
+  /* The set that belongs to this slot: updateDescriptorSets() writes this one,
+     and it will not be touched again until the ring comes back around. */
+  if (slot < _descriptorSets.size()) {
+    _descriptorSet = _descriptorSets[slot];
+  }
 }
 
 
@@ -307,6 +336,58 @@ void VdpPipeline::createGraphicsPipeline() {
     _graphicsPipeline    = shared->pipeline;
     return;
   }
+
+  /* Pass independent, so the variant pipelines below share it. */
+  VkPipelineLayoutCreateInfo pipelineLayoutInfo = {};
+  pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+  pipelineLayoutInfo.pushConstantRangeCount = 0; // Optional
+  pipelineLayoutInfo.pPushConstantRanges = nullptr; // Optional
+  pipelineLayoutInfo.setLayoutCount = 1;
+  pipelineLayoutInfo.pSetLayouts = &_descriptorSetLayout;
+
+  if (vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &_pipelineLayout) != VK_SUCCESS) {
+    throw std::runtime_error("failed to create pipeline layout!");
+  }
+
+  _graphicsPipeline = buildPipeline(renderPass, VDP_WINDOW_TEST_NONE);
+
+  if (shared != NULL) {
+    /* Publish: the factory hands the same three handles to every following
+       object with this id, and destroys them when it goes away. */
+    shared->setLayout = _descriptorSetLayout;
+    shared->layout    = _pipelineLayout;
+    shared->pipeline  = _graphicsPipeline;
+    shared->built     = true;
+  }
+  LOG_DEBUG("vkp: pipeline id %d built in %lld ms", (int)prgid,
+            (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started).count());
+}
+
+VkPipeline VdpPipeline::getGraphicsPipeline(VkRenderPass pass, int windowTest) {
+  if (pass == VK_NULL_HANDLE) pass = renderPass;
+  if (windowTest == VDP_WINDOW_TEST_NONE && pass == renderPass) return _graphicsPipeline;
+
+  const std::pair<VkRenderPass, int> key(pass, windowTest);
+  std::map<std::pair<VkRenderPass, int>, VkPipeline> & variants =
+      (shared != NULL) ? shared->variants : _ownVariants;
+  std::map<std::pair<VkRenderPass, int>, VkPipeline>::iterator it = variants.find(key);
+  if (it != variants.end()) {
+    return it->second;
+  }
+
+  const VkPipeline pipeline = buildPipeline(pass, windowTest);
+  variants[key] = pipeline;
+  LOG_DEBUG("vkp: pipeline id %d: extra variant for render pass %p, window test %d",
+            (int)prgid, (void*)pass, windowTest);
+  return pipeline;
+}
+
+VkPipeline VdpPipeline::buildPipeline(VkRenderPass pass, int windowTest) {
+
+  VkDevice device = vulkan->getDevice();
+  /* createDpethStencil() reads it (the compare op is baked into the pipeline). */
+  this->windowTest = windowTest;
 
   _vertShaderModule = compileShader(vertexShaderName, VKSC_VERTEX);
   VkPipelineShaderStageCreateInfo vertShaderStageInfo = {};
@@ -446,31 +527,21 @@ void VdpPipeline::createGraphicsPipeline() {
   VkPipelineColorBlendStateCreateInfo colorBlending = {};
   createColorBlending(colorBlending, colorBlendAttachment);
 
-  /*
-  VkDynamicState dynamicStates[] = {
+  /* Local, not a member: this function runs once per render pass. */
+  /* The window mask's reference value and compare mask are per layer (they come
+     from the layer's WCTL bits), so they are dynamic state; only the compare op,
+     which no dynamic state can change, is baked in (see VdpWindowTest). */
+  const VkDynamicState dynamicStates[4] = {
     VK_DYNAMIC_STATE_VIEWPORT,
     VK_DYNAMIC_STATE_SCISSOR,
+    VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+    VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
   };
-  */
-
-  dynamicStates.push_back(VK_DYNAMIC_STATE_VIEWPORT);
-  dynamicStates.push_back(VK_DYNAMIC_STATE_SCISSOR);
 
   VkPipelineDynamicStateCreateInfo dynamicState = {};
   dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-  dynamicState.dynamicStateCount = dynamicStates.size();
-  dynamicState.pDynamicStates = dynamicStates.data();
-
-  VkPipelineLayoutCreateInfo pipelineLayoutInfo = {};
-  pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-  pipelineLayoutInfo.pushConstantRangeCount = 0; // Optional
-  pipelineLayoutInfo.pPushConstantRanges = nullptr; // Optional
-  pipelineLayoutInfo.setLayoutCount = 1;
-  pipelineLayoutInfo.pSetLayouts = &_descriptorSetLayout;
-
-  if (vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &_pipelineLayout) != VK_SUCCESS) {
-    throw std::runtime_error("failed to create pipeline layout!");
-  }
+  dynamicState.dynamicStateCount = 4;
+  dynamicState.pDynamicStates = dynamicStates;
 
   auto bindingDescription = Vertex::getBindingDescription();
   auto attributeDescriptions = Vertex::getAttributeDescriptions();
@@ -496,33 +567,23 @@ void VdpPipeline::createGraphicsPipeline() {
   pipelineInfo.pDynamicState = &dynamicState;
   pipelineInfo.pTessellationState = &tessellationState;
   pipelineInfo.layout = _pipelineLayout;
-  pipelineInfo.renderPass = this->renderPass;
+  pipelineInfo.renderPass = pass;
   pipelineInfo.subpass = 0;
   pipelineInfo.basePipelineHandle = VK_NULL_HANDLE; // Optional
   pipelineInfo.basePipelineIndex = -1; // Optional
 
+  VkPipeline pipeline = VK_NULL_HANDLE;
   {
     const double t0_ = VkGpuProf::nowMs();
-    const VkResult pr_ = vkCreateGraphicsPipelines(device, yabVkPipelineCacheFor(device), 1, &pipelineInfo, nullptr, &_graphicsPipeline);
+    const VkResult pr_ = vkCreateGraphicsPipelines(device, yabVkPipelineCacheFor(device), 1, &pipelineInfo, nullptr, &pipeline);
     yab_pipe_ms += VkGpuProf::nowMs() - t0_;
     yab_pipe_n++;
     (void)pr_;
   }
-  if (_graphicsPipeline == VK_NULL_HANDLE) {
+  if (pipeline == VK_NULL_HANDLE) {
     throw std::runtime_error("failed to create graphics pipeline!");
   }
-
-  if (shared != NULL) {
-    /* Publish: the factory hands the same three handles to every following
-       object with this id, and destroys them when it goes away. */
-    shared->setLayout = _descriptorSetLayout;
-    shared->layout    = _pipelineLayout;
-    shared->pipeline  = _graphicsPipeline;
-    shared->built     = true;
-  }
-  LOG_DEBUG("vkp: pipeline id %d built in %lld ms", (int)prgid,
-            (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - started).count());
+  return pipeline;
 }
 
 void VdpPipeline::createInputAssembly(VkPipelineInputAssemblyStateCreateInfo & inputAssembly) {
@@ -628,9 +689,27 @@ void VdpPipeline::createDpethStencil(VkPipelineDepthStencilStateCreateInfo & dep
   depthStencil.depthBoundsTestEnable = VK_FALSE;
   depthStencil.minDepthBounds = 0.0f; // Optional
   depthStencil.maxDepthBounds = 1.0f; // Optional
-  depthStencil.stencilTestEnable = VK_FALSE;
+
+  /* The window test, the way the GLES renderer does it with glStencilFunc: the
+     mask the window programs rasterised into this pass's stencil plane decides
+     whether the fragment survives.  Reference and compare mask are dynamic (the
+     layer's WCTL bits); a layer only reads the plane, never writes it. */
+  depthStencil.stencilTestEnable =
+      (windowTest != VDP_WINDOW_TEST_NONE) ? VK_TRUE : VK_FALSE;
   depthStencil.front = {}; // Optional
   depthStencil.back = {}; // Optional
+  if (windowTest != VDP_WINDOW_TEST_NONE) {
+    const VkCompareOp compare =
+        (windowTest == VDP_WINDOW_TEST_ALL) ? VK_COMPARE_OP_EQUAL : VK_COMPARE_OP_NOT_EQUAL;
+    depthStencil.front.compareOp   = compare;
+    depthStencil.front.failOp      = VK_STENCIL_OP_KEEP;
+    depthStencil.front.depthFailOp = VK_STENCIL_OP_KEEP;
+    depthStencil.front.passOp      = VK_STENCIL_OP_KEEP;
+    depthStencil.front.compareMask = 0xff;  /* dynamic */
+    depthStencil.front.writeMask   = 0x00;
+    depthStencil.front.reference   = 0;     /* dynamic */
+    depthStencil.back = depthStencil.front;
+  }
 
   /* TEMPORARY probe (YAB_VK_NO_DEPTHSTATE=1): drop the depth test and write for
      the VDP2 pipelines, to attribute the depth read-modify-write cost.  The
@@ -712,7 +791,6 @@ VdpLineBase::VdpLineBase(VIDVulkan * vulkan, TextureManager * tm, VertexManager 
   bindid.push_back(bindIdTexture);
   bindid.push_back(bindIdColorRam);
   bindid.push_back(bindIdLine);
-  bindid.push_back(bindIdWindow);
 
   fragShaderName = VkShaderTexts::lineBaseFrag();
 
@@ -780,13 +858,13 @@ void VdpPipeline::initDescriptorSets(const vector<int> & bindid) {
 
   VkDescriptorPoolSize uni;
   uni.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-  uni.descriptorCount = 1;
+  uni.descriptorCount = (uint32_t)kUniformSlots;
   poolSizes.push_back(uni);
 
   for (int i = 0; i < bindid.size(); i++) {
     VkDescriptorPoolSize pool = {};
     pool.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    pool.descriptorCount = 1;
+    pool.descriptorCount = (uint32_t)kUniformSlots;
     poolSizes.push_back(pool);
   }
 
@@ -794,21 +872,24 @@ void VdpPipeline::initDescriptorSets(const vector<int> & bindid) {
   poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
   poolInfo.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
   poolInfo.pPoolSizes = poolSizes.data();
-  poolInfo.maxSets = 1;
+  poolInfo.maxSets = (uint32_t)kUniformSlots;
 
   if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &_descriptorPool) != VK_SUCCESS) {
     throw std::runtime_error("failed to create descriptor pool!");
   }
 
-  VkDescriptorSetLayout layouts[] = { _descriptorSetLayout };
+  /* One set per ring slot; see _descriptorSets and setUBO(). */
+  std::vector<VkDescriptorSetLayout> layouts(kUniformSlots, _descriptorSetLayout);
   VkDescriptorSetAllocateInfo allocInfo = {};
   allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
   allocInfo.descriptorPool = _descriptorPool;
-  allocInfo.descriptorSetCount = 1;
-  allocInfo.pSetLayouts = layouts;
-  if (vkAllocateDescriptorSets(device, &allocInfo, &_descriptorSet) != VK_SUCCESS) {
+  allocInfo.descriptorSetCount = (uint32_t)kUniformSlots;
+  allocInfo.pSetLayouts = layouts.data();
+  _descriptorSets.resize(kUniformSlots);
+  if (vkAllocateDescriptorSets(device, &allocInfo, _descriptorSets.data()) != VK_SUCCESS) {
     throw std::runtime_error("failed to allocate descriptor set!");
   }
+  _descriptorSet = _descriptorSets[0];
 
 }
 
@@ -861,7 +942,6 @@ VdpPipelineMosaic::VdpPipelineMosaic(VIDVulkan * vulkan, TextureManager * tm, Ve
                                      BlitBlend blend) : VdpPipelineBlit(vulkan, tm, vm, blend) {
   bindid.clear();
   bindid.push_back(bindIdTexture);
-  bindid.push_back(bindIdWindow);
 
   fragShaderName = VkShaderTexts::mosaicFrag();
 
@@ -874,7 +954,6 @@ VdpPipelinePerLine::VdpPipelinePerLine(VIDVulkan * vulkan, TextureManager * tm, 
   bindid.clear();
   bindid.push_back(bindIdTexture);
   bindid.push_back(bindIdLine);
-  bindid.push_back(bindIdWindow);
 
   fragShaderName = VkShaderTexts::perLineFrag();
 
@@ -887,7 +966,6 @@ VdpPipelineSpecialPriorityColorOffset::VdpPipelineSpecialPriorityColorOffset(VID
   bindid.push_back(bindIdTexture);
   bindid.push_back(bindIdLine);
   bindid.push_back(bindIdColorRam);
-  bindid.push_back(bindIdWindow);
 
   fragShaderName = VkShaderTexts::specialPriorityColorOffsetFrag();
 
@@ -961,7 +1039,6 @@ VdpPipelineCram::VdpPipelineCram(
   bindid.push_back(bindIdTexture);
   bindid.push_back(bindIdLine);
   bindid.push_back(bindIdColorRam);
-  bindid.push_back(bindIdWindow);
 
   fragShaderName = VkShaderTexts::cramFrag();
 
@@ -993,7 +1070,6 @@ VdpPipelineCramSpecialPriority::VdpPipelineCramSpecialPriority(
   bindid.clear();
   bindid.push_back(bindIdTexture);
   bindid.push_back(bindIdColorRam);
-  bindid.push_back(bindIdWindow);
 
   fragShaderName = VkShaderTexts::cramSpecialPriorityFrag();
   prgid = PG_VDP2_CRAM_SPECIAL_PRIORITY;
@@ -1009,7 +1085,6 @@ VdpPipelineCramAdd::VdpPipelineCramAdd(
   bindid.clear();
   bindid.push_back(bindIdTexture);
   bindid.push_back(bindIdColorRam);
-  bindid.push_back(bindIdWindow);
 
   fragShaderName = VkShaderTexts::cramAddFrag();
 
@@ -1107,9 +1182,6 @@ VdpPipelineWindow::VdpPipelineWindow(int id, VIDVulkan * vulkan, TextureManager 
 
 void VdpPipelineWindow::createColorBlending(VkPipelineColorBlendStateCreateInfo & colorBlending, VkPipelineColorBlendAttachmentState & colorAttachment) {
   colorBlending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-  //colorBlending.logicOpEnable = VK_TRUE;
-  //colorBlending.logicOp = VK_LOGIC_OP_OR;
-
   colorBlending.logicOpEnable = VK_FALSE;
   colorBlending.logicOp = VK_LOGIC_OP_COPY; // Optional
 
@@ -1130,28 +1202,36 @@ void VdpPipelineWindow::createInputAssembly(VkPipelineInputAssemblyStateCreateIn
 
 
 void VdpPipelineWindow::createColorAttachment(VkPipelineColorBlendAttachmentState & color) {
-  color.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-  color.blendEnable = VK_TRUE;
-  color.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-  color.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
-  color.colorBlendOp = VK_BLEND_OP_ADD;
-  color.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-  color.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-  color.alphaBlendOp = VK_BLEND_OP_ADD;
-
+  /* The mask program writes the stencil plane only; the colour attachment is
+     untouched, and blending it in would be a read-modify-write of a tile for
+     nothing. */
+  color.colorWriteMask = 0;
+  color.blendEnable = VK_FALSE;
 }
 
 void VdpPipelineWindow::createDpethStencil(VkPipelineDepthStencilStateCreateInfo & depthStencil) {
   depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+  /* No depth: this draw only marks which pixels the window contains, and the
+     layers' priority staircase is the depth plane's only writer. */
   depthStencil.depthTestEnable = VK_FALSE;
-  depthStencil.depthWriteEnable = VK_TRUE;
+  depthStencil.depthWriteEnable = VK_FALSE;
   depthStencil.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL; // VK_COMPARE_OP_LESS;
   depthStencil.depthBoundsTestEnable = VK_FALSE;
   depthStencil.minDepthBounds = 0.0f; // Optional
   depthStencil.maxDepthBounds = 1.0f; // Optional
-  depthStencil.stencilTestEnable = VK_FALSE;
-  depthStencil.front = {}; // Optional
-  depthStencil.back = {}; // Optional
+
+  /* Replace this window's own stencil bit wherever its geometry covers, leaving
+     the other window's bit (and the rest of the plane) alone.  The value is
+     static because there is one of these pipelines per window (id 0 and 1). */
+  depthStencil.stencilTestEnable = VK_TRUE;
+  depthStencil.front.compareOp   = VK_COMPARE_OP_ALWAYS;
+  depthStencil.front.failOp      = VK_STENCIL_OP_KEEP;
+  depthStencil.front.depthFailOp = VK_STENCIL_OP_KEEP;
+  depthStencil.front.passOp      = VK_STENCIL_OP_REPLACE;
+  depthStencil.front.compareMask = 0xff;
+  depthStencil.front.writeMask   = (uint32_t)1 << id;
+  depthStencil.front.reference   = (uint32_t)1 << id;
+  depthStencil.back = depthStencil.front;
 }
 
 
@@ -1420,11 +1500,9 @@ VdpRbgCramLinePipeline::VdpRbgCramLinePipeline(VIDVulkan * vulkan, TextureManage
   bindid.push_back(bindIdTexture);
   bindid.push_back(bindIdColorRam);
   bindid.push_back(bindIdLine);
-  bindid.push_back(bindIdWindow);
 
   prgid = PG_VDP2_RBG_CRAM_LINE;
 
   fragShaderName = VkShaderTexts::rbgCramLineFrag();
 
 }
-

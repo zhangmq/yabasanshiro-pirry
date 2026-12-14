@@ -327,7 +327,7 @@ int VIDVulkan::init(void)
   tm->init(512, 1024);
 
   vm = new VertexManager(this);
-  vm->init(1024 * 128, 1024 * 128);
+  vm->init(1024 * 128);
 
   vdp1 = new Vdp1Renderer(_device_width, _device_height, this);
   /* Apply the configured mode now: the setting handler only propagates a
@@ -680,18 +680,19 @@ void VIDVulkan::Vdp2DrawEnd(void)
   const int skip_fb     = yab_probe_flag("skipfb");
   const int skip_shadow = yab_probe_flag("skipshadow");
   const int skip_layers = yab_probe_flag("skiplayers");
+  const int skip_one_layer = yab_probe_int("skipL", -1);
 
   /* Fill the per-line buffer before the upload command buffer below: its
      flush() uploads what prepareFrame() wrote, and the render pass must not
      contain a vkCmdCopyBufferToImage. */
   fbRender->prepareFrame(fixVdp2Regs);
 
-  backPiepline->moveToVertexBuffer(backPiepline->vertices, backPiepline->indices);
+  backPiepline->moveToVertexBuffer();
   backPiepline->setSampler(VdpPipeline::bindIdTexture, backColor.imageView, backColor.sampler);
 
   for (uint32_t i = 0; i < layers.size(); i++) {
     for (uint32_t j = 0; j < layers[i].size(); j++) {
-      layers[i][j]->moveToVertexBuffer(layers[i][j]->vertices, layers[i][j]->indices);
+      layers[i][j]->moveToVertexBuffer();
 
       if (layers[i][j]->interuput_texture != VK_NULL_HANDLE) {
         layers[i][j]->setSampler(VdpPipeline::bindIdTexture, layers[i][j]->interuput_texture, tm->getTextureSampler());
@@ -703,8 +704,6 @@ void VIDVulkan::Vdp2DrawEnd(void)
       }
       layers[i][j]->setSampler(VdpPipeline::bindIdColorRam, getCramImageView(), getCramSampler());
 
-
-      layers[i][j]->setSampler(VdpPipeline::bindIdWindow, windowRenderer->getImageView(), windowRenderer->getSampler());
 
     }
   }
@@ -722,7 +721,7 @@ void VIDVulkan::Vdp2DrawEnd(void)
     if (!sk_("line")) lineColor.update(this, commandBuffer);
     if (!sk_("back")) backColor.update(this, commandBuffer);
     if (!sk_("vm")) vm->flush(commandBuffer);
-    if (!sk_("window")) windowRenderer->flush(commandBuffer);
+    if (!sk_("window")) windowRenderer->upload(commandBuffer);
     if (!sk_("fbperline")) fbRender->flush(commandBuffer);
 
     if (!sk_("perline")) {
@@ -885,8 +884,6 @@ void VIDVulkan::Vdp2DrawEnd(void)
   }
   else {
 
-    windowRenderer->draw(_command_buffers[fi]);
-
     VkGpuProf::mark(_command_buffers[fi], VkGpuProf::SEG_SETUP_END);
 #ifdef YAB_VK_MARKCOST
     /* TEMPORARY probe: eight timestamps with nothing between them, to measure
@@ -895,6 +892,8 @@ void VIDVulkan::Vdp2DrawEnd(void)
     for (int i = 0; i < 8; i++)
       VkGpuProf::mark(_command_buffers[fi], VkGpuProf::SEG_MK0 + i);
 #endif
+    VkRenderPass field_pass = _renderer->getWindow()->GetVulkanRenderPassVariant(
+        _renderer->getWindow()->GetVulkanPassVariant(field_needs_depth_store));
     if (resolutionMode != RES_NATIVE) {
       VkRect2D tmp_render_area{};
       tmp_render_area.offset.x = 0;
@@ -910,6 +909,7 @@ void VIDVulkan::Vdp2DrawEnd(void)
       tmp_render_pass_begin_info.clearValueCount = clear_values.size();
       tmp_render_pass_begin_info.pClearValues = clear_values.data();
       vkCmdBeginRenderPass(_command_buffers[fi], &tmp_render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
+      field_pass = subRenderTarget.renderPass;
 
     }
     else {
@@ -986,8 +986,15 @@ void VIDVulkan::Vdp2DrawEnd(void)
     glm::mat4 proj = glm::ortho(0.0f, (float)vdp2width, 0.0f, (float)vdp2height, 10.0f, 0.0f);
     model = glm::translate(model, glm::vec3(0.0f, 0.0f, -1.0));
 
+    /* The VDP2 window masks, before anything reads them: the pass cleared its
+       stencil plane, so they are rasterised here every field, exactly where the
+       GLES renderer runs YglSetVdp2Window (after the VDP1 picture, before the
+       layers).  Nothing samples a window texture any more; the layers test the
+       plane in the fixed-function stage (see VdpWindowTest). */
+    windowRenderer->drawMask(_command_buffers[fi], field_pass);
+
     // Draw Back Color 
-    if (backPiepline->vertices.size() > 0) {
+    if (backPiepline->getQuadCount() > 0) {
       glm::mat4 MVP = model * proj;
       ubo.mvp = MVP;
       ubo.blendmode = backPiepline->blendmode;
@@ -1003,11 +1010,11 @@ void VIDVulkan::Vdp2DrawEnd(void)
 
       vkCmdBindVertexBuffers(_command_buffers[fi], 0, 1, vertexBuffers, offsets);
 
-      vkCmdBindIndexBuffer(_command_buffers[fi],
-        vm->getIndexBuffer(backPiepline->vectexBlock),
-        backPiepline->indexOffset, VK_INDEX_TYPE_UINT16);
+      uint32_t quads = backPiepline->getQuadCount();
+      vkCmdBindIndexBuffer(_command_buffers[fi], vm->getQuadIndexBuffer(quads),
+                           0, VK_INDEX_TYPE_UINT16);
 
-      vkCmdDrawIndexed(_command_buffers[fi], backPiepline->indexSize, 1, 0, 0, 0);
+      vkCmdDrawIndexed(_command_buffers[fi], quads * 6, 1, 0, 0, 0);
     }
 
 
@@ -1023,7 +1030,7 @@ void VIDVulkan::Vdp2DrawEnd(void)
 
       fbRendered = false;
       for (uint32_t j = 0; j < layers[i].size(); j++) {
-        if (layers[i][j]->vertexSize > 0) {
+        if (layers[i][j]->getVertexCount() > 0) {
 
           if (layers[i][j]->blendmode != 0 && fbRendered == false) {
             to = i;
@@ -1053,52 +1060,39 @@ void VIDVulkan::Vdp2DrawEnd(void)
           ubo.blendmode = prg->blendmode;
 
 
-          if (prg->bwin0 || prg->bwin1 || prg->bwinsp)
-          {
-            u8 bwin1 = prg->bwin1 << 1;
-            u8 logwin1 = prg->logwin1 << 1;
-            u8 bwinsp = prg->bwinsp << 2;
-            u8 logwinsp = prg->logwinsp << 2;
+          /* The layer's window test, expressed the way the GLES renderer does
+             with glStencilFunc: which stencil pattern this layer keeps (see
+             VdpWindowTest).  The window masks are in the field's stencil plane,
+             so a layer with no window is drawn with the test off.  (The sprite
+             window is not rasterised by this renderer yet.) */
+          int layer_window_test = VDP_WINDOW_TEST_NONE;
+          if (prg->bwin0 || prg->bwin1) {
+            const u8 bwin1 = prg->bwin1 << 1;
+            const u8 logwin1 = prg->logwin1 << 1;
 
-            int winmask = (prg->bwin0 | bwin1 | bwinsp);
+            const int winmask = (prg->bwin0 | bwin1);
             int winflag = 0;
             if (prg->winmode == 0) { // and
-              if (prg->bwin0)  winflag = prg->logwin0;
-              if (prg->bwin1)  winflag |= logwin1;
-              if (prg->bwinsp) winflag |= logwinsp;
+              if (prg->bwin0) winflag = prg->logwin0;
+              if (prg->bwin1) winflag |= logwin1;
             }
             else { // or
               winflag = winmask;
-              if (prg->bwin0)  winflag &= ~prg->logwin0;
-              if (prg->bwin1)  winflag &= ~logwin1;
-              if (prg->bwinsp) winflag &= ~logwinsp;
+              if (prg->bwin0) winflag &= ~prg->logwin0;
+              if (prg->bwin1) winflag &= ~logwin1;
             }
-            ubo.winmode = prg->winmode;
-            ubo.winmask = winmask;
-            ubo.winflag = winflag;
-            ubo.offsetx = viewport.x;
-            ubo.offsety = viewport.y;
-            ubo.windowWidth = viewport.width;
-            ubo.windowHeight = viewport.height;
+            layer_window_test = (prg->winmode == 0) ? VDP_WINDOW_TEST_ALL
+                                                    : VDP_WINDOW_TEST_ANY;
+            vkCmdSetStencilCompareMask(_command_buffers[fi],
+                                       VK_STENCIL_FACE_FRONT_AND_BACK, (uint32_t)winmask);
+            vkCmdSetStencilReference(_command_buffers[fi],
+                                     VK_STENCIL_FACE_FRONT_AND_BACK, (uint32_t)winflag);
             s_win_draws++;
-
-          }
-          else {
-            ubo.winmode = -1;
-            ubo.winmask = -1;
-            ubo.winflag = -1;
-            ubo.windowWidth = -1;
-            ubo.windowHeight = -1;
-
           }
           if (vk_area_on()) {
-            if (ubo.winmode != -1) g_vk_area.wins += 1.0;
+            if (layer_window_test != VDP_WINDOW_TEST_NONE) g_vk_area.wins += 1.0;
             if (prg->blendmode != 0) g_vk_area.blends += 1.0;
           }
-          /* TEMPORARY probe (nowindow): disable the per-fragment window test, to
-             measure what its sampler fetch costs.  The picture is wrong on
-             purpose; the draws still happen, so the GPU time is the point. */
-          if (yab_probe_flag("nowindow")) ubo.winmode = -1;
 
           /* GLES's two-step effect (Ygl_useTmpBuffer + YglBlit*) for mosaic,
              per-line colour calculation and blur; every other layer is drawn
@@ -1108,7 +1102,8 @@ void VIDVulkan::Vdp2DrawEnd(void)
           }
           else if (prg->effect != VdpPipeline::LAYER_EFFECT_NONE) {
             drawLayerWithEffect(_command_buffers[fi], prg, ubo, (i / 10.0f),
-                                isDestinationAlpha, render_area, viewport, scissor);
+                                layer_window_test, isDestinationAlpha,
+                                render_area, viewport, scissor);
           }
 
           // Normal mode
@@ -1120,7 +1115,10 @@ void VIDVulkan::Vdp2DrawEnd(void)
 
             prg->setUBO(&ubo, sizeof(ubo));
             prg->updateDescriptorSets();
-            if (!skip_layers) bindAndDraw(_command_buffers[fi], prg);
+            /* TEMPORARY probe (skipL=<0..4>): drop one VDP2 layer's draws, so
+               the layer program's cost can be attributed per layer. */
+            if (!skip_layers && prg->probeLayer != skip_one_layer)
+              bindAndDraw(_command_buffers[fi], prg, layer_window_test);
           }
         }
       }
@@ -2330,8 +2328,6 @@ int VIDVulkan::genPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, Cha
   program->logwin0 = input->WindowArea0;
   program->bwin1 = input->bEnWin1;
   program->logwin1 = input->WindowArea1;
-  program->bwinsp = 0;
-  program->logwinsp = 0;
   program->blendmode = input->blendmode;
   program->winmode = input->LogicWin;
   program->mosaic[0] = input->mosaicxmask;
@@ -2434,19 +2430,7 @@ int VIDVulkan::genPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, Cha
   program->color_offset_val[2] = (float)(input->cob) / 255.0f;
   program->color_offset_val[3] = 0;
 
-  int lastVertex = program->vertices.size();
-
-  program->indices.push_back(lastVertex + 0);
-  program->indices.push_back(lastVertex + 1);
-  program->indices.push_back(lastVertex + 2);
-  program->indices.push_back(lastVertex + 2);
-  program->indices.push_back(lastVertex + 3);
-  program->indices.push_back(lastVertex + 0);
-
-  program->vertices.push_back(tmp[0]);
-  program->vertices.push_back(tmp[1]);
-  program->vertices.push_back(tmp[2]);
-  program->vertices.push_back(tmp[3]);
+  program->addQuad(tmp);
 
   return 0;
 }
@@ -2480,19 +2464,10 @@ void VIDVulkan::genPolygonBack() {
   tmp[3].pos[2] = 0;
   tmp[0].pos[3] = 1.0f;
 
-  program->indices.resize(6);
-  program->indices[0] = 0;
-  program->indices[1] = 1;
-  program->indices[2] = 2;
-  program->indices[3] = 2;
-  program->indices[4] = 3;
-  program->indices[5] = 0;
-
-  program->vertices.resize(4);
-  program->vertices[0] = tmp[0];
-  program->vertices[1] = tmp[1];
-  program->vertices[2] = tmp[2];
-  program->vertices[3] = tmp[3];
+  /* The back screen is one quad per field, overwritten: the object outlives the
+     field, so the count has to start at zero or the quad would accumulate. */
+  program->clearQuads();
+  program->addQuad(tmp);
 
   return;
 
@@ -2721,19 +2696,7 @@ int VIDVulkan::genPolygonRbg0(
   }
 
 
-  int lastVertex = program->vertices.size();
-
-  program->indices.push_back(lastVertex + 0);
-  program->indices.push_back(lastVertex + 1);
-  program->indices.push_back(lastVertex + 2);
-  program->indices.push_back(lastVertex + 2);
-  program->indices.push_back(lastVertex + 3);
-  program->indices.push_back(lastVertex + 0);
-
-  program->vertices.push_back(tmp[0]);
-  program->vertices.push_back(tmp[1]);
-  program->vertices.push_back(tmp[2]);
-  program->vertices.push_back(tmp[3]);
+  program->addQuad(tmp);
 
   return 0;
 }
@@ -2758,8 +2721,7 @@ void VIDVulkan::drawNBG0() {
 
   info.pipeline = (void*)(&pipleLineNBG0);
   if (pipleLineNBG0) {
-    pipleLineNBG0->vertices.clear();
-    pipleLineNBG0->indices.clear();
+    pipleLineNBG0->clearQuads();
   }
 
   for (int i = 0; i < 4; i++) {
@@ -3162,7 +3124,7 @@ void VIDVulkan::drawNBG0() {
     drawRotation(&g_rgb1, &pipleLineNBG0);
   }
 
-  if (pipleLineNBG0 != nullptr && pipleLineNBG0->vertices.size() != 0) {
+  if (pipleLineNBG0 != nullptr && pipleLineNBG0->getQuadCount() != 0) {
     pipleLineNBG0->probeLayer = 0;
     layers[info.priority].push_back(pipleLineNBG0);
   }
@@ -3184,8 +3146,7 @@ void VIDVulkan::drawNBG1() {
 
   info.pipeline = (void*)(&pipleLineNBG1);
   if (pipleLineNBG1) {
-    pipleLineNBG1->vertices.clear();
-    pipleLineNBG1->indices.clear();
+    pipleLineNBG1->clearQuads();
   }
 
   info.enable = fixVdp2Regs->BGON & 0x2;
@@ -3487,7 +3448,7 @@ void VIDVulkan::drawNBG1() {
     }
   }
 
-  if (pipleLineNBG1 != nullptr && pipleLineNBG1->vertices.size() != 0) {
+  if (pipleLineNBG1 != nullptr && pipleLineNBG1->getQuadCount() != 0) {
     pipleLineNBG1->probeLayer = 1;
     layers[info.priority].push_back(pipleLineNBG1);
   }
@@ -3619,8 +3580,7 @@ void VIDVulkan::drawNBG2() {
 
   info.pipeline = (void*)(&pipleLineNBG2);
   if (pipleLineNBG2) {
-    pipleLineNBG2->vertices.clear();
-    pipleLineNBG2->indices.clear();
+    pipleLineNBG2->clearQuads();
   }
 
   info.enable = fixVdp2Regs->BGON & 0x4;
@@ -3769,7 +3729,7 @@ void VIDVulkan::drawNBG2() {
   }
 
 
-  if (pipleLineNBG2 != nullptr && pipleLineNBG2->vertices.size() != 0) {
+  if (pipleLineNBG2 != nullptr && pipleLineNBG2->getQuadCount() != 0) {
     pipleLineNBG2->probeLayer = 2;
     layers[info.priority].push_back(pipleLineNBG2);
   }
@@ -3790,8 +3750,7 @@ void VIDVulkan::drawNBG3() {
 
   info.pipeline = (void*)(&pipleLineNBG3);
   if (pipleLineNBG3) {
-    pipleLineNBG3->vertices.clear();
-    pipleLineNBG3->indices.clear();
+    pipleLineNBG3->clearQuads();
   }
 
   info.enable = fixVdp2Regs->BGON & 0x8;
@@ -3932,7 +3891,7 @@ void VIDVulkan::drawNBG3() {
     drawMap(&info, &texture);
   }
 
-  if (pipleLineNBG3 != nullptr && pipleLineNBG3->vertices.size() != 0) {
+  if (pipleLineNBG3 != nullptr && pipleLineNBG3->getQuadCount() != 0) {
     pipleLineNBG3->probeLayer = 3;
     layers[info.priority].push_back(pipleLineNBG3);
   }
@@ -3955,8 +3914,7 @@ void VIDVulkan::drawRBG0() {
 
   info->pipeline = (void*)(&pipleLineRBG0);
   if (pipleLineRBG0) {
-    pipleLineRBG0->vertices.clear();
-    pipleLineRBG0->indices.clear();
+    pipleLineRBG0->clearQuads();
   }
 
 
@@ -4301,7 +4259,7 @@ void VIDVulkan::drawRBG0() {
   Vdp2SetGetColor(info);
   drawRotation(&g_rgb0, &pipleLineRBG0);
 
-  if (pipleLineRBG0 != nullptr && pipleLineRBG0->vertices.size() != 0) {
+  if (pipleLineRBG0 != nullptr && pipleLineRBG0->getQuadCount() != 0) {
     pipleLineRBG0->probeLayer = 4;
     layers[info->priority].push_back(pipleLineRBG0);
   }
@@ -7224,8 +7182,10 @@ void VIDVulkan::createFieldResumePass() {
   /* STORE: the layers drawn after the effect test against the depth the earlier
      ones wrote (the VDP2 priority order lives in that attachment). */
   attachments[1].storeOp        = VK_ATTACHMENT_STORE_OP_STORE;
-  attachments[1].stencilLoadOp  = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-  attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+  /* LOAD: the window masks were rasterised into the plane before the effect
+     layer stopped the pass, and the layers still to come test them. */
+  attachments[1].stencilLoadOp  = VK_ATTACHMENT_LOAD_OP_LOAD;
+  attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
   attachments[1].initialLayout  = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
   attachments[1].finalLayout    = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
@@ -7585,14 +7545,16 @@ void VIDVulkan::deleteOfscreenPath() {
 /* Binds the program, its descriptor set and the polygon buffers, then draws.
    The caller owns the UBO and the descriptor update, so the layer programs and
    the effect blits share this. */
-void VIDVulkan::bindAndDraw(VkCommandBuffer commandBuffer, VdpPipeline * p) {
+void VIDVulkan::bindAndDraw(VkCommandBuffer commandBuffer, VdpPipeline * p, int windowTest) {
+  if (p->getVertexCount() == 0) return;
   if (vk_area_on()) {
     g_vk_area.draws += 1.0;
-    const size_t n = p->vertices.size();
+    const Vertex * v = p->vertexData();
+    const size_t n = p->getVertexCount();
     for (size_t q = 0; q + 3 < n; q += 4) {
-      float x0 = p->vertices[q].pos.x, x1 = x0, y0 = p->vertices[q].pos.y, y1 = y0;
+      float x0 = v[q].pos.x, x1 = x0, y0 = v[q].pos.y, y1 = y0;
       for (int k = 1; k < 4; k++) {
-        const float x = p->vertices[q + k].pos.x, y = p->vertices[q + k].pos.y;
+        const float x = v[q + k].pos.x, y = v[q + k].pos.y;
         if (x < x0) x0 = x; if (x > x1) x1 = x;
         if (y < y0) y0 = y; if (y > y1) y1 = y;
       }
@@ -7609,17 +7571,18 @@ void VIDVulkan::bindAndDraw(VkCommandBuffer commandBuffer, VdpPipeline * p) {
   vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
     p->getPipelineLayout(), 0, 1, &p->_descriptorSet, 0, nullptr);
 
-  vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, p->getGraphicsPipeline());
+  vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+    p->getGraphicsPipeline(VK_NULL_HANDLE, windowTest));
 
   VkBuffer vertexBuffers[] = { vm->getVertexBuffer(p->vectexBlock) };
   VkDeviceSize offsets[] = { p->vertexOffset };
 
   vkCmdBindVertexBuffers(commandBuffer, 0, 1, vertexBuffers, offsets);
 
-  vkCmdBindIndexBuffer(commandBuffer, vm->getIndexBuffer(p->vectexBlock),
-                       p->indexOffset, VK_INDEX_TYPE_UINT16);
+  uint32_t quads = p->getQuadCount();
+  vkCmdBindIndexBuffer(commandBuffer, vm->getQuadIndexBuffer(quads), 0, VK_INDEX_TYPE_UINT16);
 
-  vkCmdDrawIndexed(commandBuffer, p->indexSize, 1, 0, 0, 0);
+  vkCmdDrawIndexed(commandBuffer, quads * 6, 1, 0, 0, 0);
 }
 
 /* One layer that needs an effect, drawn the way GLES draws it: the layer on its
@@ -7633,6 +7596,7 @@ void VIDVulkan::bindAndDraw(VkCommandBuffer commandBuffer, VdpPipeline * p) {
    for that one. */
 void VIDVulkan::drawLayerWithEffect(VkCommandBuffer commandBuffer, VdpPipeline * layer,
                                     const UniformBufferObject & ubo, float layer_depth,
+                                    int window_test,
                                     bool is_destination_alpha, const VkRect2D & render_area,
                                     const VkViewport & viewport, const VkRect2D & scissor) {
   /* The pass that resumes the field is built from the window's formats, on the
@@ -7697,18 +7661,17 @@ void VIDVulkan::drawLayerWithEffect(VkCommandBuffer commandBuffer, VdpPipeline *
 
   /* The layer is drawn as it is, except that the per-line pass takes it without
      blending (GLES zeroes blendmode in Ygl_uniformPerLineAlpha, the colour
-     calculation happens in the blit).  The window mask is off: GLES enables
-     GL_STENCIL_TEST for the layer but its tmp target has no stencil attachment,
-     so the test passes and the mask cuts nothing, and the blit does not test it
-     either -- the mask belongs to the field, where the layer no longer is. */
+     calculation happens in the blit).  No window test here: GLES enables
+     GL_STENCIL_TEST for the layer but this target has no window mask in its
+     stencil plane, and the mask belongs to the field, where the layer no longer
+     is -- the blit below carries the test instead. */
   UniformBufferObject layer_ubo = ubo;
-  layer_ubo.winmode = -1;
   if (layer->effect == VdpPipeline::LAYER_EFFECT_PER_LINE) {
     layer_ubo.blendmode = 0;
   }
   layer->setUBO(&layer_ubo, sizeof(layer_ubo));
   layer->updateDescriptorSets();
-  bindAndDraw(commandBuffer, layer);
+  bindAndDraw(commandBuffer, layer, VDP_WINDOW_TEST_NONE);
 
   vkCmdEndRenderPass(commandBuffer);
 
@@ -7746,9 +7709,9 @@ void VIDVulkan::drawLayerWithEffect(VkCommandBuffer commandBuffer, VdpPipeline *
      not cut by the layer's mask.  Ygl_cleanupPerLineAlpha is the exception: it
      calls YglSetupWindow() before YglBlitPerLineAlpha, and that runs against the
      field, which does have a stencil buffer. */
-  if (layer->effect != VdpPipeline::LAYER_EFFECT_PER_LINE) {
-    blit_ubo.winmode = -1;
-  }
+  const int blit_window_test =
+      (layer->effect == VdpPipeline::LAYER_EFFECT_PER_LINE) ? window_test
+                                                           : VDP_WINDOW_TEST_NONE;
   blit_ubo.u_tw = (float)vdp2width;
   blit_ubo.u_th = (float)vdp2height;
   /* The model translation is applied in clip space (mvp = model * proj), so a
@@ -7760,7 +7723,7 @@ void VIDVulkan::drawLayerWithEffect(VkCommandBuffer commandBuffer, VdpPipeline *
      the draw when the layer has a window mask) ends with a bare
      glEnable(GL_BLEND): that is why the blit blends even for a layer drawn with
      blending off, with the factors of the last draw that set any. */
-  const bool cleanup_runs = layer->bwin0 || layer->bwin1 || layer->bwinsp ||
+  const bool cleanup_runs = layer->bwin0 || layer->bwin1 ||
       (layer->blendmode != VDP2_CC_NONE &&
        (((Vdp2Regs->WCTLD >> 9) & 1) || ((Vdp2Regs->WCTLD >> 11) & 1)));
   BlitBlend blit_blend;
@@ -7799,12 +7762,12 @@ void VIDVulkan::drawLayerWithEffect(VkCommandBuffer commandBuffer, VdpPipeline *
   blit->setUBO(&blit_ubo, sizeof(blit_ubo));
   blit->setSampler(VdpPipeline::bindIdTexture, offscreenPass.view, offscreenPass.sampler);
   blit->setSampler(VdpPipeline::bindIdLine, layer->lineTexture, offscreenPass.sampler);
-  blit->setSampler(VdpPipeline::bindIdWindow, windowRenderer->getImageView(), windowRenderer->getSampler());
   blit->updateDescriptorSets();
 
   vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
     blit->getPipelineLayout(), 0, 1, &blit->_descriptorSet, 0, nullptr);
-  vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, blit->getGraphicsPipeline());
+  vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+    blit->getGraphicsPipeline(VK_NULL_HANDLE, blit_window_test));
 
   VkBuffer vertexBuffers[] = { offscreenRenderer.vertexBuffer };
   VkDeviceSize offsets[] = { 0 };
@@ -7920,11 +7883,10 @@ void VIDVulkan::generateSubRenderTarget(int width, int height) {
   attchmentDescriptions[1].samples = VK_SAMPLE_COUNT_1_BIT;
   attchmentDescriptions[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
   attchmentDescriptions[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-  /* Nothing drawn in this pass tests or writes stencil (the VDP1 clip pipelines
-     and their stencil mask live in the VDP1 offscreen pass), so the stencil
-     plane can be discarded.  LOAD together with initialLayout=UNDEFINED asked
-     the driver to load a plane whose contents are undefined. */
-  attchmentDescriptions[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+  /* The VDP2 window masks are rasterised into this plane at the top of the pass
+     and every layer tests it (see VdpWindowTest), so it is cleared like the
+     depth; nothing reads it after the field. */
+  attchmentDescriptions[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
   attchmentDescriptions[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
   attchmentDescriptions[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   attchmentDescriptions[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;

@@ -35,9 +35,20 @@ VertexManager::~VertexManager() {
     blockSets[s].clear();
   }
   blockSets.clear();
+
+  if (quadIndexBuffer != VK_NULL_HANDLE) {
+    const VkDevice device = vulkan->getDevice();
+    vkDeviceWaitIdle(device);
+    vkDestroyBuffer(device, quadIndexBuffer, nullptr);
+    quadIndexBuffer = VK_NULL_HANDLE;
+  }
+  if (quadIndexBufferMemory != VK_NULL_HANDLE) {
+    vkFreeMemory(vulkan->getDevice(), quadIndexBufferMemory, nullptr);
+    quadIndexBufferMemory = VK_NULL_HANDLE;
+  }
 }
 
-void VertexManager::init(unsigned int vertexSize, unsigned int indexSize) {
+void VertexManager::init(unsigned int vertexSize) {
 
   VkDevice device = vulkan->getDevice();
 
@@ -47,7 +58,6 @@ void VertexManager::init(unsigned int vertexSize, unsigned int indexSize) {
   blockSets.clear();
 
   baseVertexBlockSize = sizeof(Vertex) * vertexSize;
-  baseIndexBlockSize = sizeof(uint16_t) * indexSize;
 
   /* sets = frames in flight + 1.  Window::BeginRender only hands a sync index
      back when the frame that used it is done, and it does that once per field,
@@ -62,13 +72,13 @@ void VertexManager::init(unsigned int vertexSize, unsigned int indexSize) {
   LOG_INFO("vulkan: %u vertex buffer sets (%u frame slots)", (unsigned)blockSets.size(), slots);
 
   VertexBlock block;
-  genBlock(block, baseVertexBlockSize, baseIndexBlockSize);
+  genBlock(block, baseVertexBlockSize);
   blockSets[0].push_back(block);
 }
 
-void VertexManager::genBlock(VertexBlock & block, unsigned int vertexSize, unsigned int indexSize) {
+void VertexManager::genBlock(VertexBlock & block, unsigned int vertexSize) {
 
-  std::cout << "genBlock " << " vertexSize=" << vertexSize << " indexSize=" << indexSize << std::endl;
+  std::cout << "genBlock " << " vertexSize=" << vertexSize << std::endl;
   const VkDevice device = vulkan->getDevice();
 
   VkDeviceSize bufferSize = vertexSize;
@@ -103,29 +113,6 @@ void VertexManager::genBlock(VertexBlock & block, unsigned int vertexSize, unsig
 
   block.vbufferSize = bufferSize;
 
-  bufferSize = indexSize;
-
-  if (block.unified) {
-    vulkan->createBuffer(bufferSize,
-      VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-      block._indexBuffer, block._indexBufferMemory);
-  }
-  else {
-    vulkan->createBuffer(bufferSize,
-      VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-      block._indexBuffer, block._indexBufferMemory);
-
-    vulkan->createBuffer(bufferSize,
-      VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-      block.istagingBuffer, block.istagingBufferMemory);
-  }
-
-  block.ibufferSize = bufferSize;
-
 #if 0
   VkCommandPoolCreateInfo pool_create_info{};
   pool_create_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -145,11 +132,9 @@ void VertexManager::genBlock(VertexBlock & block, unsigned int vertexSize, unsig
 
   if (block.unified) {
     vkMapMemory(device, block._vertexBufferMemory, 0, block.vbufferSize, 0, (void**)&block.vdata);
-    vkMapMemory(device, block._indexBufferMemory, 0, block.ibufferSize, 0, (void**)&block.idata);
   }
   else {
     vkMapMemory(device, block.stagingBufferMemory, 0, block.vbufferSize, 0, (void**)&block.vdata);
-    vkMapMemory(device, block.istagingBufferMemory, 0, block.ibufferSize, 0, (void**)&block.idata);
   }
 
 
@@ -173,83 +158,67 @@ void VertexManager::reset() {
   vector<VertexBlock> & vb = blocks();
   if (vb.empty()) {
     VertexBlock nb;
-    genBlock(nb, baseVertexBlockSize, baseIndexBlockSize);
+    genBlock(nb, baseVertexBlockSize);
     vb.push_back(nb);
   }
   currentBlock = 0;
   vb[0].currentVertex = 0;
-  vb[0].currentIndex = 0;
 }
 
 void VertexManager::add(
-  const std::vector<Vertex> & vertices,
-  const std::vector<uint16_t> & indices,
+  const Vertex * vertices,
+  size_t count,
   uint32_t & block,
-  uint32_t & vertexOffset,
-  uint32_t & vertexSize,
-  uint32_t & indexOffset,
-  uint32_t & indexSize
+  uint32_t & vertexOffset
 ) {
 
   VkDevice device = vulkan->getDevice();
-  char* data;
   VkDeviceSize bufferSize;
   vector<VertexBlock> & vb = blocks();
   if (vb.empty()) {
     VertexBlock nb;
-    genBlock(nb, baseVertexBlockSize, baseIndexBlockSize);
+    genBlock(nb, baseVertexBlockSize);
     vb.push_back(nb);
   }
-  VertexBlock & last = vb[(size_t)currentBlock];
+  const int reqVertexSize =
+      (int)vb[(size_t)currentBlock].currentVertex + (int)(sizeof(Vertex) * count);
 
-  int reqVertexSize = last.currentVertex + sizeof(Vertex) * vertices.size();
-  int reqIndexSize = last.currentIndex + sizeof(uint16_t) * indices.size();
+  if (vb[(size_t)currentBlock].vbufferSize < reqVertexSize) {
 
-  if (last.vbufferSize < reqVertexSize || last.ibufferSize < reqIndexSize) {
-
-    std::cout << "buffer Over (" << currentBlock << ") vertexSize=" << last.vbufferSize << "/" << reqVertexSize
-      << " indexSize=" << last.ibufferSize << "/" << reqIndexSize << std::endl;
+    std::cout << "buffer Over (" << currentBlock << ") vertexSize=" << vb[(size_t)currentBlock].vbufferSize
+      << "/" << reqVertexSize << std::endl;
 
     currentBlock++;
     if (currentBlock >= (int)vb.size()) {
       VertexBlock newBlock;
-      genBlock(newBlock, baseVertexBlockSize + sizeof(Vertex) * vertices.size() * 2, baseIndexBlockSize + sizeof(uint16_t) * indices.size() * 2);
+      genBlock(newBlock, baseVertexBlockSize + sizeof(Vertex) * count * 2);
       vb.push_back(newBlock);
     }
 
-    if (vb[(size_t)currentBlock].vbufferSize < reqVertexSize ||
-      vb[(size_t)currentBlock].ibufferSize < reqIndexSize) {
+    VertexBlock & next = vb[(size_t)currentBlock];
+    if (next.vbufferSize < reqVertexSize) {
 
-      std::cout << "Used buffer Over (" << currentBlock << ") vertexSize=" << vb[(size_t)currentBlock].vbufferSize << "/" << reqVertexSize
-        << " indexSize=" << vb[(size_t)currentBlock].ibufferSize << "/" << reqIndexSize << std::endl;
+      std::cout << "Used buffer Over (" << currentBlock << ") vertexSize=" << next.vbufferSize
+        << "/" << reqVertexSize << std::endl;
 
-
-      vb[(size_t)currentBlock].freeBuffers(device);
-      genBlock(vb[(size_t)currentBlock], reqVertexSize + baseVertexBlockSize, reqIndexSize + baseIndexBlockSize);
+      next.freeBuffers(device);
+      genBlock(next, reqVertexSize + baseVertexBlockSize);
     }
 
-    vb[(size_t)currentBlock].currentIndex = 0;
-    vb[(size_t)currentBlock].currentVertex = 0;
-    /* (No copy of the new block over the old one: the old line assigned through
-       a reference that push_back may already have invalidated, and would have
-       overwritten the previous block's handles when it had not.) */
+    next.currentVertex = 0;
   }
 
-  // copy vertex buffer
-  bufferSize = sizeof(Vertex) * vertices.size();
-  memcpy(last.vdata + last.currentVertex, vertices.data(), (size_t)bufferSize);
-  vertexOffset = last.currentVertex;
-  last.currentVertex += bufferSize;
+  /* Bound after the growth above: push_back may have moved the set, so a
+     reference taken before it would write into freed memory. */
+  VertexBlock & dst = vb[(size_t)currentBlock];
 
-  // copy index buffer
-  bufferSize = sizeof(indices[0]) * indices.size();
-  memcpy(last.idata + last.currentIndex, indices.data(), (size_t)bufferSize);
-  indexOffset = last.currentIndex;
-  last.currentIndex += bufferSize;
+  // copy vertex buffer
+  bufferSize = sizeof(Vertex) * count;
+  memcpy(dst.vdata + dst.currentVertex, vertices, (size_t)bufferSize);
+  vertexOffset = dst.currentVertex;
+  dst.currentVertex += bufferSize;
 
   block = currentBlock;
-  vertexSize = vertices.size();
-  indexSize = indices.size();
 }
 
 
@@ -297,26 +266,60 @@ void VertexManager::flush(VkCommandBuffer commandBuffer) {
 
     vkMapMemory(device, vb[(size_t)i].stagingBufferMemory, 0, vb[(size_t)i].vbufferSize, 0, (void**)&vb[(size_t)i].vdata);
 
-    vkUnmapMemory(device, vb[(size_t)i].istagingBufferMemory);
-
-    copyBuffer(commandBuffer,
-      vb[(size_t)i].istagingBuffer,
-      vb[(size_t)i]._indexBuffer,
-      0, vb[(size_t)i].currentIndex);
-
-    vkCmdPipelineBarrier(
-      commandBuffer,
-      VK_PIPELINE_STAGE_TRANSFER_BIT,      // srcStageMask
-      VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,   // dstStageMask
-      0,
-      1,                                    // memoryBarrierCount
-      &memoryBarrier,                       // pMemoryBarriers
-      0, nullptr,
-      0, nullptr
-    );
-
-    vkMapMemory(device, vb[(size_t)i].istagingBufferMemory, 0, vb[(size_t)i].ibufferSize, 0, (void**)&vb[(size_t)i].idata);
-
   }
 
+}
+
+/* The shared quad indices.  Four vertices per quad, "0,1,2, 2,3,0" repeated:
+   the GLES renderer expands a quad into six vertices and calls glDrawArrays
+   (ygles.c: YglPrintVertex with the same six corners), which costs a third more
+   vertex fetch and makes the CPU write the two shared corners twice.  Here the
+   four corners are written once and every draw indexes the same pattern, so a
+   field writes no index data at all.
+
+   The buffer holds the whole addressable range from the start (16384 quads,
+   192 KB) and is only destroyed with the manager: a grown buffer would have to
+   replace one that a command buffer still being recorded may already have
+   bound, and destroying that invalidates the command buffer. */
+VkBuffer VertexManager::getQuadIndexBuffer(uint32_t & quads) {
+
+  /* A uint16 index reaches 65535, i.e. 16384 quads of four vertices.  Past that
+     the pattern cannot address the geometry; the vertex count this path used to
+     write with lastVertex offsets wrapped at the same point, so the picture was
+     already broken there -- say so instead of wrapping silently. */
+  if (quads > kMaxQuads) {
+    static bool warned = false;
+    if (!warned) {
+      warned = true;
+      LOG_WARN("vulkan: a draw asks for %u quads, past the 16-bit index range (%u);"
+               " the geometry is clipped", (unsigned)quads, (unsigned)kMaxQuads);
+    }
+    quads = kMaxQuads;
+  }
+
+  if (quadIndexBuffer == VK_NULL_HANDLE) {
+    const VkDevice device = vulkan->getDevice();
+    const VkDeviceSize size = (VkDeviceSize)kMaxQuads * 6 * sizeof(uint16_t);
+    vulkan->createBuffer(size,
+      VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+      quadIndexBuffer, quadIndexBufferMemory);
+
+    void * data = nullptr;
+    if (vkMapMemory(device, quadIndexBufferMemory, 0, size, 0, &data) == VK_SUCCESS) {
+      uint16_t * idx = (uint16_t*)data;
+      for (uint32_t q = 0; q < kMaxQuads; q++) {
+        const uint16_t base = (uint16_t)(q * 4);
+        idx[q * 6 + 0] = (uint16_t)(base + 0);
+        idx[q * 6 + 1] = (uint16_t)(base + 1);
+        idx[q * 6 + 2] = (uint16_t)(base + 2);
+        idx[q * 6 + 3] = (uint16_t)(base + 2);
+        idx[q * 6 + 4] = (uint16_t)(base + 3);
+        idx[q * 6 + 5] = (uint16_t)(base + 0);
+      }
+      vkUnmapMemory(device, quadIndexBufferMemory);
+    }
+    LOG_INFO("vulkan: quad index pattern %u quads (%u bytes)", (unsigned)kMaxQuads, (unsigned)size);
+  }
+  return quadIndexBuffer;
 }

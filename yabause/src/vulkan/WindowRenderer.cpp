@@ -34,7 +34,6 @@ static const int WINDOW_VERTEX_CAP = 2048;
 #include "VertexManager.h"
 #include "VdpPipelineFactory.h"
 #include "VdpPipeline.h"
-#include "../yab_probe.h"
 
 #define GLM_FORCE_RADIANS
 //#define GLM_FORCE_DEPTH_ZERO_TO_ONE
@@ -85,7 +84,7 @@ Vdp2Window::Vdp2Window() {
   stagingBufferMemory = VK_NULL_HANDLE;
 }
 
-int Vdp2Window::init(int id, VIDVulkan * vulkan, VkRenderPass offscreenPass) {
+int Vdp2Window::init(int id, VIDVulkan * vulkan) {
 
   this->id = id;
   VkDeviceSize bufferSize = sizeof(Vertex) * WINDOW_VERTEX_CAP;
@@ -95,7 +94,7 @@ int Vdp2Window::init(int id, VIDVulkan * vulkan, VkRenderPass offscreenPass) {
 
 
   pipeline = new VdpPipelineWindow(id, vulkan, vulkan->getTM(), vulkan->getVM());
-  pipeline->setRenderPass(offscreenPass);
+  pipeline->setRenderPass(vulkan->getRenderPass());
   pipeline->createGraphicsPipeline();
 
 
@@ -117,7 +116,7 @@ int Vdp2Window::init(int id, VIDVulkan * vulkan, VkRenderPass offscreenPass) {
   return 0;
 }
 
-int Vdp2Window::flush(VkCommandBuffer commandBuffer) {
+int Vdp2Window::upload(VkCommandBuffer commandBuffer) {
 
   if (vertexcnt <= 0) return 1;
 
@@ -133,20 +132,29 @@ int Vdp2Window::flush(VkCommandBuffer commandBuffer) {
   VkDeviceSize bufferSize = sizeof(Vertex) * WINDOW_VERTEX_CAP;
   vkMapMemory(device, stagingBufferMemory, 0, bufferSize, 0, (void**)&vertex);
 
+  /* The device buffer now holds this geometry; it is drawn every field from
+     here on, and only a change to the window moves it again. */
+  isUpdated = 0;
   return 0;
 
 }
 
-int Vdp2Window::draw(VkCommandBuffer commandBuffer) {
-
-  isUpdated = 0;
+int Vdp2Window::draw(VkCommandBuffer commandBuffer, VkRenderPass pass) {
 
   if (vertexcnt <= 0) return 1;
 
   vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
     pipeline->getPipelineLayout(), 0, 1, &pipeline->_descriptorSet, 0, nullptr);
 
-  vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->getGraphicsPipeline());
+  vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+    pipeline->getGraphicsPipeline(pass));
+
+  /* The reference and the compare mask are dynamic state on every pipeline (the
+     layers set them per layer), so the value the pipeline was created with does
+     not reach the device: write this window's bit here.  The write mask is not
+     dynamic and stays the one the pipeline baked in. */
+  vkCmdSetStencilReference(commandBuffer, VK_STENCIL_FACE_FRONT_AND_BACK, 1u << id);
+  vkCmdSetStencilCompareMask(commandBuffer, VK_STENCIL_FACE_FRONT_AND_BACK, 0xff);
 
   VkBuffer vertexBuffers[] = { vertexBuffer };
   VkDeviceSize offsets[] = { 0 };
@@ -163,7 +171,6 @@ int Vdp2Window::updateSize(int width, int height) {
   WindowUbo ubo = {};
   glm::mat4 m4(1.0f);
   ubo.model = glm::ortho(0.0f, (float)width, 0.0f, (float)height, 10.0f, 0.0f);
-  ubo.windowBit = 1 << id;
   pipeline->setUBO(&ubo, sizeof(ubo));
   pipeline->updateDescriptorSets();
   return 0;
@@ -189,28 +196,15 @@ WindowRenderer::WindowRenderer(int width, int height, VIDVulkan * vulkan)
 }
 
 void WindowRenderer::setUp() {
-  createCommandPool();
-  prepareOffscreen();
-  window[0].init(0, vulkan, offscreenPass.renderPass);
+  window[0].init(0, vulkan);
   window[0].updateSize(vdp2width, vdp2height);
-  window[1].init(1, vulkan, offscreenPass.renderPass);
+  window[1].init(1, vulkan);
   window[1].updateSize(vdp2width, vdp2height);
-
-  VkDevice device = vulkan->getDevice();
 }
 
 WindowRenderer::~WindowRenderer() {
-
-  VkDevice device = vulkan->getDevice();
-  vkDestroySampler(device, offscreenPass.sampler, nullptr);
-  vkDestroyImage(device, offscreenPass.color.image, nullptr);
-  vkFreeMemory(device, offscreenPass.color.mem, nullptr);
-  vkDestroyImageView(device, offscreenPass.color.view, nullptr);
-  vkDestroyImage(device, offscreenPass.depth.image, nullptr);
-  vkFreeMemory(device, offscreenPass.depth.mem, nullptr);
-  vkDestroyImageView(device, offscreenPass.depth.view, nullptr);
-  vkDestroyFramebuffer(device, offscreenPass.frameBuffer, nullptr);
-
+  window[0].free();
+  window[1].free();
 }
 
 void WindowRenderer::changeResolution(int width, int height) {
@@ -220,112 +214,27 @@ void WindowRenderer::changeResolution(int width, int height) {
   this->vdp2width = width;
   this->vdp2height = height;
 
-  VkDevice device = vulkan->getDevice();
 #ifndef __LIBRETRO__
   /* Same as Vdp1Renderer::changeResolution(): the libretro caller has idled the
      device already; the standalone path has not. */
   vkQueueWaitIdle(vulkan->getVulkanQueue());
 #endif
-
-  vkDestroySampler(device, offscreenPass.sampler, nullptr);
-  vkDestroyImage(device, offscreenPass.color.image, nullptr);
-  vkFreeMemory(device, offscreenPass.color.mem, nullptr);
-  vkDestroyImageView(device, offscreenPass.color.view, nullptr);
-  vkDestroyImage(device, offscreenPass.depth.image, nullptr);
-  vkFreeMemory(device, offscreenPass.depth.mem, nullptr);
-  vkDestroyImageView(device, offscreenPass.depth.view, nullptr);
-  vkDestroyFramebuffer(device, offscreenPass.frameBuffer, nullptr);
-  prepareOffscreen();
-
   window[0].updateSize(vdp2width, vdp2height);
   window[1].updateSize(vdp2width, vdp2height);
 
 }
 
-void WindowRenderer::flush(VkCommandBuffer commandbuffer) {
-  if (window[0].isNeedDraw() || window[1].isNeedDraw()) {
-    window[0].flush(commandbuffer);
-    window[1].flush(commandbuffer);
+void WindowRenderer::upload(VkCommandBuffer commandbuffer) {
+  if (window[0].isNeedUpload() || window[1].isNeedUpload()) {
+    window[0].upload(commandbuffer);
+    window[1].upload(commandbuffer);
   }
 }
 
-
-void WindowRenderer::draw(VkCommandBuffer commandBuffer) {
-  /* TEMPORARY probe (nowinpass): drop the window-mask pass, to measure what it
-     costs.  The layers then test against a stale mask. */
-  if (yab_probe_flag("nowinpass")) return;
-  if (window[0].isNeedDraw() || window[1].isNeedDraw()) {
-#ifdef YAB_VK_LOG_PASSES
-    /* TEMPORARY probe: how often the window-mask pass runs.  It is a third
-       render pass in the field, invisible in the segment table because it sits
-       before the setup mark, so its cost would be blamed on the next pass. */
-    {
-      static unsigned n, f;
-      f++;
-      n++;
-      if ((f % 240) == 0) {
-        LOG_INFO("vkr: window mask pass %u of the last 240 fields", n);
-        n = 0;
-      }
-    }
-#endif
-    VkDevice device = vulkan->getDevice();
-
-    std::array<VkClearValue, 2> clear_values{};
-    clear_values[1].depthStencil.depth = 0.0f;
-    clear_values[1].depthStencil.stencil = 0;
-    clear_values[0].color.float32[0] = 0.0f;
-    clear_values[0].color.float32[1] = 0.0f;
-    clear_values[0].color.float32[2] = 0.0f;
-    clear_values[0].color.float32[3] = 0.0f;
-
-    VkRenderPassBeginInfo renderPassBeginInfo = vks::initializers::renderPassBeginInfo();
-    renderPassBeginInfo.renderPass = offscreenPass.renderPass;
-    renderPassBeginInfo.framebuffer = offscreenPass.frameBuffer;
-    renderPassBeginInfo.renderArea.extent.width = offscreenPass.width;
-    renderPassBeginInfo.renderArea.extent.height = offscreenPass.height;
-    renderPassBeginInfo.clearValueCount = clear_values.size();
-    renderPassBeginInfo.pClearValues = clear_values.data();
-    VkCommandBufferBeginInfo cmdBufInfo = vks::initializers::commandBufferBeginInfo();
-
-    vkCmdBeginRenderPass(commandBuffer, &renderPassBeginInfo, VK_SUBPASS_CONTENTS_INLINE);
-
-    VkViewport viewport = vks::initializers::viewport((float)vdp2width, (float)vdp2height, 0.0f, 1.0f);
-    vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
-
-    VkRect2D scissor = vks::initializers::rect2D(vdp2width, vdp2height, 0, 0);
-    vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
-
-    VkDeviceSize offsets[1] = { 0 };
-
-    window[0].draw(commandBuffer);
-    window[1].draw(commandBuffer);
-
-    vkCmdEndRenderPass(commandBuffer);
-
-  }
+void WindowRenderer::drawMask(VkCommandBuffer commandBuffer, VkRenderPass pass) {
+  window[0].draw(commandBuffer, pass);
+  window[1].draw(commandBuffer, pass);
 }
-
-void WindowRenderer::createCommandPool() {
-
-  VkDevice device = vulkan->getDevice();
-
-  VkCommandPoolCreateInfo pool_create_info{};
-  pool_create_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-  pool_create_info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-  pool_create_info.queueFamilyIndex = vulkan->getVulkanGraphicsQueueFamilyIndex();
-  vkCreateCommandPool(device, &pool_create_info, nullptr, &_command_pool);
-
-  command_buffers.resize(vulkan->getFrameBufferCount() * 2);
-
-  VkCommandBufferAllocateInfo	command_buffer_allocate_info{};
-  command_buffer_allocate_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-  command_buffer_allocate_info.commandPool = _command_pool;
-  command_buffer_allocate_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  command_buffer_allocate_info.commandBufferCount = command_buffers.size();
-  vkAllocateCommandBuffers(device, &command_buffer_allocate_info, command_buffers.data());
-}
-
 
 void WindowRenderer::generateWindowInfo(Vdp2 * fixVdp2Regs, int which) {
   bool isWindowUsed = false;
@@ -583,202 +492,5 @@ void WindowRenderer::generateWindowInfo(Vdp2 * fixVdp2Regs, int which) {
     w->size = 0;
     w->vertexcnt = 0;
   }
-
-}
-
-void WindowRenderer::prepareOffscreen() {
-
-  VkDevice device = vulkan->getDevice();
-  VkPhysicalDevice physicalDevice = vulkan->getPhysicalDevice();
-
-  offscreenPass.width = vdp2width;
-  offscreenPass.height = vdp2height;
-
-  // Find a suitable depth format
-  VkFormat fbDepthFormat;
-  VkBool32 validDepthFormat = vks::tools::getSupportedDepthFormat(physicalDevice, &fbDepthFormat);
-  assert(validDepthFormat);
-
-  // Color attachment
-  VkImageCreateInfo image = vks::initializers::imageCreateInfo();
-  image.imageType = VK_IMAGE_TYPE_2D;
-  image.format = FB_COLOR_FORMAT;
-  image.extent.width = offscreenPass.width;
-  image.extent.height = offscreenPass.height;
-  image.extent.depth = 1;
-  image.mipLevels = 1;
-  image.arrayLayers = 1;
-  image.samples = VK_SAMPLE_COUNT_1_BIT;
-  image.tiling = VK_IMAGE_TILING_OPTIMAL;
-  // We will sample directly from the color attachment
-  image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
-
-  VkMemoryAllocateInfo memAlloc = vks::initializers::memoryAllocateInfo();
-  VkMemoryRequirements memReqs;
-
-  VK_CHECK_RESULT(vkCreateImage(device, &image, nullptr, &offscreenPass.color.image));
-  vkGetImageMemoryRequirements(device, offscreenPass.color.image, &memReqs);
-  memAlloc.allocationSize = memReqs.size;
-  //memAlloc.memoryTypeIndex = vulkanDevice->getMemoryType(memReqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-  memAlloc.memoryTypeIndex = vulkan->findMemoryType(memReqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-  VK_CHECK_RESULT(vkAllocateMemory(device, &memAlloc, nullptr, &offscreenPass.color.mem));
-  VK_CHECK_RESULT(vkBindImageMemory(device, offscreenPass.color.image, offscreenPass.color.mem, 0));
-
-  VkImageViewCreateInfo colorImageView = vks::initializers::imageViewCreateInfo();
-  colorImageView.viewType = VK_IMAGE_VIEW_TYPE_2D;
-  colorImageView.format = FB_COLOR_FORMAT;
-  colorImageView.subresourceRange = {};
-  colorImageView.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-  colorImageView.subresourceRange.baseMipLevel = 0;
-  colorImageView.subresourceRange.levelCount = 1;
-  colorImageView.subresourceRange.baseArrayLayer = 0;
-  colorImageView.subresourceRange.layerCount = 1;
-  colorImageView.image = offscreenPass.color.image;
-  VK_CHECK_RESULT(vkCreateImageView(device, &colorImageView, nullptr, &offscreenPass.color.view));
-
-
-  // Create sampler to sample from the attachment in the fragment shader
-  VkSamplerCreateInfo samplerInfo = vks::initializers::samplerCreateInfo();
-  samplerInfo.magFilter = VK_FILTER_NEAREST;
-  samplerInfo.minFilter = VK_FILTER_NEAREST;
-  samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-  samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-  samplerInfo.addressModeV = samplerInfo.addressModeU;
-  samplerInfo.addressModeW = samplerInfo.addressModeU;
-  samplerInfo.mipLodBias = 0.0f;
-  samplerInfo.maxAnisotropy = 1.0f;
-  samplerInfo.minLod = 0.0f;
-  samplerInfo.maxLod = 1.0f;
-  samplerInfo.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
-  VK_CHECK_RESULT(vkCreateSampler(device, &samplerInfo, nullptr, &offscreenPass.sampler));
-
-  // Depth stencil attachment
-  image.format = fbDepthFormat;
-  image.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-
-  VK_CHECK_RESULT(vkCreateImage(device, &image, nullptr, &offscreenPass.depth.image));
-  vkGetImageMemoryRequirements(device, offscreenPass.depth.image, &memReqs);
-  memAlloc.allocationSize = memReqs.size;
-  memAlloc.memoryTypeIndex = vulkan->findMemoryType(memReqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-  VK_CHECK_RESULT(vkAllocateMemory(device, &memAlloc, nullptr, &offscreenPass.depth.mem));
-  VK_CHECK_RESULT(vkBindImageMemory(device, offscreenPass.depth.image, offscreenPass.depth.mem, 0));
-
-  VkImageViewCreateInfo depthStencilView = vks::initializers::imageViewCreateInfo();
-  depthStencilView.viewType = VK_IMAGE_VIEW_TYPE_2D;
-  depthStencilView.format = fbDepthFormat;
-  depthStencilView.flags = 0;
-  depthStencilView.subresourceRange = {};
-  depthStencilView.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
-  depthStencilView.subresourceRange.baseMipLevel = 0;
-  depthStencilView.subresourceRange.levelCount = 1;
-  depthStencilView.subresourceRange.baseArrayLayer = 0;
-  depthStencilView.subresourceRange.layerCount = 1;
-  depthStencilView.image = offscreenPass.depth.image;
-  VK_CHECK_RESULT(vkCreateImageView(device, &depthStencilView, nullptr, &offscreenPass.depth.view));
-
-  // Create a separate render pass for the offscreen rendering as it may differ from the one used for scene rendering
-
-  std::array<VkAttachmentDescription, 2> attchmentDescriptions = {};
-  // Color attachment
-  attchmentDescriptions[0].format = FB_COLOR_FORMAT;
-  attchmentDescriptions[0].samples = VK_SAMPLE_COUNT_1_BIT;
-  attchmentDescriptions[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-  attchmentDescriptions[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-  attchmentDescriptions[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-  attchmentDescriptions[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-  attchmentDescriptions[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-  attchmentDescriptions[0].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-  // Depth attachment
-  attchmentDescriptions[1].format = fbDepthFormat;
-  attchmentDescriptions[1].samples = VK_SAMPLE_COUNT_1_BIT;
-  attchmentDescriptions[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-  attchmentDescriptions[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-  attchmentDescriptions[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-  attchmentDescriptions[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-  attchmentDescriptions[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-  attchmentDescriptions[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-
-  VkAttachmentReference colorReference = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
-  VkAttachmentReference depthReference = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
-
-  VkSubpassDescription subpassDescription = {};
-  subpassDescription.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-  subpassDescription.colorAttachmentCount = 1;
-  subpassDescription.pColorAttachments = &colorReference;
-  subpassDescription.pDepthStencilAttachment = &depthReference;
-
-  // Use subpass dependencies for layout transitions
-  std::array<VkSubpassDependency, 3> dependencies;
-
-  dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-  dependencies[0].dstSubpass = 0;
-  dependencies[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-  dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-  dependencies[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-  dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-  dependencies[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-
-  dependencies[1].srcSubpass = 0;
-  dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-  dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-  dependencies[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-  dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-  dependencies[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-  dependencies[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-
-  dependencies[2].srcSubpass = 0;
-  dependencies[2].dstSubpass = 0;
-  dependencies[2].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-  dependencies[2].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-  dependencies[2].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-  dependencies[2].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-  dependencies[2].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-
-
-
-  // Create the actual renderpass
-  VkRenderPassCreateInfo renderPassInfo = {};
-  renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-  renderPassInfo.attachmentCount = static_cast<uint32_t>(attchmentDescriptions.size());
-  renderPassInfo.pAttachments = attchmentDescriptions.data();
-
-  //renderPassInfo.subpassCount = 0;
-  //renderPassInfo.pSubpasses = VK_NULL_HANDLE; // Optional
-
-
-  renderPassInfo.subpassCount = 1;
-  renderPassInfo.pSubpasses = &subpassDescription;
-  renderPassInfo.dependencyCount = 0;// static_cast<uint32_t>(dependencies.size());
-  renderPassInfo.pDependencies = nullptr; // dependencies.data();
-
-  VK_CHECK_RESULT(vkCreateRenderPass(device, &renderPassInfo, nullptr, &offscreenPass.renderPass));
-
-
-
-  VkImageView attachments[2];
-  attachments[0] = offscreenPass.color.view;
-  attachments[1] = offscreenPass.depth.view;
-
-  VkFramebufferCreateInfo fbufCreateInfo = vks::initializers::framebufferCreateInfo();
-  fbufCreateInfo.renderPass = offscreenPass.renderPass;
-  fbufCreateInfo.attachmentCount = 2;
-  fbufCreateInfo.pAttachments = attachments;
-  fbufCreateInfo.width = offscreenPass.width;
-  fbufCreateInfo.height = offscreenPass.height;
-  fbufCreateInfo.layers = 1;
-  VK_CHECK_RESULT(vkCreateFramebuffer(device, &fbufCreateInfo, nullptr, &offscreenPass.frameBuffer));
-
-
-  //  VkSemaphoreCreateInfo semaphore_create_info{};
-  //  semaphore_create_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-  //  vkCreateSemaphore(device, &semaphore_create_info, nullptr, &offscreenPass.color._render_complete_semaphore);
-
-
-    // Fill a descriptor for later use in a descriptor set
-  offscreenPass.descriptor.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-  offscreenPass.descriptor.imageView = offscreenPass.color.view;
-  offscreenPass.descriptor.sampler = offscreenPass.sampler;
-
-  //vulkan->transitionImageLayout(offscreenPass.color.image, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
 }

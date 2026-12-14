@@ -196,7 +196,18 @@ protected:
   VkPipelineColorBlendStateCreateInfo colorBlendingNone = {};
 
 
+  /* Ring position for the uniform buffers and descriptor sets of the composite
+     and shadow draws.  It used to be reset to 0 at the start of every field, so
+     slot 0's descriptor set was rewritten while the previous fields that bound
+     it were still pending: a descriptor set may only be updated once every
+     command buffer referencing it has finished, and three frames can be in
+     flight (VUID-vkUpdateDescriptorSets-None-03047).  Rolling, it comes back
+     after MAX_RENDER_COUNT draws, which is several fields. */
   int renderCount = 0;
+  int allocRenderSlot() {
+    if (renderCount >= MAX_RENDER_COUNT) renderCount = 0;
+    return renderCount++;
+  }
 
   void updateVdp2Reg(Vdp2 * fixVdp2Regs);
 

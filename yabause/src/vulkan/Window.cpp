@@ -441,7 +441,10 @@ void Window::_InitRenderPass()
 	   wrote is gone at that point and the remaining layers test against
 	   undefined values. */
 	attachments[ 1 ].storeOp					= VK_ATTACHMENT_STORE_OP_STORE;
-	attachments[ 1 ].stencilLoadOp				= VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	/* The VDP2 window masks are rasterised into this plane at the top of the pass
+	   and every layer tests it (see VdpWindowTest), so it is cleared and kept
+	   like the depth. */
+	attachments[ 1 ].stencilLoadOp				= VK_ATTACHMENT_LOAD_OP_CLEAR;
 	attachments[ 1 ].stencilStoreOp				= VK_ATTACHMENT_STORE_OP_STORE;
 	attachments[ 1 ].initialLayout				= VK_IMAGE_LAYOUT_UNDEFINED;
 	attachments[ 1 ].finalLayout				= VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;

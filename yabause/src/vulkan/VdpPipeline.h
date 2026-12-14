@@ -48,6 +48,24 @@ class VertexManager;
 
 #define MAX_UBO_SIZE (256)
 
+/* How a layer tests the field's window mask.
+
+   The GLES renderer sets glStencilFunc per layer, which is dynamic state there.
+   Vulkan bakes a pipeline's compare op in at creation, so a layer that tests the
+   window mask needs its own pipeline; the reference value and the compare mask
+   are dynamic (vkCmdSetStencilReference / vkCmdSetStencilCompareMask) and come
+   from the layer's WCTL bits, so one pipeline per compare op covers every layer.
+
+   VDP2 has two logics for several enabled windows: AND (every enabled window
+   must contain the pixel) keeps exactly one stencil pattern, which EQUAL
+   expresses; OR keeps every pixel of at least one window, i.e. everything but
+   one pattern, which needs NOTEQUAL. */
+enum VdpWindowTest {
+  VDP_WINDOW_TEST_NONE  = 0,  /* no window on this layer: stencil test disabled */
+  VDP_WINDOW_TEST_ALL   = 1,  /* AND: keep (stencil & mask) == flag             */
+  VDP_WINDOW_TEST_ANY   = 2,  /* OR:  keep (stencil & mask) != flag             */
+};
+
 /* The half of a pipeline that depends only on the program id, the polygon mode
    and the render pass -- the compiled VkPipeline and the two layouts.  The
    renderer creates one VdpPipeline object per pipeline *switch* in a field (the
@@ -61,6 +79,15 @@ struct VdpPipelineShared {
   VkPipelineLayout      layout    = VK_NULL_HANDLE;
   VkPipeline            pipeline  = VK_NULL_HANDLE;
   bool                  built     = false;
+  /* Pipelines for the other (render pass, window test) combinations this id is
+     drawn with.  A pipeline is only usable in a pass it is compatible with, and
+     the VDP1 pass runs colour-only (no depth/stencil attachment) on a field
+     without a user clip -- never compatible with the attachments the sprite
+     pipelines are built against.  The window test is the other axis: a compare
+     op is not dynamic state, so a layer that tests the window mask needs a
+     pipeline of its own (see VdpWindowTest).  One variant per combination,
+     built on first use (see getGraphicsPipeline()). */
+  std::map<std::pair<VkRenderPass, int>, VkPipeline> variants;
   /* The factory holds one reference for its map entry, every object that
      borrows the entry holds one more.  The last release destroys the Vulkan
      objects and the entry; that is why a discarded entry can be freed while an
@@ -76,6 +103,11 @@ inline void VdpPipelineSharedRelease(VdpPipelineShared * s) {
   if (--s->refs > 0) return;
   if (s->device != VK_NULL_HANDLE) {
     if (s->pipeline  != VK_NULL_HANDLE) vkDestroyPipeline(s->device, s->pipeline, nullptr);
+    for (std::map<std::pair<VkRenderPass, int>, VkPipeline>::iterator it = s->variants.begin();
+         it != s->variants.end(); ++it) {
+      if (it->second != VK_NULL_HANDLE) vkDestroyPipeline(s->device, it->second, nullptr);
+    }
+    s->variants.clear();
     if (s->layout    != VK_NULL_HANDLE) vkDestroyPipelineLayout(s->device, s->layout, nullptr);
     if (s->setLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(s->device, s->setLayout, nullptr);
   }
@@ -147,12 +179,30 @@ public:
   //GLuint vertexBuffer;
   uint32_t vectexBlock;
   uint32_t vertexOffset;
-  uint32_t vertexSize;
-  uint32_t indexOffset;
-  uint32_t indexSize;
 
+  /* One field's geometry, written a quad at a time.  `vertices` is storage only:
+     its size is the allocated capacity, vertexCount says how much of it the
+     field has filled.  The GLES renderer keeps the same thing in prg->quads
+     with a currentQuad counter (yglshaderes.c, YglPrintVertex) and the draw
+     reads it the same way, so a quad costs one copy and no per-vertex
+     bookkeeping.  Quads need no index data: every draw indexes the one shared
+     pattern in VertexManager. */
   vector<Vertex> vertices;
-  vector<uint16_t> indices;
+  uint32_t vertexCount = 0;
+
+  uint32_t getVertexCount() const { return vertexCount; }
+  uint32_t getQuadCount() const { return vertexCount / 4; }
+  const Vertex * vertexData() const { return vertices.empty() ? nullptr : &vertices[0]; }
+  void clearQuads() { vertexCount = 0; }
+  /* Appends count vertices: one quad, or one four-point patch on the
+     tessellation path (both are four vertices wide, which is why the quad
+     counter covers both). */
+  void addVertices(const Vertex * v, uint32_t count);
+  void addQuad(const Vertex * v) { addVertices(v, 4); }
+
+  /* True for the patch-list pipelines (the GPU_TESSERATION polygon mode): those
+     four vertices are one patch, not a quad, so the draw must not index them. */
+  bool isPatchList() const { return !tessControll.empty(); }
 
   VkBuffer ubo;
   uint32_t uboSize;
@@ -172,6 +222,9 @@ public:
   std::vector<VkDeviceMemory> _uniformRingMemory;
   unsigned _uniformSeq = 0;
   size_t _uniformLast = 0;
+  /* Slots in the ring (and descriptor sets, see _descriptorSets): one draw's
+     worth of uniform each, chosen in setUBO().  Defined in the .cpp. */
+  static const size_t kUniformSlots;
 
 
   struct SamplerSet {
@@ -185,7 +238,6 @@ public:
   static const int bindIdColorRam;
   static const int bindIdFbo;
   static const int bindIdLine;
-  static const int bindIdWindow;
 
   void setSampler(int id, VkImageView img, VkSampler smp) {
     samplers[id].img = img;
@@ -196,14 +248,18 @@ public:
     this->renderPass = renderPass;
   }
 
-  void moveToVertexBuffer(const vector<Vertex> & vertices, const vector<uint16_t> & indices);
+  void moveToVertexBuffer();
 
   int vaid;
   char uClipMode;
   short ux1, uy1, ux2, uy2;
   int blendmode;
   int preblendmode;
-  int bwin0, logwin0, bwin1, logwin1, bwinsp, logwinsp, winmode;
+  int bwin0, logwin0, bwin1, logwin1, winmode;
+  /* Which window test this object's pipeline carries (VdpWindowTest).  Read
+     when the pipeline is built; the draw asks for the variant it needs (see
+     getGraphicsPipeline), so the member only has to be right at build time. */
+  int windowTest = VDP_WINDOW_TEST_NONE;
   GLuint vertexp;
   GLuint texcoordp;
   GLuint mtxModelView;
@@ -243,6 +299,10 @@ public:
   int probeLayer = -1;
 
   void createGraphicsPipeline();
+  /* Builds the pipeline itself for one render pass.  The pipeline layout and the
+     descriptor set layout depend on the bindings only, not on the pass, so a
+     variant reuses the ones the first build made. */
+  VkPipeline buildPipeline(VkRenderPass pass, int windowTest);
   virtual void updateDescriptorSets();
 
   /* The factory's shared entry for this object's id (see VdpPipelineShared).
@@ -257,10 +317,26 @@ public:
 
 
   VkPipelineLayout getPipelineLayout() { return _pipelineLayout; }
-  VkPipeline getGraphicsPipeline() { return _graphicsPipeline; }
+  /* The pipeline to bind inside `pass` with the given window test: the one built
+     at creation when both are what it was built for (or a pass compatible with
+     it, i.e. the renderer's clear variant over the same attachments), otherwise
+     a variant built on first use and cached (see VdpPipelineShared::variants).
+     Binding a pipeline inside a pass it is not compatible with is undefined
+     usage, which is what the sprite pass did on every field without a user clip.
+     VK_NULL_HANDLE means "the pass this object was created for". */
+  VkPipeline getGraphicsPipeline(VkRenderPass pass = VK_NULL_HANDLE,
+                                 int windowTest = VDP_WINDOW_TEST_NONE);
   VkDescriptorSet getDescriptorSete() { return _descriptorSet; }
 
   VkDescriptorSet _descriptorSet;
+  /* One descriptor set per uniform ring slot.  A descriptor set must not be
+     rewritten while a command buffer that bound it is still pending, and the
+     ring alone does not help there: with a single set every draw pointed it at
+     its own slot but the set itself was rewritten each time, so a field in
+     flight read the next field's bindings (VUID-vkUpdateDescriptorSets-None-
+     03047).  setUBO() picks the slot and the set together; the draw sites keep
+     using _descriptorSet, which is the set belonging to the last setUBO(). */
+  std::vector<VkDescriptorSet> _descriptorSets;
 
   std::string get_shader_header();
   VkShaderModule compileShader(const string & code, int type);
@@ -302,6 +378,11 @@ protected:
   VkPipelineLayout _pipelineLayout;
   VkPipeline _graphicsPipeline;
 
+  /* This object's own pipeline variants, one per (render pass, window test):
+     used when it has no shared entry to cache them in (the back and window
+     pipelines, and every object of the standalone renderer). */
+  std::map<std::pair<VkRenderPass, int>, VkPipeline> _ownVariants;
+
   /* Where the three handles above come from: the factory's entry when borrowed,
      NULL when this object built (and then owned) them itself. */
   VdpPipelineShared * shared = NULL;
@@ -315,7 +396,6 @@ protected:
   void initDescriptorSets(const vector<int> & bindid);
 
 
-  vector<VkDynamicState> dynamicStates;
   vector<int> bindid;
 
   bool needBarrier = false;
@@ -407,6 +487,9 @@ public:
 };
 
 
+/* Writes one window's mask into the field's stencil plane: colour writes off,
+   depth untouched, stencil replaced with this window's bit.  Two of them, one
+   per VDP2 window (see WindowRenderer). */
 class VdpPipelineWindow : public VdpPipeline {
   int id;
 public:
@@ -594,4 +677,3 @@ public:
   VDP1UserClip(VIDVulkan * vulkan, TextureManager * tm, VertexManager * vm);
   virtual  void createDpethStencil(VkPipelineDepthStencilStateCreateInfo & depthStencil);
 };
-

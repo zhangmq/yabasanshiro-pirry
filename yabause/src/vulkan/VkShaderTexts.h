@@ -46,7 +46,6 @@ namespace VkShaderTexts {
 /* Shared fragments of the VDP2 pipelines: the uniform block every one of them
    declares, and the window test they all call. */
 const std::string & vdp2Uniform();
-const std::string & fragFuncCheckWindow();
 
 /* The generic program (PG_NORMAL) and the fallback the factory hands out for an
    id with no dedicated class. */
