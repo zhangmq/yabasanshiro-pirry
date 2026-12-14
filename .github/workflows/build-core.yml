@@ -71,3 +71,178 @@ jobs:
           name: yabasanshiro_libretro-aarch64
           path: dist/yabasanshiro_libretro-aarch64/
           if-no-files-found: error
+
+  # The H700 is the reference device for the Vulkan backend: it was brought up
+  # and measured on an H700 running muOS with the malisx2 Vulkan driver.
+  aarch64-vulkan:
+    name: libretro core (aarch64, Vulkan)
+    runs-on: ubuntu-22.04
+    env:
+      H700_DEPS: ${{ github.workspace }}/deps-aarch64-vulkan
+      YAB_DEPS_CACHE: ${{ github.workspace }}/deps
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the cross toolchain plus the GL and Vulkan headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            libshaderc-dev \
+            libgles2-mesa-dev libegl-dev \
+            libvulkan-dev libglm-dev
+
+      - name: Prepare H700_DEPS (headers + GL stubs)
+        run: |
+          set -eu
+          mkdir -p "$H700_DEPS/include" "$H700_DEPS/lib"
+          # vulkan.hpp and glm are header-only build inputs; the target
+          # compiler reads them from this directory (the cross sysroot has no
+          # copies) and the Vulkan loader is resolved through the front end.
+          for h in GLES2 GLES3 EGL KHR vulkan glm; do
+            if [ -d "/usr/include/$h" ]; then cp -r "/usr/include/$h" "$H700_DEPS/include/"; fi
+          done
+          printf 'void yab_stub(void) {}\n' > "$RUNNER_TEMP/stub.c"
+          aarch64-linux-gnu-gcc -shared -fPIC -Wl,-soname,libEGL.so.1 \
+            -o "$H700_DEPS/lib/libEGL.so.1" "$RUNNER_TEMP/stub.c"
+          aarch64-linux-gnu-gcc -shared -fPIC -Wl,-soname,libmali.so.0 \
+            -o "$H700_DEPS/lib/libmali.so.0" "$RUNNER_TEMP/stub.c"
+
+      - name: Build
+        run: |
+          ./build-libretro.sh --build build-aarch64-vulkan \
+            --toolchain yabause/src/libretro/toolchains/aarch64-linux.cmake \
+            -DYAB_LIBRETRO_VULKAN=ON \
+            -DYAB_VK_HPP="$H700_DEPS/include" \
+            -DYAB_VK_GLM="$H700_DEPS/include"
+
+      - name: Report what was built
+        run: |
+          file build-aarch64-vulkan/yabasanshiro_libretro.so
+          readelf -d build-aarch64-vulkan/yabasanshiro_libretro.so | grep -E 'NEEDED|RUNPATH'
+          md5sum build-aarch64-vulkan/yabasanshiro_libretro.so
+
+      - name: Stage the artifact
+        run: |
+          set -eu
+          DIST="dist/yabasanshiro_libretro-aarch64-vulkan"
+          mkdir -p "$DIST"
+          cp build-aarch64-vulkan/yabasanshiro_libretro.so "$DIST/"
+          {
+            echo "yabasanshiro_libretro.so - aarch64 libretro core with the Vulkan backend."
+            echo
+            echo "This is the Vulkan-enabled build: the core asks for a Vulkan context"
+            echo "when the front end prefers Vulkan and otherwise keeps the GLES3 path,"
+            echo "so the same file also runs on a GL front end."
+            echo
+            echo "Tested on the H700 under muOS with the malisx2 Vulkan driver."
+            echo
+            echo "The .so keeps its canonical name: RetroArch derives the core id from it."
+          } > "$DIST/README.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yabasanshiro_libretro-aarch64-vulkan
+          path: dist/yabasanshiro_libretro-aarch64-vulkan/
+          if-no-files-found: error
+
+  x86_64:
+    name: libretro core (x86_64, GL + Vulkan)
+    runs-on: ubuntu-22.04
+    env:
+      YAB_DEPS_CACHE: ${{ github.workspace }}/deps
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc g++ cmake make pkg-config \
+            libshaderc-dev libvulkan-dev libglm-dev \
+            libgles2-mesa-dev libegl-dev
+
+      - name: Build
+        # Desktop GL (the host front end's GL driver) and Vulkan in one core:
+        # the backend is the front end's choice through GET_PREFERRED_HW_RENDER.
+        run: |
+          ./build-libretro.sh --build build-x86_64 \
+            -DYAB_GL_DESKTOP=ON -DYAB_LIBRETRO_VULKAN=ON
+
+      - name: Report what was built
+        run: |
+          file build-x86_64/yabasanshiro_libretro.so
+          readelf -d build-x86_64/yabasanshiro_libretro.so | grep -E 'NEEDED|RUNPATH'
+          md5sum build-x86_64/yabasanshiro_libretro.so
+
+      - name: Stage the artifact
+        run: |
+          set -eu
+          DIST="dist/yabasanshiro_libretro-x86_64"
+          mkdir -p "$DIST"
+          cp build-x86_64/yabasanshiro_libretro.so "$DIST/"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yabasanshiro_libretro-x86_64
+          path: dist/yabasanshiro_libretro-x86_64/
+          if-no-files-found: error
+
+  android:
+    name: libretro core (Android arm64-v8a, GL + Vulkan)
+    runs-on: ubuntu-22.04
+    env:
+      YAB_DEPS_CACHE: ${{ github.workspace }}/deps
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc g++ cmake make pkg-config unzip \
+            libshaderc-dev libglm-dev libvulkan-dev
+
+      - name: Install the Android NDK
+        run: |
+          set -eu
+          curl -fsSL -o "$RUNNER_TEMP/ndk.zip" \
+            https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+          unzip -q "$RUNNER_TEMP/ndk.zip" -d "$RUNNER_TEMP"
+          echo "ANDROID_NDK_HOME=$RUNNER_TEMP/android-ndk-r27c" >> "$GITHUB_ENV"
+
+      - name: Stage the header-only Vulkan inputs
+        # The target compiles Vulkan and glm from headers: the NDK carries the
+        # C Vulkan headers but not vulkan.hpp or glm, so hand the build a
+        # directory that holds only those.
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/vk-headers"
+          cp -r /usr/include/glm "$RUNNER_TEMP/vk-headers/"
+
+      - name: Build
+        run: |
+          ./build-libretro.sh --build build-android \
+            --toolchain yabause/src/libretro/toolchains/aarch64-android.cmake \
+            -DYAB_LIBRETRO_VULKAN=ON \
+            -DYAB_VK_HPP="$PWD/yabause/src/vulkan/include" \
+            -DYAB_VK_GLM="$RUNNER_TEMP/vk-headers"
+
+      - name: Report what was built
+        run: |
+          file build-android/yabasanshiro_libretro.so
+          readelf -d build-android/yabasanshiro_libretro.so | grep -E 'NEEDED|RUNPATH'
+          md5sum build-android/yabasanshiro_libretro.so
+
+      - name: Stage the artifact
+        run: |
+          set -eu
+          DIST="dist/yabasanshiro_libretro-android-arm64"
+          mkdir -p "$DIST"
+          cp build-android/yabasanshiro_libretro.so "$DIST/"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yabasanshiro_libretro-android-arm64
+          path: dist/yabasanshiro_libretro-android-arm64/
+          if-no-files-found: error
