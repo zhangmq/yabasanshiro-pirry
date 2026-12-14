@@ -124,6 +124,10 @@ public:
     { static int force = -1;
       if (force < 0) { const char *e = getenv("YAB_VK_FORCE_STAGING"); force = (e != NULL && e[0] == '1'); }
       if (force) return false; }
+#ifdef YAB_VK_FORCE_STAGING_BUILD
+    /* Build-time form of the probe: an Android app cannot set the variable. */
+    return false;
+#endif
     if (_unified >= 0) return _unified == 1;
     _unified = 0;
     const VkPhysicalDevice pd = getPhysicalDevice();

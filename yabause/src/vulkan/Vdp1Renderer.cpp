@@ -56,6 +56,18 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #define IS_HALF_LUMINANCE(a)   ((a&0x03)==0x02)
 #define IS_REPLACE_OR_HALF_TRANSPARENT(a) ((a&0x03)==0x03)
 
+/* TEMPORARY probe: the quad area the sprite pass asks for, per field.  It
+   decides whether a backend that reports more fill time is drawing more pixels
+   or drawing the same pixels more slowly. */
+static double g_vdp1area_q, g_vdp1area_px, g_vdp1area_fields;
+static int g_vdp1area_on = -1;
+
+/* The sprite pass for fields without a user clip: colour only, no depth/stencil.
+   The system clip is a rectangle, so a scissor does the job and the field does
+   not pay for a stencil plane it never reads. */
+static VkRenderPass g_nods_pass = VK_NULL_HANDLE;
+static VkFramebuffer g_nods_fb[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+
 #define FB_COLOR_FORMAT VK_FORMAT_R8G8B8A8_UNORM
 
 /* Optional dump of the VDP1 quads that go through genPolygon(), enabled with
@@ -437,20 +449,21 @@ void Vdp1Renderer::prepareOffscreen() {
        CPU-written frame buffer path needs: blitCpuWrittenFramebuffer() copies
        this field's image into the slot before the pass starts.  Every other
        field uses renderPassClear below, so the two passes have to agree on the
-       layout this pass starts and ends in: the previous instance leaves the
-       image in finalLayout=SHADER_READ_ONLY_OPTIMAL, and that is also where the
-       blit returns it.  Declaring UNDEFINED (the old code) said "contents are
-       undefined", which is a validation error together with LOAD and, on a
-       tiled driver, an invitation to discard the previous field.  The images
-       are put into that layout once, right after they are created. */
+       layout this pass starts and ends in: the draw() function brings the slot
+       in from SHADER_READ_ONLY_OPTIMAL (where the sampling side -- the VDP2
+       pass, the CPU blit and the readback -- leaves it) and returns it there
+       after the pass.  The attachment itself must be in
+       COLOR_ATTACHMENT_OPTIMAL while it is rendered to: a colour attachment
+       declared in a sampled layout is undefined usage, and a tiled driver then
+       loses its compressed/fast-clear render path. */
     attchmentDescriptions[0].format = FB_COLOR_FORMAT;
     attchmentDescriptions[0].samples = VK_SAMPLE_COUNT_1_BIT;
     attchmentDescriptions[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     attchmentDescriptions[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     attchmentDescriptions[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     attchmentDescriptions[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    attchmentDescriptions[0].initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    attchmentDescriptions[0].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    attchmentDescriptions[0].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    attchmentDescriptions[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     // Depth attachment
     /* The stencil buffer holds VDP1's clip mask: 0 outside the system clip, 1
        inside it and 2 inside the user clip.  The two clip quads only rewrite
@@ -464,11 +477,17 @@ void Vdp1Renderer::prepareOffscreen() {
     attchmentDescriptions[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     attchmentDescriptions[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     attchmentDescriptions[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    attchmentDescriptions[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+    /* The mask never leaves the pass: it is cleared at the start and only
+       tested by the sprites that follow within the same field, so storing the
+       stencil plane back to memory is pure bandwidth. */
+    attchmentDescriptions[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     attchmentDescriptions[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     attchmentDescriptions[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
-    VkAttachmentReference colorReference = { 0, VK_IMAGE_LAYOUT_GENERAL/*VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL*/ };
+    /* COLOR_ATTACHMENT_OPTIMAL while the subpass runs.  GENERAL here is the
+       legacy of the port's first port: it keeps the driver on its general
+       (uncompressed) image path for every fragment written. */
+    VkAttachmentReference colorReference = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
     VkAttachmentReference depthReference = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
 
     VkSubpassDescription subpassDescription = {};
@@ -573,6 +592,59 @@ void Vdp1Renderer::prepareOffscreen() {
   attachments[0] = offscreenPass.color[1].view;
   attachments[1] = offscreenPass.depth.view;
   VK_CHECK_RESULT(vkCreateFramebuffer(device, &fbufCreateInfo, nullptr, &offscreenPass.frameBufferClear[1]));
+
+  {
+    std::array<VkAttachmentDescription, 1> one = {};
+    one[0].format = FB_COLOR_FORMAT;
+    one[0].samples = VK_SAMPLE_COUNT_1_BIT;
+    one[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    one[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    one[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    one[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    one[0].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    one[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkAttachmentReference colorRef = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription sub = {};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &colorRef;
+    VkRenderPassCreateInfo info = {};
+    info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    info.attachmentCount = 1;
+    info.pAttachments = one.data();
+    info.subpassCount = 1;
+    info.pSubpasses = &sub;
+    VkSubpassDependency dep[2] = {};
+    dep[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    dep[0].dstSubpass = 0;
+    dep[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dep[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    dep[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dep[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+    dep[1].srcSubpass = 0;
+    dep[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    dep[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dep[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dep[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    dep[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+    info.dependencyCount = 2;
+    info.pDependencies = dep;
+    VK_CHECK_RESULT(vkCreateRenderPass(device, &info, nullptr, &g_nods_pass));
+    for (int i = 0; i < 2; i++) {
+      VkImageView view = offscreenPass.color[i].view;
+      VkFramebufferCreateInfo fi = vks::initializers::framebufferCreateInfo();
+      fi.renderPass = g_nods_pass;
+      fi.attachmentCount = 1;
+      fi.pAttachments = &view;
+      fi.width = offscreenPass.width;
+      fi.height = offscreenPass.height;
+      fi.layers = 1;
+      VK_CHECK_RESULT(vkCreateFramebuffer(device, &fi, nullptr, &g_nods_fb[i]));
+    }
+    LOG_INFO("vkr: VDP1 pass without depth/stencil created (scissor clipping)");
+  }
 
   VkSemaphoreCreateInfo semaphore_create_info{};
   semaphore_create_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
@@ -696,6 +768,8 @@ void vdp1ProbeTick() {
 } /* namespace */
 
 void Vdp1Renderer::drawStart(void) {
+
+  fieldNeedsStencil = false;
 
   int i;
   int maxpri;
@@ -920,6 +994,7 @@ void Vdp1Renderer::erase() {
   vkBeginCommandBuffer(cb, &cmdBufInfo);
   vkCmdBeginRenderPass(cb, &renderPassBeginInfo, VK_SUBPASS_CONTENTS_INLINE);
 
+
   VkViewport viewport = vks::initializers::viewport((float)offscreenPass.width, (float)offscreenPass.height, 0.0f, 1.0f);
   vkCmdSetViewport(cb, 0, 1, &viewport);
 
@@ -977,6 +1052,17 @@ void Vdp1Renderer::drawEnd(void) {
     vdp1_probe.pipelines[(int)currentPipeLine->prgid]++;
   }
   vdp1ProbeTick();
+
+  /* TEMPORARY probe: quad pixels the sprite pass asked for this field. */
+  if (g_vdp1area_on > 0) {
+    g_vdp1area_fields += 1.0;
+    if (((int)g_vdp1area_fields % 240) == 0) {
+      LOG_INFO("vdp1area: fields=%.0f quads=%.1f px=%.0f",
+               g_vdp1area_fields, g_vdp1area_q / 240.0, g_vdp1area_px / 240.0);
+      g_vdp1area_q = 0.0;
+      g_vdp1area_px = 0.0;
+    }
+  }
 
   VkDevice device = vulkan->getDevice();
 
@@ -1046,10 +1132,19 @@ void Vdp1Renderer::drawEnd(void) {
     vdp1_nodraw = (e != NULL && e[0] == '1');
   }
   const bool keepColor = (cpuBlitTarget == drawframe) || vdp1_load;
-  renderPassBeginInfo.renderPass =
-    keepColor ? offscreenPass.renderPass : offscreenPass.renderPassClear;
-  renderPassBeginInfo.framebuffer =
-    keepColor ? offscreenPass.frameBuffer[drawframe] : offscreenPass.frameBufferClear[drawframe];
+  /* A user clip is the only thing the stencil is needed for; without one the
+     sprite pass runs colour-only and the system clip is a scissor rectangle. */
+  const bool useStencil = fieldNeedsStencil || keepColor;
+  if (useStencil) {
+    renderPassBeginInfo.renderPass =
+      keepColor ? offscreenPass.renderPass : offscreenPass.renderPassClear;
+    renderPassBeginInfo.framebuffer =
+      keepColor ? offscreenPass.frameBuffer[drawframe] : offscreenPass.frameBufferClear[drawframe];
+  } else {
+    renderPassBeginInfo.renderPass = g_nods_pass;
+    renderPassBeginInfo.framebuffer = g_nods_fb[drawframe];
+    renderPassBeginInfo.clearValueCount = 1;
+  }
   renderPassBeginInfo.renderArea.extent.width = offscreenPass.width;
   renderPassBeginInfo.renderArea.extent.height = offscreenPass.height;
   renderPassBeginInfo.clearValueCount = 2;
@@ -1072,7 +1167,47 @@ void Vdp1Renderer::drawEnd(void) {
 
   //tm->updateTextureImage();
 
+  /* The slot rests in SHADER_READ_ONLY_OPTIMAL (that is where the VDP2 pass
+     samples it, where the CPU blit leaves it and what the readback expects);
+     the pass renders in COLOR_ATTACHMENT_OPTIMAL.  Both transitions are in this
+     command buffer, so the ordering is the submission's. */
+  vks::tools::insertImageMemoryBarrier(
+    cb,
+    offscreenPass.color[drawframe].image,
+    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+    VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+    VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
+
   vkCmdBeginRenderPass(cb, &renderPassBeginInfo, VK_SUBPASS_CONTENTS_INLINE);
+
+  /* Without a stencil, the system clip (0,0)-(systemclipX2, systemclipY2) is the
+     scissor; sprite coordinates reach the framebuffer through the ortho
+     projection over vdp2width/vdp2height, so they scale by width/vdp2width. */
+  /* Always: a field that does have a user clip still runs its no-clip sprites
+     with the stencil test off, and the system clip is the scissor for them. */
+  {
+    const float ow = (vulkan->vdp2width > 0) ? (float)vulkan->vdp2width : (float)offscreenPass.width;
+    const float oh = (vulkan->vdp2height > 0) ? (float)vulkan->vdp2height : (float)offscreenPass.height;
+    const float sx = (float)offscreenPass.width / ow;
+    const float sy = (float)offscreenPass.height / oh;
+    int x0 = (int)((float)Vdp1Regs->systemclipX1 * vdp1wratio * sx);
+    int y0 = (int)((float)Vdp1Regs->systemclipY1 * vdp1hratio * sy);
+    int x1 = (int)((float)(Vdp1Regs->systemclipX2 + 1) * vdp1wratio * sx);
+    int y1 = (int)((float)(Vdp1Regs->systemclipY2 + 1) * vdp1hratio * sy);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int)offscreenPass.width) x1 = (int)offscreenPass.width;
+    if (y1 > (int)offscreenPass.height) y1 = (int)offscreenPass.height;
+    if (x1 <= x0 || y1 <= y0) { x0 = 0; y0 = 0; x1 = (int)offscreenPass.width; y1 = (int)offscreenPass.height; }
+    VkRect2D sysclip;
+    sysclip.offset.x = x0; sysclip.offset.y = y0;
+    sysclip.extent.width = (uint32_t)(x1 - x0); sysclip.extent.height = (uint32_t)(y1 - y0);
+    vkCmdSetScissor(cb, 0, 1, &sysclip);
+  }
 
   VkViewport viewport = vks::initializers::viewport((float)offscreenPass.width, (float)offscreenPass.height, 0.0f, 1.0f);
   vkCmdSetViewport(cb, 0, 1, &viewport);
@@ -1088,24 +1223,37 @@ void Vdp1Renderer::drawEnd(void) {
   //vkCmdBindPipeline(drawCmdBuffers[i], VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.shadedOffscreen);
 
   if (vdp1_nodraw) piplelines.clear();
-  /* TEMPORARY probe (YAB_VDP1PROBE=1): draws and vertices the sprite pass issues
-     per field, to compare the geometry volume with the GL path's. */
+  /* TEMPORARY probe: draws and vertices the sprite pass issues per field, to
+     compare the geometry volume with the GL path's.  One line every 240 fields.
+     Counts what the loop below really binds and draws: a pipeline is bound and
+     one vkCmdDraw is issued per non-empty pipeline. */
   {
     static int vdp1_probe = -1;
-    static double acc_draws, acc_verts, acc_n;
-    if (vdp1_probe < 0) { const char *e = getenv("YAB_VDP1PROBE"); vdp1_probe = (e != NULL && e[0] == '1'); }
+    static double acc_draws, acc_verts, acc_pipes, acc_n;
+    if (vdp1_probe < 0) {
+      const char *e = getenv("YAB_VDP1PROBE");
+      vdp1_probe = (e != NULL) ? (e[0] == '1') : (YAB_PROBE_DEFAULT_ON != 0);
+    }
     if (vdp1_probe) {
       double d = 0, v = 0;
       for (uint32_t i = 0; i < piplelines.size(); i++)
         if (piplelines[i]->vertexSize > 0) { d += 1.0; v += (double)piplelines[i]->vertexSize; }
-      acc_draws += d; acc_verts += v; acc_n += 1.0;
-      if (((int)acc_n % 60) == 0) {
-        fprintf(stderr, "vdp1probe: fields=%.0f draws=%.1f verts=%.0f\n", acc_n, acc_draws / acc_n, acc_verts / acc_n);
-        acc_draws = acc_verts = acc_n = 0.0;
+      acc_draws += d; acc_verts += v; acc_pipes += (double)piplelines.size(); acc_n += 1.0;
+      if (((int)acc_n % 240) == 0) {
+        LOG_INFO("vdp1probe: fields=%.0f draws=%.2f pipes=%.2f verts=%.0f",
+                 acc_n, acc_draws / acc_n, acc_pipes / acc_n, acc_verts / acc_n);
+        acc_draws = acc_verts = acc_pipes = acc_n = 0.0;
       }
     }
   }
   for (uint32_t i = 0; i < piplelines.size(); i++) {
+
+    if (!useStencil && (piplelines[i]->prgid == PG_VDP1_SYSTEM_CLIP ||
+                        piplelines[i]->prgid == PG_VDP1_USER_CLIP)) {
+      /* The clip quads only write the stencil mask; with a colour-only pass the
+         system clip is the scissor and a user clip cannot be active here. */
+      continue;
+    }
 
     if (piplelines[i]->vertexSize > 0) {
 
@@ -1123,8 +1271,8 @@ void Vdp1Renderer::drawEnd(void) {
         */
 
         VkImageMemoryBarrier imageMemoryBarrier = vks::initializers::imageMemoryBarrier();
-        imageMemoryBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        imageMemoryBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        imageMemoryBarrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        imageMemoryBarrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         imageMemoryBarrier.image = offscreenPass.color[drawframe].image;
         imageMemoryBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         imageMemoryBarrier.subresourceRange.baseMipLevel = 0;
@@ -1148,6 +1296,17 @@ void Vdp1Renderer::drawEnd(void) {
       VkDeviceSize offsets[] = { piplelines[i]->vertexOffset };
 
       vkCmdBindVertexBuffers(cb, 0, 1, vertexBuffers, offsets);
+
+#ifdef YAB_VDP1_TINYSCISSOR
+      /* TEMPORARY probe (build with -DYAB_VDP1_TINYSCISSOR=1): keep every bind,
+         pipeline switch and draw, but clip the fill to one pixel.  The difference
+         against the normal build is the sprite pass's fill cost; what is left is
+         the per-draw state-change cost.  The picture is garbage, timing is not. */
+      {
+        VkRect2D tiny = vks::initializers::rect2D(1, 1, 0, 0);
+        vkCmdSetScissor(cb, 0, 1, &tiny);
+      }
+#endif
 
       /* Vertices are emitted in triangle order, so no index buffer is needed
          (the GLES path draws the same way). */
@@ -1208,6 +1367,17 @@ void Vdp1Renderer::drawEnd(void) {
   }
 
   vkCmdEndRenderPass(cb);
+
+  vks::tools::insertImageMemoryBarrier(
+    cb,
+    offscreenPass.color[drawframe].image,
+    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+    VK_ACCESS_MEMORY_READ_BIT,
+    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
 
   VkGpuProf::vdp1End(cb);
 
@@ -3893,6 +4063,15 @@ u32 Vdp1Renderer::readPolygonColor(vdp1cmd_struct *cmd)
 }
 
 int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * colors, TextureCache * c, int cash_flg) {
+  if (g_vdp1area_on < 0) {
+    const char *e = getenv("YAB_VDP1AREA");
+    g_vdp1area_on = (e != NULL) ? (e[0] == '1') : (YAB_PROBE_DEFAULT_ON != 0);
+  }
+  if (g_vdp1area_on) {
+    g_vdp1area_q += 1.0;
+    g_vdp1area_px += (double)input->w * (double)input->h;
+  }
+  if (input->uclipmode != 0) fieldNeedsStencil = true;
   unsigned int x = 0, y = 0;
   VdpPipeline *program;
   float * vtxa;

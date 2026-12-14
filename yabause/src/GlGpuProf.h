@@ -18,6 +18,10 @@
 #include "libretro/ygl_glproc.h"
 #include "libretro/log.h"
 
+/* The emulated field counter, so a window can be paired with the same window of
+   another run (Vulkan vs GLES, one save state, same content). */
+extern unsigned Vdp2FieldSeq(void);
+
 /* Builds for a front end that cannot pass environment variables (an Android
    app) turn the probe on by default with -DYAB_PROBE_DEFAULT_ON=1. */
 #ifndef YAB_PROBE_DEFAULT_ON
@@ -107,8 +111,8 @@ static void glgpu_field_end(void)
   glgpu_frames++;
   if (glgpu_frames >= 240) {
     const double n = (double)glgpu_frames;
-    LOG_INFO("glgpu: fields=%u vdp1=%.1fus vdp2=%.1fus phase=%.1fus total=%.1fus",
-             glgpu_frames, glgpu_acc[0] / n, glgpu_acc[1] / n, glgpu_acc[2] / n,
+    LOG_INFO("glgpu: fields=%u f=%u vdp1=%.1fus vdp2=%.1fus phase=%.1fus total=%.1fus",
+             glgpu_frames, Vdp2FieldSeq(), glgpu_acc[0] / n, glgpu_acc[1] / n, glgpu_acc[2] / n,
              (glgpu_acc[0] + glgpu_acc[2]) / n);
     glgpu_acc[0] = glgpu_acc[1] = glgpu_acc[2] = glgpu_acc[3] = 0.0;
     glgpu_frames = 0;

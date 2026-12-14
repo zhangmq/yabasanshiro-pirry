@@ -196,6 +196,11 @@ protected:
      drawEnd() skips the per-field clear when it is the slot being drawn. */
   int cpuBlitTarget = -1;
 
+  /* Set when a sprite of this field carries a user clip (CMDPMOD bits 9-10).
+     Only then does the field need the stencil attachment: without a user clip
+     the system clip is one rectangle and the pass runs with a scissor instead. */
+  bool fieldNeedsStencil = false;
+
   void createCommandPool();
   VkCommandPool _command_pool = VK_NULL_HANDLE;
   std::vector<VkCommandBuffer> _command_buffers;

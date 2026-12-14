@@ -1144,7 +1144,11 @@ void Vdp1GroundShading::createDpethStencil(VkPipelineDepthStencilStateCreateInfo
   depthStencil.depthBoundsTestEnable = VK_FALSE;
   depthStencil.minDepthBounds = 0.0f; // Optional
   depthStencil.maxDepthBounds = 1.0f; // Optional
-  depthStencil.stencilTestEnable = VK_TRUE;
+  /* Stencil carries the user clip mask, and only a sprite that has a user clip
+     reads it.  A field without one runs its pass colour-only (no stencil
+     attachment, system clip as a scissor), so those pipelines must not declare
+     a stencil test the pass cannot satisfy. */
+  depthStencil.stencilTestEnable = (clipmode != 0) ? VK_TRUE : VK_FALSE;
 
   switch (clipmode) {
   case 0: // nodrmal

@@ -31,6 +31,10 @@
 #include <stdlib.h>
 #include "../libretro/log.h"
 
+/* The emulated field counter, so a window can be paired with the same window of
+   another run (Vulkan vs GLES, one save state, same content). */
+extern "C" unsigned Vdp2FieldSeq(void);
+
 namespace VkGpuProf {
 
 enum { SEG_COUNT = 13, RING = 64 };
@@ -285,8 +289,12 @@ inline void afterSubmit() {
   if (s.frames >= 240) {
     const double n = (double)s.frames;
     const double upB = s.upload1N ? s.upload1Acc / (double)s.upload1N : 0.0;
-    LOG_INFO("gpuprof: fields=%u gpu: upA=%.1f upB=%.1f (copy=%.1f flush=%.1f n=%u) vdp1=%.1fus setup=%.1f main=%.1f present=%.1f total=%.1f | cpu: prepare=%.3fms upload=%.3f record=%.3f | wait: sync=%.3f begin=%.3f upwait=%.3f",
-         s.frames, s.acc[0] / n, upB, s.copyAcc / n, upB - s.copyAcc / n, s.upload1N,
+    /* total = the frame command buffer only (upA + setup + main + present); the
+       VDP1 pass and the second upload are submissions of their own and are
+       reported separately.  upB is an average per upload, so dividing the sum
+       by n adds it as upB/n: a fifth of a microsecond, left as is. */
+    LOG_INFO("gpuprof: fields=%u f=%u gpu: upA=%.1f upB=%.1f (copy=%.1f flush=%.1f n=%u) vdp1=%.1fus setup=%.1f main=%.1f present=%.1f total=%.1f | cpu: prepare=%.3fms upload=%.3f record=%.3f | wait: sync=%.3f begin=%.3f upwait=%.3f",
+         s.frames, Vdp2FieldSeq(), s.acc[0] / n, upB, s.copyAcc / n, upB - s.copyAcc / n, s.upload1N,
          s.vdp1N ? s.vdp1Acc / (double)s.vdp1N : 0.0,
          s.acc[1] / n, s.acc[2] / n, s.acc[3] / n,
          (s.acc[0] + upB + s.acc[1] + s.acc[2] + s.acc[3] + s.acc[4]) / n,

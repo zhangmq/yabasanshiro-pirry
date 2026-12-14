@@ -27,6 +27,31 @@
 extern u16 Vdp2TvmdForRender(void);   /* vdp2.cpp */
 #include "debug.h"
 #include "frameprofile.h"
+#ifdef __LIBRETRO__
+#include "libretro/log.h"
+#ifndef YAB_PROBE_DEFAULT_ON
+#define YAB_PROBE_DEFAULT_ON 0
+#endif
+#endif
+
+/* TEMPORARY probe: the quad area the VDP1 sprite pass asks for, per field (the
+   counterpart of the Vulkan probe in Vdp1Renderer.cpp). */
+#ifdef __LIBRETRO__
+static double g_vdp1area_q, g_vdp1area_px, g_vdp1area_fields;
+static int g_vdp1area_on = -1;
+static void ygl_vdp1area_add(int w, int h) {
+  if (g_vdp1area_on < 0) {
+    const char *e = getenv("YAB_VDP1AREA");
+    g_vdp1area_on = (e != NULL) ? (e[0] == '1') : (YAB_PROBE_DEFAULT_ON != 0);
+  }
+  if (g_vdp1area_on) {
+    g_vdp1area_q += 1.0;
+    g_vdp1area_px += (double)w * (double)h;
+  }
+}
+#else
+#define ygl_vdp1area_add(w, h) ((void)0)
+#endif
 /* The render thread reads the line registers through this pointer: live or from the snapshot (see vdp2.cpp). */
 extern Vdp2 * Vdp2LinesRender;
 
@@ -2157,6 +2182,7 @@ void YglCacheTriangleGrowShading(YglSprite *input, float *colors, YglCache *cach
 
 int YglTriangleGrowShading_in(YglSprite *input, YglTexture *output, float *colors, YglCache *c, int cash_flg)
 {
+  ygl_vdp1area_add((int)input->w, (int)input->h);
   unsigned int x, y;
   YglProgram *program;
   int prg = PG_VFP1_GOURAUDSAHDING;
@@ -2441,6 +2467,7 @@ int YglTriangleGrowShading_in(YglSprite *input, YglTexture *output, float *color
 
 int YglQuadGrowShading_in(YglSprite *input, YglTexture *output, float *colors, YglCache *c, int cash_flg)
 {
+  ygl_vdp1area_add((int)input->w, (int)input->h);
   unsigned int x, y;
   YglProgram *program;
   texturecoordinate_struct *tmp;
@@ -3792,6 +3819,18 @@ void YglRenderVDP1(void)
   // YglUseProgramCached(); a stale cache would skip a required glUseProgram call.
   YglInvalidateProgramCache();
   FrameProfileAdd("YglRenderVDP1 start");
+  /* TEMPORARY probe state, flushed at the end of this field. */
+  static int _vdp1probe_on = -1;
+  static double _vdp1probe_draws, _vdp1probe_verts, _vdp1probe_sw, _vdp1probe_n;
+#ifdef __LIBRETRO__
+  if (_vdp1probe_on < 0) {
+    const char *_e = getenv("YAB_VDP1PROBE");
+    _vdp1probe_on = (_e != NULL) ? (_e[0] == '1') : (YAB_PROBE_DEFAULT_ON != 0);
+  }
+#else
+  _vdp1probe_on = 0;   /* probe exists for libretro runs only */
+#endif
+  _vdp1probe_draws = _vdp1probe_verts = _vdp1probe_sw = 0.0;
   YabThreadLock(_Ygl->mutex);
   _Ygl->vdp1_hasMesh = 0;
 
@@ -3854,6 +3893,7 @@ void YglRenderVDP1(void)
     {
       cprg = level->prg[j].prgid;
       YglUseProgramCached(level->prg[j].prg);
+      if (_vdp1probe_on) _vdp1probe_sw += 1.0;
     }
 
     if (level->prg[j].setupUniform)
@@ -3875,12 +3915,20 @@ void YglRenderVDP1(void)
         _Ygl->vdp1_hasMesh = 1;
       }
 
-      /* TEMPORARY probe (YAB_VDP1PROBE=1): draws/vertices of the VDP1 pass. */
-      { static int p_ = -1; static double ad_, av_, an_;
-        if (p_ < 0) { const char *e_ = getenv("YAB_VDP1PROBE"); p_ = (e_ != NULL && e_[0] == '1'); }
-        if (p_) { ad_ += 1.0; av_ += (double)(level->prg[j].currentQuad / 2); an_ += 1.0;
-          if (((int)an_ % 60) == 0) { fprintf(stderr, "vdp1probe: fields=%.0f draws=%.1f verts=%.0f\n", an_, ad_ / an_, av_ / an_);
-            ad_ = av_ = an_ = 0.0; } } }
+      /* TEMPORARY probe: draws/vertices of the VDP1 pass, accumulated per field
+         (this function is called once per field) and printed every 240 fields,
+         with the same counters the Vulkan sprite pass reports. */
+      if (_vdp1probe_on) {
+        _vdp1probe_draws += 1.0;
+        _vdp1probe_verts += (double)(level->prg[j].currentQuad / 2);
+      }
+#ifdef YAB_GL_TINYSCISSOR
+      /* TEMPORARY probe: same binds, program switches and draws, fill clipped to
+         one pixel -- the counterpart of the Vulkan sprite-pass probe, so the two
+         backends' fill cost and state-change cost can be compared directly. */
+      glEnable(GL_SCISSOR_TEST);   /* YglRenderVDP1 disables it at the top */
+      glScissor(0, 0, 1, 1);
+#endif
       if (level->prg[j].prgid >= PG_VFP1_GOURAUDSAHDING_TESS)
       {
 #if defined(__XU4__)
@@ -3914,6 +3962,26 @@ void YglRenderVDP1(void)
   }
 
   _Ygl->sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+
+#ifdef __LIBRETRO__
+  if (_vdp1probe_on) {
+    _vdp1probe_n += 1.0;
+    static double ad_, av_, as_, an_;
+    ad_ += _vdp1probe_draws; av_ += _vdp1probe_verts; as_ += _vdp1probe_sw; an_ += 1.0;
+    if (((int)an_ % 240) == 0) {
+      LOG_INFO("vdp1probe: fields=%.0f draws=%.2f pipes=%.2f verts=%.0f",
+               an_, ad_ / an_, as_ / an_, av_ / an_);
+      ad_ = av_ = as_ = an_ = 0.0;
+    }
+  }
+  g_vdp1area_fields += 1.0;
+  if (g_vdp1area_on > 0 && ((int)g_vdp1area_fields % 240) == 0) {
+    LOG_INFO("vdp1area: fields=%.0f quads=%.1f px=%.0f",
+             g_vdp1area_fields, g_vdp1area_q / 240.0, g_vdp1area_px / 240.0);
+    g_vdp1area_q = 0.0;
+    g_vdp1area_px = 0.0;
+  }
+#endif
 
   glBindFramebuffer(GL_FRAMEBUFFER, _Ygl->default_fbo);
   glEnable(GL_DEPTH_TEST);
