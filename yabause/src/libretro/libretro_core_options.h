@@ -71,19 +71,6 @@ static struct retro_core_option_v2_category option_cats_us[] = {
 static struct retro_core_option_v2_definition option_defs_us[] = {
    /* ---- video --------------------------------------------------------- */
    {
-      "yabasanshiro_video_core",
-      "Video Core (restart)",
-      NULL,
-      "OpenGL ES 3 is the only renderer this core wires up.",
-      NULL,
-      "video",
-      {
-         { "opengl", "OpenGL ES 3" },
-         { NULL, NULL },
-      },
-      "opengl"
-   },
-   {
       "yabasanshiro_videoformattype",
       "Video Format (restart)",
       NULL,
