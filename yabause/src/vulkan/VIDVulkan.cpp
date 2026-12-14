@@ -499,7 +499,7 @@ static void VkRsField(void);
 void VIDVulkan::Vdp2DrawStart(void)
 {
   VkRsField();
-  fixVdp2Regs = Vdp2RestoreRegs(0, Vdp2Lines);
+  fixVdp2Regs = Vdp2RestoreRegs(0, Vdp2LinesRender);
   if (fixVdp2Regs == NULL) fixVdp2Regs = Vdp2Regs;
   memcpy(&_baseVdp2Regs, fixVdp2Regs, sizeof(Vdp2));
   fixVdp2Regs = &_baseVdp2Regs;
@@ -544,6 +544,11 @@ void VIDVulkan::Vdp2DrawEnd(void)
   if (_renderer == nullptr) return;
   const VkDevice device = _renderer->GetVulkanDevice();
   if (device == VK_NULL_HANDLE) return;
+
+  /* Fill the per-line buffer before the upload command buffer below: its
+     flush() uploads what prepareFrame() wrote, and the render pass must not
+     contain a vkCmdCopyBufferToImage. */
+  fbRender->prepareFrame(fixVdp2Regs);
 
   backPiepline->moveToVertexBuffer(backPiepline->vertices, backPiepline->indices);
   backPiepline->setSampler(VdpPipeline::bindIdTexture, backColor.imageView, backColor.sampler);
@@ -654,8 +659,12 @@ void VIDVulkan::Vdp2DrawEnd(void)
     render_pass_begin_info.clearValueCount = clear_values.size();
     render_pass_begin_info.pClearValues = clear_values.data();
     vkCmdBeginRenderPass(_command_buffers[fi], &render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
+#ifndef __LIBRETRO__
+    /* Standalone OSD only: the libretro port reports messages through the front
+       end and never initialises OSD. */
     NanovgVulkanSetDevices(device, this->getPhysicalDevice(), _renderer->getWindow()->GetVulkanRenderPass(), _command_buffers[fi]);
     OSDDisplayMessages(NULL, 0, 0);
+#endif
     vkCmdEndRenderPass(_command_buffers[fi]);
 
   }
@@ -940,10 +949,12 @@ void VIDVulkan::Vdp2DrawEnd(void)
       fbRender->drawShadow(fixVdp2Regs, _command_buffers[fi], 0, 10);
     }
 
+#ifndef __LIBRETRO__
     if (resolutionMode == RES_NATIVE) {
       NanovgVulkanSetDevices(device, this->getPhysicalDevice(), _renderer->getWindow()->GetVulkanRenderPass(), _command_buffers[fi]);
       OSDDisplayMessages(NULL, 0, 0);
     }
+#endif
 
     vkCmdEndRenderPass(_command_buffers[fi]);
 
@@ -966,8 +977,10 @@ void VIDVulkan::Vdp2DrawEnd(void)
       c.setScissor(0, 1, &scissor);
       vkCmdEndRenderPass(_command_buffers[fi]);
       blitSubRenderTarget(_command_buffers[fi]);
+#ifndef __LIBRETRO__
       NanovgVulkanSetDevices(device, this->getPhysicalDevice(), _renderer->getWindow()->GetVulkanRenderPass(), _command_buffers[fi]);
       OSDDisplayMessages(NULL, 0, 0);
+#endif
     }
   }
 
@@ -1426,6 +1439,15 @@ void VIDVulkan::SetSettingValue(int type, int value)
     //_Ygl->aamode = value; ToDo
     break;
   case VDP_SETTING_RESOLUTION_MODE:
+#ifdef __LIBRETRO__
+    /* libretro: "original" (RES_ORIGINAL) used to render the scene into an
+       intermediate target and blit it into the front end's image every field.
+       The front end's image is already at the display size, so render the scene
+       straight into it (RES_NATIVE), which removes that target and the blit.
+       2x/4x keep the intermediate target: they are supersampling modes and
+       need a target larger than the front end's image. */
+    if (value == RES_ORIGINAL) value = RES_NATIVE;
+#endif
     if (resolutionMode != value) {
       resolutionMode = value;
       rebuildFrameBuffer = 1; // rebuild frame buffers at the top of frame
@@ -4039,7 +4061,7 @@ void VIDVulkan::drawRotation(RBGDrawInfo * rbg, VdpPipeline ** pipleLine)
     rbg->patternshift = 0;
   }
 
-  regs = Vdp2RestoreRegs(3, Vdp2Lines);
+  regs = Vdp2RestoreRegs(3, Vdp2LinesRender);
   if (regs) readVdp2ColorOffset(regs, info, info->linecheck_mask);
 
   if (info->lineTexture != 0) {
@@ -4368,7 +4390,7 @@ void VIDVulkan::drawRotation_in(RBGDrawInfo * rbg) {
   hres = rbg->hres / rbg->rotate_mval_h;
   cellw = rbg->info.cellw;
   cellh = rbg->info.cellh;
-  regs = Vdp2RestoreRegs(3, Vdp2Lines);
+  regs = Vdp2RestoreRegs(3, Vdp2LinesRender);
 
   x = 0;
   y = 0;
@@ -4436,7 +4458,7 @@ void VIDVulkan::drawRotation_in(RBGDrawInfo * rbg) {
   for (int jj = 0; jj < rbg->vres; jj++)
   {
 #if 0 // PERLINE
-    Vdp2 * regs = Vdp2RestoreRegs(j, Vdp2Lines);
+    Vdp2 * regs = Vdp2RestoreRegs(j, Vdp2LinesRender);
 #endif
 
     if (rgb_type == 0) {
@@ -4876,12 +4898,12 @@ void VIDVulkan::generatePerLineColorCalcuration(vdp2draw_struct * info, int id) 
     }
     linebuf = perline[id].dynamicBuf;
     for (line = 0; line < vdp2height; line++) {
-      if ((Vdp2Lines[line >> line_shift].BGON & bit) == 0x00) {
+      if ((Vdp2LinesRender[line >> line_shift].BGON & bit) == 0x00) {
         linebuf[line] = 0x00;
       }
       else {
         info->enable = 1;
-        if (Vdp2Lines[line >> line_shift].CCCTL & bit)
+        if (Vdp2LinesRender[line >> line_shift].CCCTL & bit)
         {
           if (fixVdp2Regs->CCCTL & 0x100) { // Add Color
             info->blendmode |= VDP2_CC_ADD;
@@ -4892,19 +4914,19 @@ void VIDVulkan::generatePerLineColorCalcuration(vdp2draw_struct * info, int id) 
 
           switch (id) {
           case NBG0:
-            linebuf[line] = (((~Vdp2Lines[line >> line_shift].CCRNA & 0x1F) << 3) + 0x7) << 24;
+            linebuf[line] = (((~Vdp2LinesRender[line >> line_shift].CCRNA & 0x1F) << 3) + 0x7) << 24;
             break;
           case NBG1:
-            linebuf[line] = (((~Vdp2Lines[line >> line_shift].CCRNA & 0x1F00) >> 5) + 0x7) << 24;
+            linebuf[line] = (((~Vdp2LinesRender[line >> line_shift].CCRNA & 0x1F00) >> 5) + 0x7) << 24;
             break;
           case NBG2:
-            linebuf[line] = (((~Vdp2Lines[line >> line_shift].CCRNB & 0x1F) << 3) + 0x7) << 24;
+            linebuf[line] = (((~Vdp2LinesRender[line >> line_shift].CCRNB & 0x1F) << 3) + 0x7) << 24;
             break;
           case NBG3:
-            linebuf[line] = (((~Vdp2Lines[line >> line_shift].CCRNB & 0x1F00) >> 5) + 0x7) << 24;
+            linebuf[line] = (((~Vdp2LinesRender[line >> line_shift].CCRNB & 0x1F00) >> 5) + 0x7) << 24;
             break;
           case RBG0:
-            linebuf[line] = (((~Vdp2Lines[line >> line_shift].CCRR & 0x1F) << 3) + 0x7) << 24;
+            linebuf[line] = (((~Vdp2LinesRender[line >> line_shift].CCRR & 0x1F) << 3) + 0x7) << 24;
             break;
           }
 
@@ -4913,8 +4935,8 @@ void VIDVulkan::generatePerLineColorCalcuration(vdp2draw_struct * info, int id) 
           linebuf[line] = 0xFF000000;
         }
 
-        if ((Vdp2Lines[line >> line_shift].CLOFEN  & bit) != 0) {
-          readVdp2ColorOffset(&Vdp2Lines[line >> line_shift], info, bit);
+        if ((Vdp2LinesRender[line >> line_shift].CLOFEN  & bit) != 0) {
+          readVdp2ColorOffset(&Vdp2LinesRender[line >> line_shift], info, bit);
           linebuf[line] |= ((int)(128.0f + (info->cor / 2.0)) & 0xFF) << 0;
           linebuf[line] |= ((int)(128.0f + (info->cog / 2.0)) & 0xFF) << 8;
           linebuf[line] |= ((int)(128.0f + (info->cob / 2.0)) & 0xFF) << 16;
@@ -5380,7 +5402,7 @@ void VIDVulkan::drawMapPerLineNbg23(vdp2draw_struct *info, CharTexture *texture,
   for (v = 0; v < vdp2height; v += 1) {
 
     int targetv = 0;
-    Vdp2 * regs = Vdp2RestoreRegs(v >> res_shift, Vdp2Lines);
+    Vdp2 * regs = Vdp2RestoreRegs(v >> res_shift, Vdp2LinesRender);
 
     if (id == 2) {
       sx = (regs->SCXN2 & 0x7FF) + xoffset;
@@ -6710,8 +6732,9 @@ void VIDVulkan::generateOffscreenPath(int width, int height) {
   image.arrayLayers = 1;
   image.samples = VK_SAMPLE_COUNT_1_BIT;
   image.tiling = VK_IMAGE_TILING_OPTIMAL;
-  // We will sample directly from the color attachment
-  image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  // We will sample directly from the color attachment, and blit out of it
+  image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 
   VkMemoryAllocateInfo memAlloc = {};
   memAlloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
