@@ -1308,10 +1308,10 @@ VdpPipelineBlit::VdpPipelineBlit(VIDVulkan * vulkan, TextureManager * tm, Vertex
 
   fragShaderName = R"s(
   layout(binding = 1) uniform sampler2D s_texture;
-  layout(location = 0) in vec2 v_texcoord;
+  layout(location = 0) in vec4 v_texcoord;
   layout(location = 0) out vec4 outColor;
   void main() {
-    outColor = texture( s_texture, v_texcoord ) ;
+    outColor = texture( s_texture, v_texcoord.xy ) ;
   }
 
   )s";

@@ -28,6 +28,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "VertexManager.h"
 #include "VdpPipelineFactory.h"
 #include "VdpPipeline.h"
+#include "../vdp1_tess.h"
 
 #include "shaderc/shaderc.hpp"
 using shaderc::Compiler;
@@ -53,6 +54,26 @@ using shaderc::SpvCompilationResult;
 #define IS_REPLACE_OR_HALF_TRANSPARENT(a) ((a&0x03)==0x03)
 
 #define FB_COLOR_FORMAT VK_FORMAT_R8G8B8A8_UNORM
+
+/* Optional dump of the VDP1 quads that go through genPolygon(), enabled with
+   YAB_VK_TESSDUMP=<path>.  One "F <field>" line at the start of every VDP1
+   field, then one "Q ..." line per quad with the data the emission path uses
+   (subdivision count, dst, has-colors, size and the four sprite vertices).
+   Used to replay real workloads in a standalone benchmark; off by default. */
+static FILE *g_qdump = NULL;
+static int   g_qdump_ready = 0;
+static unsigned long long g_qdump_field = 0;
+
+static FILE *qdump_file(void) {
+  if (!g_qdump_ready) {
+    const char *p;
+    g_qdump_ready = 1;
+    p = getenv("YAB_VK_TESSDUMP");
+    if (p != NULL && p[0] != '\0') g_qdump = fopen(p, "w");
+  }
+  return g_qdump;
+}
+
 
 //#define ATLAS_BIAS (0)
 
@@ -149,6 +170,10 @@ Vdp1Renderer::~Vdp1Renderer() {
   vkDestroyImageView(device, offscreenPass.depth.view, nullptr);
   vkDestroyFramebuffer(device, offscreenPass.frameBuffer[0], nullptr);
   vkDestroyFramebuffer(device, offscreenPass.frameBuffer[1], nullptr);
+  vkDestroyFramebuffer(device, offscreenPass.frameBufferClear[0], nullptr);
+  vkDestroyFramebuffer(device, offscreenPass.frameBufferClear[1], nullptr);
+  vkDestroyRenderPass(device, offscreenPass.renderPass, nullptr);
+  vkDestroyRenderPass(device, offscreenPass.renderPassClear, nullptr);
 
   if (dstImage != VK_NULL_HANDLE) { vkDestroyImage(device, dstImage, nullptr); }
   if (dstImageMemory != VK_NULL_HANDLE) { vkFreeMemory(device, dstImageMemory, nullptr); }
@@ -215,6 +240,8 @@ void Vdp1Renderer::changeResolution(int width, int height) {
   vkDestroyImageView(device, offscreenPass.depth.view, nullptr);
   vkDestroyFramebuffer(device, offscreenPass.frameBuffer[0], nullptr);
   vkDestroyFramebuffer(device, offscreenPass.frameBuffer[1], nullptr);
+  vkDestroyFramebuffer(device, offscreenPass.frameBufferClear[0], nullptr);
+  vkDestroyFramebuffer(device, offscreenPass.frameBufferClear[1], nullptr);
 
   prepareOffscreen();
 }
@@ -244,7 +271,8 @@ void Vdp1Renderer::prepareOffscreen() {
   image.samples = VK_SAMPLE_COUNT_1_BIT;
   image.tiling = VK_IMAGE_TILING_OPTIMAL;
   // We will sample directly from the color attachment
-  image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
   VkMemoryAllocateInfo memAlloc = vks::initializers::memoryAllocateInfo();
   VkMemoryRequirements memReqs;
@@ -291,6 +319,44 @@ void Vdp1Renderer::prepareOffscreen() {
   colorImageView.subresourceRange.layerCount = 1;
   colorImageView.image = offscreenPass.color[1].image;
   VK_CHECK_RESULT(vkCreateImageView(device, &colorImageView, nullptr, &offscreenPass.color[1].view));
+
+
+  /* Put both colour attachments into the layout the pass expects to find them
+     in (see the attachment descriptions below).  Every later user of the image
+     either runs inside the pass or borrows it for a blit and returns it to
+     SHADER_READ_ONLY_OPTIMAL before its submission ends, so this is the only
+     one-time transition needed. */
+  {
+    VkCommandBufferAllocateInfo allocInfo = vks::initializers::commandBufferAllocateInfo(
+      _command_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1);
+    VkCommandBuffer cmd;
+    VK_CHECK_RESULT(vkAllocateCommandBuffers(device, &allocInfo, &cmd));
+    VkCommandBufferBeginInfo beginInfo = vks::initializers::commandBufferBeginInfo();
+    VK_CHECK_RESULT(vkBeginCommandBuffer(cmd, &beginInfo));
+    for (int i = 0; i < 2; i++) {
+      vks::tools::insertImageMemoryBarrier(
+        cmd,
+        offscreenPass.color[i].image,
+        0,
+        VK_ACCESS_SHADER_READ_BIT,
+        VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
+    }
+    VK_CHECK_RESULT(vkEndCommandBuffer(cmd));
+    VkSubmitInfo submitInfo = vks::initializers::submitInfo();
+    submitInfo.commandBufferCount = 1;
+    submitInfo.pCommandBuffers = &cmd;
+    VkFenceCreateInfo fenceInfo = vks::initializers::fenceCreateInfo(VK_FLAGS_NONE);
+    VkFence fence;
+    VK_CHECK_RESULT(vkCreateFence(device, &fenceInfo, nullptr, &fence));
+    VK_CHECK_RESULT(yabLibretroVkQueueSubmit(vulkan->getVulkanQueue(), 1, &submitInfo, fence));
+    VK_CHECK_RESULT(vkWaitForFences(device, 1, &fence, VK_TRUE, DEFAULT_FENCE_TIMEOUT));
+    vkDestroyFence(device, fence, nullptr);
+    vkFreeCommandBuffers(device, _command_pool, 1, &cmd);
+  }
 
 
   // Create sampler to sample from the attachment in the fragment shader
@@ -342,20 +408,37 @@ void Vdp1Renderer::prepareOffscreen() {
 
     std::array<VkAttachmentDescription, 2> attchmentDescriptions = {};
     // Color attachment
+    /* renderPass loads the colour the slot already holds, which is what the
+       CPU-written frame buffer path needs: blitCpuWrittenFramebuffer() copies
+       this field's image into the slot before the pass starts.  Every other
+       field uses renderPassClear below, so the two passes have to agree on the
+       layout this pass starts and ends in: the previous instance leaves the
+       image in finalLayout=SHADER_READ_ONLY_OPTIMAL, and that is also where the
+       blit returns it.  Declaring UNDEFINED (the old code) said "contents are
+       undefined", which is a validation error together with LOAD and, on a
+       tiled driver, an invitation to discard the previous field.  The images
+       are put into that layout once, right after they are created. */
     attchmentDescriptions[0].format = FB_COLOR_FORMAT;
     attchmentDescriptions[0].samples = VK_SAMPLE_COUNT_1_BIT;
     attchmentDescriptions[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     attchmentDescriptions[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     attchmentDescriptions[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     attchmentDescriptions[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    attchmentDescriptions[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attchmentDescriptions[0].initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     attchmentDescriptions[0].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     // Depth attachment
+    /* The stencil buffer holds VDP1's clip mask: 0 outside the system clip, 1
+       inside it and 2 inside the user clip.  The two clip quads only rewrite
+       their own rectangles, so anything else has to start at 0 every field --
+       the GL renderer clears stencil every frame for the same reason.  LOAD
+       from UNDEFINED was both a validation error and driver-dependent (some
+       drivers zero the attachment, some keep the previous field's mask).  The
+       clear value is {1.0f, 0} in both places that begin this pass. */
     attchmentDescriptions[1].format = fbDepthFormat;
     attchmentDescriptions[1].samples = VK_SAMPLE_COUNT_1_BIT;
     attchmentDescriptions[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     attchmentDescriptions[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    attchmentDescriptions[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    attchmentDescriptions[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     attchmentDescriptions[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
     attchmentDescriptions[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     attchmentDescriptions[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -414,6 +497,17 @@ void Vdp1Renderer::prepareOffscreen() {
     renderPassInfo.pDependencies = dependencies.data();
 
     VK_CHECK_RESULT(vkCreateRenderPass(device, &renderPassInfo, nullptr, &offscreenPass.renderPass));
+
+    /* Same pass with the colour cleared instead of loaded.  The clear is left to
+       the pass, not to a vkCmdClearColorImage recorded before it: a clear outside
+       the pass is only ordered by its own barrier, and one that waits at
+       TOP_OF_PIPE does not wait for the previous field's fragment shader reads
+       of the same image (VDP2 samples one slot while VDP1 redraws the other), so
+       the clear and the sampling could overlap -- visible as a torn scene change.
+       As a load op the clear runs in COLOR_ATTACHMENT_OUTPUT and is covered by
+       the pass's external dependency below. */
+    attchmentDescriptions[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    VK_CHECK_RESULT(vkCreateRenderPass(device, &renderPassInfo, nullptr, &offscreenPass.renderPassClear));
     LOG_INFO("vkr: VDP1 offscreen render pass created (%ux%u)", offscreenPass.width, offscreenPass.height);
   }
 
@@ -443,6 +537,17 @@ void Vdp1Renderer::prepareOffscreen() {
   fbufCreateInfo.height = offscreenPass.height;
   fbufCreateInfo.layers = 1;
   VK_CHECK_RESULT(vkCreateFramebuffer(device, &fbufCreateInfo, nullptr, &offscreenPass.frameBuffer[1]));
+
+  /* A framebuffer is bound to one render pass, so the clear variant needs its
+     own pair over the same two colour images and the same stencil image. */
+  attachments[0] = offscreenPass.color[0].view;
+  attachments[1] = offscreenPass.depth.view;
+  fbufCreateInfo.renderPass = offscreenPass.renderPassClear;
+  VK_CHECK_RESULT(vkCreateFramebuffer(device, &fbufCreateInfo, nullptr, &offscreenPass.frameBufferClear[0]));
+
+  attachments[0] = offscreenPass.color[1].view;
+  attachments[1] = offscreenPass.depth.view;
+  VK_CHECK_RESULT(vkCreateFramebuffer(device, &fbufCreateInfo, nullptr, &offscreenPass.frameBufferClear[1]));
 
   VkSemaphoreCreateInfo semaphore_create_info{};
   semaphore_create_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
@@ -543,7 +648,17 @@ void Vdp1Renderer::drawStart(void) {
 
   msbShadowCount[drawframe] = 0;
 
-  YglSprite sprite;
+  cpuBlitTarget = -1;
+
+  {
+    FILE *f = qdump_file();
+    if (f != NULL) fprintf(f, "F %llu\n", ++g_qdump_field);
+  }
+
+  /* The clip rectangles below are quads only in this renderer (the GLES backend
+     clips with glScissor), and genPolygon() reads w/h/dst/flip; leaving them
+     uninitialised made the subdivision decision depend on stack garbage. */
+  YglSprite sprite = {};
   piplelines.clear();
   sprite.vertices[0] = (s16)(Vdp1Regs->systemclipX1) * vdp1wratio;
   sprite.vertices[1] = (s16)(Vdp1Regs->systemclipY1) * vdp1hratio;
@@ -697,11 +812,7 @@ void Vdp1Renderer::erase() {
   vkCmdBindVertexBuffers(cb,
     0, 1, vertexBuffers, offsets);
 
-  vkCmdBindIndexBuffer(cb,
-    _indexBuffer,
-    0, VK_INDEX_TYPE_UINT16);
-
-  vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+  vkCmdDraw(cb, 6, 1, 0, 0);
 
   vkCmdEndRenderPass(cb);
   vkEndCommandBuffer(cb);
@@ -719,6 +830,7 @@ void Vdp1Renderer::erase() {
   //vkDeviceWaitIdle(device);
 }
 
+
 void Vdp1Renderer::change() {
   u32 current_drawframe = 0;
   current_drawframe = drawframe;
@@ -733,7 +845,6 @@ void Vdp1Renderer::drawEnd(void) {
   VkDevice device = vulkan->getDevice();
 
   if (currentPipeLine == nullptr) {
-    int fi = drawframe;
     return;
   }
 
@@ -752,7 +863,9 @@ void Vdp1Renderer::drawEnd(void) {
   memcpy(data, &ubo, sizeof(vdp1Ubo));
   vkUnmapMemory(device, _uniformBufferMemory);
 
-  piplelines.push_back(currentPipeLine);
+  if (currentPipeLine != nullptr) {
+    piplelines.push_back(currentPipeLine);
+  }
   for (int i = 0; i < piplelines.size(); i++) {
     piplelines[i]->moveToVertexBuffer(piplelines[i]->vertices, piplelines[i]->indices);
     piplelines[i]->setUBO(&ubo, sizeof(vdp1Ubo));
@@ -764,13 +877,32 @@ void Vdp1Renderer::drawEnd(void) {
     vm->flush(commandBuffer);
   });
 
+  /* The CPU-written frame buffer is uploaded with its own submission, so it has
+     to run before this record starts using the colour attachment as a render
+     target: the old call sat inside the render pass and had that submission
+     move the attachment to TRANSFER_DST_OPTIMAL while the pass was drawing into
+     it (the pass assumes GENERAL).  The blit only writes colour, which the
+     system/user clip pipelines never touch, so doing it before them is the same
+     order the old loop produced.  It also has to run before the pass variant is
+     chosen below, because it is what decides whether this field starts from the
+     slot's content or from a cleared one. */
+  blitCpuWrittenFramebuffer(drawframe);
+
   VkClearValue clearValues[2];
   clearValues[0].color = { { 0.0f, 0.0f, 0.0f, 0.0f } };
   clearValues[1].depthStencil = { 1.0f, 0 };
 
   VkRenderPassBeginInfo renderPassBeginInfo = vks::initializers::renderPassBeginInfo();
-  renderPassBeginInfo.renderPass = offscreenPass.renderPass;
-  renderPassBeginInfo.framebuffer = offscreenPass.frameBuffer[drawframe];
+  /* VDP1's frame buffer does not carry over from one field to the next here.
+     renderPassClear does that as its colour load op; see the pass comment in
+     prepareOffscreen().  The one exception is the game's own CPU-written frame
+     buffer, which blitCpuWrittenFramebuffer() just copied into this slot -- that
+     is this field's content already, so the slot is loaded instead. */
+  const bool keepColor = (cpuBlitTarget == drawframe);
+  renderPassBeginInfo.renderPass =
+    keepColor ? offscreenPass.renderPass : offscreenPass.renderPassClear;
+  renderPassBeginInfo.framebuffer =
+    keepColor ? offscreenPass.frameBuffer[drawframe] : offscreenPass.frameBufferClear[drawframe];
   renderPassBeginInfo.renderArea.extent.width = offscreenPass.width;
   renderPassBeginInfo.renderArea.extent.height = offscreenPass.height;
   renderPassBeginInfo.clearValueCount = 2;
@@ -778,8 +910,14 @@ void Vdp1Renderer::drawEnd(void) {
 
   VkCommandBuffer cb = getNextCommandBuffer();
 
-  //if(piplelines.size() != 0)
-  //  blitCpuWrittenFramebuffer(fi);
+  {
+    const char *e = getenv("YAB_VK_SLOTS");
+    if (e != NULL && e[0] == '1') {
+      static unsigned long long n = 0;
+      LOGI("vkr: draw n=%llu draw=%d read=%d pipes=%d blit=%d",
+           ++n, drawframe, readframe, (int)piplelines.size(), cpuBlitTarget);
+    }
+  }
 
   VkCommandBufferBeginInfo cmdBufInfo = vks::initializers::commandBufferBeginInfo();
   vkBeginCommandBuffer(cb, &cmdBufInfo);
@@ -794,6 +932,7 @@ void Vdp1Renderer::drawEnd(void) {
   VkRect2D scissor = vks::initializers::rect2D(offscreenPass.width, offscreenPass.height, 0, 0);
   vkCmdSetScissor(cb, 0, 1, &scissor);
 
+
   VkDeviceSize offsets[1] = { 0 };
 
   // Mirrored scene
@@ -803,11 +942,6 @@ void Vdp1Renderer::drawEnd(void) {
   for (uint32_t i = 0; i < piplelines.size(); i++) {
 
     if (piplelines[i]->vertexSize > 0) {
-
-      if (piplelines[i]->prgid != PG_VDP1_SYSTEM_CLIP && piplelines[i]->prgid != PG_VDP1_USER_CLIP) {
-        blitCpuWrittenFramebuffer(drawframe);
-      }
-
 
       piplelines[i]->updateDescriptorSets();
 
@@ -849,11 +983,9 @@ void Vdp1Renderer::drawEnd(void) {
 
       vkCmdBindVertexBuffers(cb, 0, 1, vertexBuffers, offsets);
 
-      vkCmdBindIndexBuffer(cb,
-        vm->getIndexBuffer(piplelines[i]->vectexBlock),
-        piplelines[i]->indexOffset, VK_INDEX_TYPE_UINT16);
-
-      vkCmdDrawIndexed(cb, piplelines[i]->indexSize, 1, 0, 0, 0);
+      /* Vertices are emitted in triangle order, so no index buffer is needed
+         (the GLES path draws the same way). */
+      vkCmdDraw(cb, piplelines[i]->vertexSize, 1, 0, 0);
 
       if (piplelines[i]->prgid != PG_VDP1_SYSTEM_CLIP && piplelines[i]->prgid != PG_VDP1_USER_CLIP) {
         this->cpuFramebufferWriteCount[0] = 0;
@@ -861,6 +993,36 @@ void Vdp1Renderer::drawEnd(void) {
       }
     }
   }
+
+  {
+    FILE *f = qdump_file();
+    if (f != NULL) fflush(f);
+  }
+
+  {
+    /* Optional probe for B1.  The plain quad branch indexes program->vertices
+       with uint16, so a pass that grows past 65536 vertices wraps and aliases
+       earlier geometry; count instead of clamping to find out whether any title
+       gets close.  Also reports the MSB shadow count of both slots: it is
+       accumulated for the field being drawn and sampled for the field being
+       read, so a difference means the shadow pass trails one field. */
+    const char *e = getenv("YAB_VK_B1");
+    if (e != NULL && e[0] == '1') {
+      static unsigned long long n = 0;
+      unsigned maxv = 0;
+      int over = 0;
+      for (uint32_t i = 0; i < piplelines.size(); i++) {
+        const unsigned v = (unsigned)piplelines[i]->vertices.size();
+        if (v > maxv) maxv = v;
+        if (v > 65536u) over++;
+      }
+      LOGI("vkb1: field=%llu pipes=%d maxverts=%u over=%d shadows=%d/%d sdctl=%04X",
+           ++n, (int)piplelines.size(), maxv, over,
+           msbShadowCount[drawframe], msbShadowCount[readframe],
+           (unsigned)baseVdp2Regs.SDCTL);
+    }
+  }
+
   vkCmdEndRenderPass(cb);
 
 
@@ -1877,7 +2039,6 @@ void Vdp1Renderer::genClearPipeline() {
   VkDevice device = vulkan->getDevice();
 
   std::vector<Vertex> vertices;
-  std::vector<uint16_t> indices;
 
   Vertex a(glm::vec4(-1.0f, -1.0f, 0.0f, 1.0f), glm::vec4(0.0f, 0.0f, 0.0f, 0.0f), glm::vec4(0.0f, 1.0f, 0.0f, 1.0f));
   vertices.push_back(a);
@@ -1885,8 +2046,10 @@ void Vdp1Renderer::genClearPipeline() {
   vertices.push_back(b);
   Vertex c(glm::vec4(1.0f, 1.0f, 0.0f, 1.0f), glm::vec4(0.0f, 0.0f, 0.0f, 0.0f), glm::vec4(1.0f, 0.0f, 0.0f, 1.0f));
   vertices.push_back(c);
+  vertices.push_back(c);              /* second triangle: c, d, a */
   Vertex d(glm::vec4(-1.0f, 1.0f, 0.0f, 1.0f), glm::vec4(0.0f, 0.0f, 0.0f, 0.0f), glm::vec4(0.0f, 0.0f, 0.0f, 1.0f));
   vertices.push_back(d);
+  vertices.push_back(a);
 
   VkDeviceSize bufferSize = sizeof(vertices[0]) * vertices.size();
 
@@ -1908,35 +2071,6 @@ void Vdp1Renderer::genClearPipeline() {
     _vertexBuffer, _vertexBufferMemory);
 
   vulkan->copyBuffer(stagingBuffer, _vertexBuffer, bufferSize);
-
-  vkDestroyBuffer(device, stagingBuffer, nullptr);
-  vkFreeMemory(device, stagingBufferMemory, nullptr);
-
-
-  indices.push_back(0);
-  indices.push_back(1);
-  indices.push_back(2);
-  indices.push_back(2);
-  indices.push_back(3);
-  indices.push_back(0);
-
-  bufferSize = sizeof(indices[0]) * indices.size();
-
-  vulkan->createBuffer(bufferSize,
-    VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-    stagingBuffer,
-    stagingBufferMemory);
-
-  vkMapMemory(device, stagingBufferMemory, 0, bufferSize, 0, &data);
-  memcpy(data, indices.data(), (size_t)bufferSize);
-  vkUnmapMemory(device, stagingBufferMemory);
-
-  vulkan->createBuffer(bufferSize,
-    VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, _indexBuffer, _indexBufferMemory);
-
-  vulkan->copyBuffer(stagingBuffer, _indexBuffer, bufferSize);
 
   vkDestroyBuffer(device, stagingBuffer, nullptr);
   vkFreeMemory(device, stagingBufferMemory, nullptr);
@@ -3567,134 +3701,8 @@ u32 Vdp1Renderer::readPolygonColor(vdp1cmd_struct *cmd)
   return color;
 }
 
-/* ---- Degenerate (zero-area-corner) quads -------------------------------------
-   Split into two triangles a quad whose two neighbouring corners coincide loses
-   the texture half carried by that corner -- one of the two triangles has no
-   area -- and the other triangle is stretched over the whole area, so the
-   texture comes out wrong (not merely imprecise).  The GLES renderer handles
-   this in YglTriangleGrowShading_in (ygles.c): it draws such a quad as a
-   tess x tess grid with positions interpolated between the two opposite edges
-   and texture coordinates linear along u and v, which is what VDP1 hardware
-   interpolation looks like.  The helpers below are a copy of the GLES ones
-   (YglCheckTriangle, YglGetOptimalTessCount, TessFormNeeded and the nmin
-   floor in YglTriangleGrowShading_in) so both renderers pick the same
-   subdivision; keep them in step with ygles.c. */
-static int Vdp1QuadIsDegenerate(const float * p)
-{
-  if ((p[0] == p[2]) && (p[1] == p[3])) return 1;
-  if ((p[2] == p[4]) && (p[3] == p[5])) return 1;
-  if ((p[4] == p[6]) && (p[5] == p[7])) return 1;
-  if ((p[6] == p[0]) && (p[7] == p[1])) return 1;
-  return 0;
-}
-
-/* area of the quad, Gauss trapezoid formula (ygles.c YglCalculatePolygonArea) */
-static float Vdp1QuadArea(const float * vertices)
-{
-  float area = 0.0f;
-  int j = 3;
-  for (int i = 0; i < 4; i++) {
-    area += (vertices[j * 2] + vertices[i * 2]) * (vertices[j * 2 + 1] - vertices[i * 2 + 1]);
-    j = i;
-  }
-  return fabsf(area) * 0.5f;
-}
-
-/* longest edge of the quad (ygles.c YglCalculateMaxEdgeLength) */
-static float Vdp1QuadMaxEdge(const float * vertices)
-{
-  float maxLength = 0.0f;
-  for (int i = 0; i < 4; i++) {
-    int next = (i + 1) % 4;
-    float dx = vertices[next * 2] - vertices[i * 2];
-    float dy = vertices[next * 2 + 1] - vertices[i * 2 + 1];
-    float length = sqrtf(dx * dx + dy * dy);
-    if (length > maxLength) maxLength = length;
-  }
-  return maxLength;
-}
-
-/* 1 / 2 / 4 / 8 subdivisions depending on size (ygles.c YglGetOptimalTessCount) */
-static int Vdp1QuadOptimalTess(const float * vertices)
-{
-  const float area    = Vdp1QuadArea(vertices);
-  const float maxEdge = Vdp1QuadMaxEdge(vertices);
-  int tessCount;
-
-  if (area > 10000.0f || maxEdge > 256.0f)      tessCount = 8;
-  else if (area > 1000.0f || maxEdge > 64.0f)   tessCount = 4;
-  else if (area > 100.0f || maxEdge > 16.0f)    tessCount = 2;
-  else                                          tessCount = 1;
-  if (tessCount < 1) tessCount = 1;
-  return tessCount;
-}
-
-/* Distortion of a quad from a parallelogram: A - B + C - D.  VDP1 interpolates
-   bilinearly between the two opposite edges (A-D and B-C), a quad split into
-   two triangles follows the diagonal, so a skewed flat-shaded quad shows the
-   difference as stripes on long surfaces (the Need for Speed road/wall case).
-   ygles.c subdivides only when the distortion exceeds two pixels, only for a
-   flat-shaded textured sprite, and never for a 1x1 tile. */
-#define VDP1_TESS_FORM_PIX 2.0f
-static int Vdp1QuadTessFormNeeded(const YglSprite * s, int has_colors)
-{
-  if (has_colors || s->dst != 1 || (s->w <= 1 && s->h <= 1)) return 0;
-  { const float * v = s->vertices;
-    const float ex = v[0] - v[2] + v[4] - v[6];
-    const float ey = v[1] - v[3] + v[5] - v[7];
-    return (ex * ex + ey * ey > VDP1_TESS_FORM_PIX * VDP1_TESS_FORM_PIX); }
-}
-
-/* ceil(sqrt(|A-B+C-D| / 2)) cells keep the bilinear error of one cell under
-   half a pixel (the nmin formula in ygles.c). */
-static int Vdp1QuadTessFloor(const float * vertices)
-{
-  const float ex = vertices[0] - vertices[2] + vertices[4] - vertices[6];
-  const float ey = vertices[1] - vertices[3] + vertices[5] - vertices[7];
-  int nmin = (int)ceilf(sqrtf(sqrtf(ex * ex + ey * ey) * 0.5f));
-  if (nmin > YGL_TESS_MAX) nmin = YGL_TESS_MAX;
-  return nmin;
-}
-
-/* Grid size for this quad, 1 = draw it as the plain two-triangle quad.
-   PERSPECTIVE_CORRECTION_PLAIN keeps the pre-1.6.4 behaviour: only degenerate
-   quads are subdivided and the grid is size-based only.  PERSPECTIVE_CORRECTION
-   ("Perspective Correct + Subdivision") also subdivides a textured flat-shaded
-   quad whose distortion needs it.  CPU_TESSERATION subdivides every quad.
-   ygles.c decides the same way in YglTriangleGrowShading_in, including the
-   two-cell minimum for a textured quad and the one-cell constant-colour tile. */
-static int Vdp1QuadTessCount(const YglSprite * input, int has_colors, POLYGONMODE mode)
-{
-  const int degenerate = Vdp1QuadIsDegenerate(input->vertices);
-  const int flat = (input->w <= 1 && input->h <= 1);
-  const int distorted = (mode == PERSPECTIVE_CORRECTION)
-                        ? Vdp1QuadTessFormNeeded(input, has_colors) : 0;
-  int tess;
-
-  if (mode == GPU_TESSERATION) return 1;   /* one four-point patch, see genPolygon */
-  if (mode != CPU_TESSERATION && !degenerate && !distorted) return 1;
-
-  if (flat) {
-    tess = has_colors ? 2 : 1;             /* constant texture: nothing to fix */
-  } else {
-    tess = Vdp1QuadOptimalTess(input->vertices);
-    if (tess < 2) tess = 2;                /* textured: avoid the 1<->2 flicker */
-  }
-
-  if (mode == PERSPECTIVE_CORRECTION_PLAIN) {
-    /* Pre-1.6.4 grid: size-based only, no distortion floor. */
-  } else if (distorted) {
-    const int nmin = Vdp1QuadTessFloor(input->vertices);
-    tess = (nmin < 2) ? 2 : nmin;
-  } else {
-    const int nmin = Vdp1QuadTessFloor(input->vertices);
-    if (tess < nmin) tess = nmin;
-  }
-  return tess;
-}
-
 int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * colors, TextureCache * c, int cash_flg) {
-  unsigned int x, y;
+  unsigned int x = 0, y = 0;
   VdpPipeline *program;
   float * vtxa;
   float q[4];
@@ -3779,7 +3787,6 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
     program = currentPipeLine;
   }
 
-  
 
   Vertex tmp[4];
   tmp[0].pos[0] = input->vertices[0];
@@ -3875,12 +3882,6 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
     tmp[3].texCoord[2] = 0.0f;
     tmp[3].texCoord[3] = 1.0f;
 
-    int lastVertex = program->vertices.size();
-
-    program->indices.push_back(lastVertex + 0);
-    program->indices.push_back(lastVertex + 1);
-    program->indices.push_back(lastVertex + 2);
-    program->indices.push_back(lastVertex + 3);
     program->vertices.push_back(tmp[0]);
     program->vertices.push_back(tmp[1]);
     program->vertices.push_back(tmp[2]);
@@ -3889,15 +3890,26 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
   }else{
 
     /* Subdivided quad: draw the subdivision grid the GLES renderer uses (see
-       Vdp1QuadTessCount above) instead of two triangles.  Degenerate quads lose
+       Vdp1TessGridSize() in vdp1_tess.h) instead of two triangles.  Degenerate quads lose
        one texture half on the plain split; distorted ones follow the diagonal
        where VDP1 interpolates bilinearly.  Texture coordinates stay in atlas
        texel units here (the vertex shader divides by u_texsize) and q is 1,
        exactly like YglTriangleGrowShading_in. */
     {
-      int qtess = Vdp1QuadTessCount(input, colors != NULL, proygonMode);
-      while (qtess > 2 && program->vertices.size() + (size_t)6 * qtess * qtess > 60000u)
-        qtess >>= 1;         /* uint16 indices: keep the pass inside one block */
+      int qtess = 1;
+      /* The clip rectangles are not VDP1 sprites and are never subdivided
+         (the clip path of the GLES backend does not go through its grid). */
+      if (prg != PG_VDP1_SYSTEM_CLIP && prg != PG_VDP1_USER_CLIP)
+        qtess = Vdp1TessGridSize(input, colors != NULL, proygonMode);
+      {
+        FILE *f = qdump_file();
+        if (f != NULL) {
+          const float *v = input->vertices;
+          fprintf(f, "Q %d %d %d %d %d %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f\n",
+                  qtess, input->dst, colors != NULL, input->w, input->h,
+                  v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+        }
+      }
       if (qtess > 1) {
         const float * v = input->vertices;
         const int T = qtess;
@@ -3927,8 +3939,6 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
             const int   cpv2[6] = { 0, 0, 1, 0, 1, 1 };
             const float s0 = tmp[0].texCoord[0] + s_step * tu;
             const float t0 = tmp[0].texCoord[1] + t_step * tv;
-            const int base = (int)program->vertices.size();
-
             for (int k = 0; k < 6; k++) {
               Vertex nv;
               nv.pos[0] = cpx[k];  nv.pos[1] = cpy[k];
@@ -3947,12 +3957,6 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
               }
               program->vertices.push_back(nv);
             }
-            program->indices.push_back((uint16_t)(base + 0));
-            program->indices.push_back((uint16_t)(base + 1));
-            program->indices.push_back((uint16_t)(base + 2));
-            program->indices.push_back((uint16_t)(base + 3));
-            program->indices.push_back((uint16_t)(base + 4));
-            program->indices.push_back((uint16_t)(base + 5));
           }
         }
         return 0;
@@ -3994,19 +3998,14 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
     }
 
 
-    int lastVertex = program->vertices.size();
-
-    program->indices.push_back(lastVertex + 0);
-    program->indices.push_back(lastVertex + 1);
-    program->indices.push_back(lastVertex + 2);
-    program->indices.push_back(lastVertex + 2);
-    program->indices.push_back(lastVertex + 3);
-    program->indices.push_back(lastVertex + 0);
-
+    /* Six vertices in triangle order: the VDP1 path has no index buffer (see
+       the comment on the grid below). */
     program->vertices.push_back(tmp[0]);
     program->vertices.push_back(tmp[1]);
     program->vertices.push_back(tmp[2]);
+    program->vertices.push_back(tmp[2]);
     program->vertices.push_back(tmp[3]);
+    program->vertices.push_back(tmp[0]);
   }
 
   return 0;
@@ -4191,15 +4190,18 @@ void Vdp1Renderer::readFrameBuffer(u32 type, u32 addr, void * out) {
       VK_PIPELINE_STAGE_TRANSFER_BIT,
       VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
 
-    // Transition swapchain image from present to transfer source layout
+    /* The colour attachment rests in SHADER_READ_ONLY_OPTIMAL (that is the
+       offscreen pass's finalLayout).  Take it for a transfer read and give it
+       back further down: the next render pass declares that same layout as its
+       initialLayout. */
     vks::tools::insertImageMemoryBarrier(
       cmdBuffer,
       srcImage,
-      VK_ACCESS_MEMORY_READ_BIT,
+      VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
       VK_ACCESS_TRANSFER_READ_BIT,
-      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-      VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
       VK_PIPELINE_STAGE_TRANSFER_BIT,
       VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
 
@@ -4237,13 +4239,13 @@ void Vdp1Renderer::readFrameBuffer(u32 type, u32 addr, void * out) {
       VK_PIPELINE_STAGE_TRANSFER_BIT,
       VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
 
-    // Transition swapchain image from present to transfer source layout
+    // The blit left dstDeviceImage in TRANSFER_DST_OPTIMAL; the copy below reads it.
     vks::tools::insertImageMemoryBarrier(
       cmdBuffer,
       dstDeviceImage,
-      VK_ACCESS_MEMORY_READ_BIT,
+      VK_ACCESS_TRANSFER_WRITE_BIT,
       VK_ACCESS_TRANSFER_READ_BIT,
-      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
       VK_PIPELINE_STAGE_TRANSFER_BIT,
       VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -4266,6 +4268,18 @@ void Vdp1Renderer::readFrameBuffer(u32 type, u32 addr, void * out) {
       dstImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
       1,
       &imageCopyRegion);
+
+    // Give the colour attachment back in the layout the offscreen pass begins in.
+    vks::tools::insertImageMemoryBarrier(
+      cmdBuffer,
+      srcImage,
+      VK_ACCESS_TRANSFER_READ_BIT,
+      VK_ACCESS_SHADER_READ_BIT,
+      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+      VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
 
     VK_CHECK_RESULT(vkEndCommandBuffer(cmdBuffer));
 
@@ -4363,6 +4377,7 @@ void Vdp1Renderer::blitCpuWrittenFramebuffer(int target) {
   if (cpuFramebufferWriteCount[target] == 0) return;
 
   cpuFramebufferWriteCount[target] = 0;
+  cpuBlitTarget = target;
   //cpuFramebufferWriteCount[1] = 0;
 
 
@@ -4446,6 +4461,7 @@ void Vdp1Renderer::blitCpuWrittenFramebuffer(int target) {
       memAllocInfo.memoryTypeIndex = vulkan->findMemoryType(memRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
       VK_CHECK_RESULT(vkAllocateMemory(device, &memAllocInfo, nullptr, &writeImageMemory));
       VK_CHECK_RESULT(vkBindImageMemory(device, writeImage, writeImageMemory, 0));
+      writeImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
   }
 
@@ -4480,28 +4496,32 @@ void Vdp1Renderer::blitCpuWrittenFramebuffer(int target) {
   VkCommandBufferBeginInfo cmdBufInfo = vks::initializers::commandBufferBeginInfo();
   VK_CHECK_RESULT(vkBeginCommandBuffer(cmdBuffer, &cmdBufInfo));
 
-  // Transition destination image to transfer destination layout
+  /* The colour attachment rests in SHADER_READ_ONLY_OPTIMAL (the offscreen
+     pass's finalLayout); the blit writes it and the barrier further down puts
+     it back, because the next render pass begins in that layout. */
   vks::tools::insertImageMemoryBarrier(
     cmdBuffer,
     dstImage,
-    0,
+    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
     VK_ACCESS_TRANSFER_WRITE_BIT,
-    VK_IMAGE_LAYOUT_UNDEFINED,
+    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-    VK_PIPELINE_STAGE_TRANSFER_BIT,
+    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
     VK_PIPELINE_STAGE_TRANSFER_BIT,
     VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
 
 
-  // Transition swapchain image from present to transfer source layout
+  /* writeImage is host-written; the host write has to be made visible to the
+     transfer read, and the layout used here is whatever the previous
+     submission left it in. */
   vks::tools::insertImageMemoryBarrier(
     cmdBuffer,
     writeImage,
-    VK_ACCESS_MEMORY_READ_BIT,
+    VK_ACCESS_HOST_WRITE_BIT,
     VK_ACCESS_TRANSFER_READ_BIT,
-    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+    writeImageLayout,
     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-    VK_PIPELINE_STAGE_TRANSFER_BIT,
+    VK_PIPELINE_STAGE_HOST_BIT,
     VK_PIPELINE_STAGE_TRANSFER_BIT,
     VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
 
@@ -4537,6 +4557,18 @@ void Vdp1Renderer::blitCpuWrittenFramebuffer(int target) {
     &imageBlitRegion,
     VK_FILTER_NEAREST);
 
+  // Give the colour attachment back in the layout the offscreen pass begins in.
+  vks::tools::insertImageMemoryBarrier(
+    cmdBuffer,
+    dstImage,
+    VK_ACCESS_TRANSFER_WRITE_BIT,
+    VK_ACCESS_SHADER_READ_BIT,
+    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    VK_PIPELINE_STAGE_TRANSFER_BIT,
+    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+    VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
+
   VK_CHECK_RESULT(vkEndCommandBuffer(cmdBuffer));
 
   VkSubmitInfo submitInfo = vks::initializers::submitInfo();
@@ -4552,6 +4584,8 @@ void Vdp1Renderer::blitCpuWrittenFramebuffer(int target) {
   VK_CHECK_RESULT(vkWaitForFences(device, 1, &fence, VK_TRUE, DEFAULT_FENCE_TIMEOUT));
   vkDestroyFence(device, fence, nullptr);
   vkFreeCommandBuffers(device, _command_pool, 1, &cmdBuffer);
+
+  writeImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 
 }
 

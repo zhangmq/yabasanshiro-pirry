@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <math.h>
 #include "ygl.h"
+#include "vdp1_tess.h"
 #include "yui.h"
 #include "vidshared.h"
 extern u16 Vdp2TvmdForRender(void);   /* vdp2.cpp */
@@ -2066,98 +2067,10 @@ YglProgram *YglGetProgram(YglSprite *input, int prg)
 
 //////////////////////////////////////////////////////////////////////////////
 
-int YglCheckTriangle(const float *point)
-{
-  if ((point[2 * 0 + 0] == point[2 * 1 + 0]) && (point[2 * 0 + 1] == point[2 * 1 + 1]))
-  {
-    return 1;
-  }
-  else if ((point[2 * 1 + 0] == point[2 * 2 + 0]) && (point[2 * 1 + 1] == point[2 * 2 + 1]))
-  {
-    return 1;
-  }
-  else if ((point[2 * 2 + 0] == point[2 * 3 + 0]) && (point[2 * 2 + 1] == point[2 * 3 + 1]))
-  {
-    return 1;
-  }
-  else if ((point[2 * 3 + 0] == point[2 * 0 + 0]) && (point[2 * 3 + 1] == point[2 * 0 + 1]))
-  {
-    return 1;
-  }
-  return 0;
-}
-
 static int YglQuadGrowShading_in(YglSprite *input, YglTexture *output, float *colors, YglCache *c, int cash_flg);
 static int YglTriangleGrowShading_in(YglSprite *input, YglTexture *output, float *colors, YglCache *c, int cash_flg);
-/* Adaptive tessellation: the subdivision level depends on polygon size instead of a
-   fixed YGL_TESS_COUNT (=8). The Mali-G31 MP2 has a single shader core, and subdividing
-   every VDP1 quad eightfold is wasteful for small sprites where the perspective
-   correction is not visible. The tessellation corrects the distortion of skewed or large
-   quads; for small areas and short edges the difference is invisible, hence the area and
-   edge thresholds. */
-/* area of the quad, Gauss trapezoid formula */
-static float YglCalculatePolygonArea(const float * vertices) {
-  float area = 0.0f;
-  int j = 3;
-  for (int i = 0; i < 4; i++) {
-    area += (vertices[j * 2] + vertices[i * 2]) * (vertices[j * 2 + 1] - vertices[i * 2 + 1]);
-    j = i;
-  }
-  return fabsf(area) * 0.5f;
-}
-
-/* longest edge of the quad */
-static float YglCalculateMaxEdgeLength(const float * vertices) {
-  float maxLength = 0.0f;
-  for (int i = 0; i < 4; i++) {
-    int next = (i + 1) % 4;
-    float dx = vertices[next * 2] - vertices[i * 2];
-    float dy = vertices[next * 2 + 1] - vertices[i * 2 + 1];
-    float length = sqrtf(dx * dx + dy * dy);
-    if (length > maxLength) maxLength = length;
-  }
-  return maxLength;
-}
-
-/* 1 / 2 / 4 / 8 subdivisions depending on size */
-static int YglGetOptimalTessCount(const float * vertices) {
-  const float area    = YglCalculatePolygonArea(vertices);
-  const float maxEdge = YglCalculateMaxEdgeLength(vertices);
-
-  const float SMALL_AREA_THRESHOLD  = 100.0f;
-  const float MEDIUM_AREA_THRESHOLD = 1000.0f;
-  const float LARGE_AREA_THRESHOLD  = 10000.0f;
-  const float SMALL_EDGE_THRESHOLD  = 16.0f;
-  const float MEDIUM_EDGE_THRESHOLD = 64.0f;
-  const float LARGE_EDGE_THRESHOLD  = 256.0f;
-
-  int tessCount;
-  if (area > LARGE_AREA_THRESHOLD || maxEdge > LARGE_EDGE_THRESHOLD)
-    tessCount = YGL_TESS_COUNT;          /* 8 */
-  else if (area > MEDIUM_AREA_THRESHOLD || maxEdge > MEDIUM_EDGE_THRESHOLD)
-    tessCount = YGL_TESS_COUNT / 2;      /* 4 */
-  else if (area > SMALL_AREA_THRESHOLD || maxEdge > SMALL_EDGE_THRESHOLD)
-    tessCount = YGL_TESS_COUNT / 4;      /* 2 */
-  else
-    tessCount = 1;
-
-  if (tessCount < 1) tessCount = 1;
-  return tessCount;
-}
-/* ------------------------------------------------------------------------- */
 
 static int YglQuadGrowShading_tesselation_in(YglSprite *input, YglTexture *output, float *colors, YglCache *c, int cash_flg);
-
-/* PERSPECTIVE_CORRECTION splits quads at v0-v2, VDP1 interpolates bilinearly along A-D/B-C. For
-   non-parallelograms that's off by up to |A-B+C-D|/4 px (stripes on NFS road/walls), so distorted
-   flat-shaded sprites above TESS_FORM_PIX go through the subdivided path. Gouraud quads are fine. */
-#define TESS_FORM_PIX 2.0f
-static INLINE int TessFormNeeded(const YglSprite *s, const float *colors) {
-  if (colors != NULL || s->dst != 1 || (s->w <= 1 && s->h <= 1)) return 0;
-  { const float *v = s->vertices;
-    const float ex = v[0] - v[2] + v[4] - v[6], ey = v[1] - v[3] + v[5] - v[7];
-    return (ex * ex + ey * ey > TESS_FORM_PIX * TESS_FORM_PIX); }
-}
 
 void YglCacheQuadGrowShading(YglSprite *input, float *colors, YglCache *cache)
 {
@@ -2173,7 +2086,7 @@ void YglCacheQuadGrowShading(YglSprite *input, float *colors, YglCache *cache)
   }
   else if (_Ygl->polygonmode == PERSPECTIVE_CORRECTION)
   {
-    if (YglCheckTriangle(input->vertices) || TessFormNeeded(input, colors))
+    if (Vdp1TessIsDegenerate(input->vertices) || Vdp1TessFormNeeded(input, colors != NULL))
     {
       YglTriangleGrowShading_in(input, NULL, colors, cache, 0);
     }
@@ -2185,7 +2098,7 @@ void YglCacheQuadGrowShading(YglSprite *input, float *colors, YglCache *cache)
   else if (_Ygl->polygonmode == PERSPECTIVE_CORRECTION_PLAIN)
   {
     /* Pre-1.6.4: no distortion-driven subdivision, only degenerate quads. */
-    if (YglCheckTriangle(input->vertices))
+    if (Vdp1TessIsDegenerate(input->vertices))
     {
       YglTriangleGrowShading_in(input, NULL, colors, cache, 0);
     }
@@ -2210,7 +2123,7 @@ int YglQuadGrowShading(YglSprite *input, YglTexture *output, float *colors, YglC
   }
   else if (_Ygl->polygonmode == PERSPECTIVE_CORRECTION)
   {
-    if (YglCheckTriangle(input->vertices) || TessFormNeeded(input, colors))
+    if (Vdp1TessIsDegenerate(input->vertices) || Vdp1TessFormNeeded(input, colors != NULL))
     {
       return YglTriangleGrowShading_in(input, output, colors, c, 1);
     }
@@ -2219,7 +2132,7 @@ int YglQuadGrowShading(YglSprite *input, YglTexture *output, float *colors, YglC
   else if (_Ygl->polygonmode == PERSPECTIVE_CORRECTION_PLAIN)
   {
     /* Pre-1.6.4: no distortion-driven subdivision, only degenerate quads. */
-    if (YglCheckTriangle(input->vertices))
+    if (Vdp1TessIsDegenerate(input->vertices))
     {
       return YglTriangleGrowShading_in(input, output, colors, c, 1);
     }
@@ -2359,7 +2272,7 @@ int YglTriangleGrowShading_in(YglSprite *input, YglTexture *output, float *color
     }
   }
 
-  /* With tess_count == 1 a degenerate quad (A==B, detected by YglCheckTriangle) splits
+  /* With tess_count == 1 a degenerate quad (A==B, detected by Vdp1TessIsDegenerate) splits
      into an area-less triangle A,B,C plus a valid A,C,D. The area-less one loses the upper
      right texture half including corner (1,0), and the lower left one is stretched over the
      full triangle area, giving wrong texture content rather than mere imprecision. The error
@@ -2369,32 +2282,7 @@ int YglTriangleGrowShading_in(YglSprite *input, YglTexture *output, float *color
      not affected: with a constant texture any subdivision is wasted work, so 1 (2 for
      Gouraud) is correct there. A minimum of 2 for textured polygons removes the 1<->2
      oscillation and limits the texture error to at most 12 %. */
-  int tess_count;
-  { static int ta = -1, tmin = -1;
-    if (ta < 0) { ta = 1;
-                  tmin = 2;
-                }
-    if (!ta) {
-      tess_count = YGL_TESS_COUNT;
-    } else if (input->w <= 1 && input->h <= 1) {
-      tess_count = (colors != NULL) ? 2 : 1;        /* flat color */
-    } else {
-      tess_count = YglGetOptimalTessCount(input->vertices);
-      if (tess_count < tmin) tess_count = tmin;     /* textured */
-    }
-    /* Error per cell is about |A-B+C-D|/(4 n^2) px, so n >= ceil(sqrt(|A-B+C-D|/2)) keeps it under half
-       a pixel. Capped at YGL_TESS_MAX. */
-    { const float *v = input->vertices;
-      const float ex = v[0] - v[2] + v[4] - v[6], ey = v[1] - v[3] + v[5] - v[7];
-      int nmin = (int)ceilf(sqrtf(sqrtf(ex * ex + ey * ey) * 0.5f));
-      if (nmin > YGL_TESS_MAX) nmin = YGL_TESS_MAX;
-      if (_Ygl->polygonmode == PERSPECTIVE_CORRECTION_PLAIN) {
-        /* Pre-1.6.4 grid: size-based only, no distortion floor. */
-      }
-      else if (_Ygl->polygonmode == PERSPECTIVE_CORRECTION && TessFormNeeded(input, colors))
-        tess_count = (nmin < 2) ? 2 : nmin;
-      else if (tess_count < nmin) tess_count = nmin;
-    } }
+  int tess_count = Vdp1TessGridSize(input, colors != NULL, _Ygl->polygonmode);
   float s_step = (float)(texv[2].s - texv[0].s) / (float)tess_count;
   float t_step = (float)(texv[2].t - texv[0].t) / (float)tess_count;
 

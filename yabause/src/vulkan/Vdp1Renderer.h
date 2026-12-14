@@ -55,9 +55,23 @@ class Vdp1Renderer {
   };
   struct OffscreenPass {
     int32_t width, height;
+    /* Two variants of the same pass, differing only in the colour load op:
+       renderPass loads what the slot holds (used for the field whose CPU-written
+       frame buffer was blitted into it), renderPassClear starts every other
+       field from transparent black.  Carrying the colour across fields left
+       VDP1 trails on screen (a Sonic Jam demo kept its "ZONE 1 / ACT 1" card and
+       a trail behind every moving sprite); clearing each field reproduces the
+       GL output, which is what the other backends are compared against.  The
+       game's own erase command keeps its own pass on the slot that is on
+       display (see erase()): folding it into this pass moved it one field later
+       and made the bottom line of a boot screen blink at 30 Hz.  The
+       attachments, their formats, the subpass layouts and the clear values are
+       identical, so one set of pipelines serves both. */
     VkFramebuffer frameBuffer[2];
+    VkFramebuffer frameBufferClear[2];
     FrameBufferAttachment color[2], depth;
     VkRenderPass renderPass;
+    VkRenderPass renderPassClear;
     VkSampler sampler;
     VkDescriptorImageInfo descriptor;
   } offscreenPass;
@@ -165,6 +179,10 @@ protected:
 
   vector<VdpPipeline*> piplelines;
 
+  /* Slot the CPU-written frame buffer was blitted into during this field, or -1.
+     drawEnd() skips the per-field clear when it is the slot being drawn. */
+  int cpuBlitTarget = -1;
+
   void createCommandPool();
   VkCommandPool _command_pool = VK_NULL_HANDLE;
   std::vector<VkCommandBuffer> _command_buffers;
@@ -233,8 +251,6 @@ protected:
 
   VkBuffer _vertexBuffer;
   VkDeviceMemory _vertexBufferMemory;
-  VkBuffer _indexBuffer;
-  VkDeviceMemory _indexBufferMemory;
   VkBuffer _clearUniformBuffer;
   VkDeviceMemory _clearUniformBufferMemory;
   VkDescriptorSet _descriptorSet;
@@ -264,6 +280,11 @@ protected:
   VkDeviceMemory writeDeviceImageMemory = VK_NULL_HANDLE;
   VkImage writeImage = VK_NULL_HANDLE;
   VkDeviceMemory writeImageMemory = VK_NULL_HANDLE;
+  /* The host writes writeImage through mapped memory and the copy that follows
+     uses it as a transfer source; the layout it is actually in has to be
+     tracked so the barrier on it does not lie (UNDEFINED while it still has
+     never been submitted, TRANSFER_SRC_OPTIMAL afterwards). */
+  VkImageLayout writeImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   int writeWidth = -1;
   int writeHeight = -1;
 
@@ -271,6 +292,10 @@ protected:
 
   int msbShadowCount[2] = {};
 
-  POLYGONMODE proygonMode;
+  /* Set from the video core's polygon mode.  It used to be left uninitialised
+     until a mode *change* arrived, so the first renderer of a session ran the
+     subdivision decision on stack garbage whenever the configured mode already
+     equalled the VIDVulkan default. */
+  POLYGONMODE proygonMode = PERSPECTIVE_CORRECTION;
 
 };
