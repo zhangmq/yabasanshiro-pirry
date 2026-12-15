@@ -1437,6 +1437,16 @@ void LibretroEngineContextReset(void)
          const char *pl = getenv("YAB_PERLINE");
          if (pl != NULL && pl[0] == '0') {
             LOG_INFO("per-line: disabled by YAB_PERLINE=0 (deciline throughout)");
+         } else if (pl != NULL && pl[0] == '2') {
+            /* Test knob: per-line from the very first field, with no wall-clock
+               switch.  The timed switch depends on how many seconds of host
+               time have passed since VDP1 started drawing, so two runs can
+               change slicing at different emulated fields and diverge; a
+               field-by-field comparison has to pin the slicer from the start.
+               The shipping path below (timed switch) stays the default. */
+            g_perline_requested = 0;
+            YabauseSetDecilineMode(0);
+            LOG_INFO("per-line: pinned from the first field (YAB_PERLINE=2)");
          } else {
             g_perline_requested = 1;
             YabauseSetDecilineMode(1);
