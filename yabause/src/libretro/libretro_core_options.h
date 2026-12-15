@@ -104,7 +104,7 @@ static struct retro_core_option_v2_definition option_defs_us[] = {
       "yabasanshiro_resolution_mode",
       "Resolution Mode",
       NULL,
-      "Main screen internal resolution.",
+      "Main screen fixed-multiple raster resolution; the front end scales the frame to the window.",
       NULL,
       "video",
       {

@@ -531,15 +531,17 @@ static unsigned msg_iface_version;
 /* ------------------------------------------------------------------------- *
  * Resolution / geometry (libretro protocol)
  *
- * The engine renders the Saturn mode itself (yinit.resolution_mode =
- * RES_ORIGINAL, the standalone's -r 3), so the frame the front end gets is the
- * native mode: 320x224 / 352x224 / 352x240 / 640x480 / 704x448 (double-height
- * interlace).  The mode changes while a game runs, so this is polled once per
- * field and published with RETRO_ENVIRONMENT_SET_GEOMETRY (allowed only inside
- * retro_run) before that field is drawn.
+ * The core rasterises a field at a fixed multiple of its Saturn mode
+ * (original/2x/4x = 1/2/4): 320x224x1/2/4, 704x448x1/2/4, and so on.  The frame
+ * handed to the front end is that enlarged frame; the core does no window-fit
+ * scaling.  The front end scales the frame to its own window with whatever
+ * filter it offers.  The Saturn mode changes while a game runs, so this is
+ * polled once per field and published with RETRO_ENVIRONMENT_SET_GEOMETRY
+ * (allowed only inside retro_run) before that field is drawn.
  * ------------------------------------------------------------------------- */
-#define GEOMETRY_MAX_W 704            /* Saturn native maximum */
-#define GEOMETRY_MAX_H 512
+#define GEOMETRY_MAX_SCALE 4
+#define GEOMETRY_MAX_W (704 * GEOMETRY_MAX_SCALE)  /* Saturn native maximum x 4x */
+#define GEOMETRY_MAX_H (512 * GEOMETRY_MAX_SCALE)
 
 /* Set when the front end prefers a Vulkan context: the engine then runs the
    Vulkan renderer (yabause/src/vulkan) instead of the GL one. */
@@ -547,12 +549,31 @@ static int hw_is_vulkan;
 
 void *LibretroFrontFbo(void);
 
+/* The engine's resolution enum: RES_ORIGINAL, RES_2x or RES_4x.  The fixed
+   output multiplier is derived from it by yab_selected_resolution_scale(). */
+static int opt_resolution_mode = RES_ORIGINAL;
+
 static int game_width  = 320;         /* size the engine was last reconciled to */
 static int game_height = 224;
+static int game_scale  = 1;
 static int frame_width  = 0;          /* size published to the front end */
 static int frame_height = 0;
-static int field_width  = 0;          /* mode of the field just drawn */
+static int field_width  = 0;          /* scaled size of the field just drawn */
 static int field_height = 0;
+
+static int yab_resolution_scale(int mode)
+{
+   switch (mode) {
+   case RES_2x: return 2;
+   case RES_4x: return 4;
+   default:     return 1;
+   }
+}
+
+static int yab_selected_resolution_scale(void)
+{
+   return yab_resolution_scale(opt_resolution_mode);
+}
 
 /* Called by VIDOGLVdp2SetResolution() (vidogl.c) once per field, immediately
    after SetSaturnResolution() has applied that field's TVMD, on the render
@@ -566,7 +587,8 @@ static int field_height = 0;
    late (a 320x224 picture sampled as if it were 704x240, or vice versa).
    SetSaturnResolution() also derives GlWidth/GlHeight from
    _Ygl->screen_width/height, which still describe the previous mode, so the
-   field would be squeezed into the old rectangle; install this field's size. */
+   field would be squeezed into the old rectangle; install this field's scaled
+   size. */
 static volatile int g_mode_pending;
 void Vdp2ModeChanged(int native_w, int native_h)
 {
@@ -582,22 +604,27 @@ void Vdp2ModeChanged(int native_w, int native_h)
          front end about a rectangle the image does not have yet, so record
          the pending change and let core_apply_resolution() publish it after
          the resize, in the same field as the rebuilt image. */
-      if (native_w != game_width || native_h != game_height)
+      if (native_w != game_width || native_h != game_height ||
+          yab_selected_resolution_scale() != game_scale)
          g_mode_pending = 1;
       return;
    }
 
-   field_width  = native_w;
-   field_height = native_h;
+   {
+      const int scale = yab_selected_resolution_scale();
+      field_width  = native_w * scale;
+      field_height = native_h * scale;
+   }
 
    if (_Ygl != NULL) {
-      _Ygl->screen_width  = native_w;
-      _Ygl->screen_height = native_h;
+      _Ygl->screen_width  = field_width;
+      _Ygl->screen_height = field_height;
    }
-   GlWidth  = native_w;
-   GlHeight = native_h;
+   GlWidth  = field_width;
+   GlHeight = field_height;
 
-   if (native_w != game_width || native_h != game_height)
+   if (native_w != game_width || native_h != game_height ||
+       yab_selected_resolution_scale() != game_scale)
       g_mode_pending = 1;
 }
 
@@ -616,48 +643,60 @@ static void core_apply_resolution(void)
    VIDCore->GetNativeResolution(&nw, &nh, &interlace);
    if (nw <= 0 || nh <= 0)
       return;
-   if (!g_mode_pending && nw == game_width && nh == game_height)
-      return;
-   g_mode_pending = 0;
+   {
+      const int scale = yab_selected_resolution_scale();
+      const int out_w = nw * scale;
+      const int out_h = nh * scale;
 
-   if (hw_is_vulkan) {
-      /* The Vulkan renderer owns its targets: Resize() reaches
-         VIDVulkanResize -> VIDVulkan::resize -> Window::resize, which rebuilds
-         the renderer's offscreen targets and the images handed to the front end
-         at the new extent.  Nothing here is GL state, so the _Ygl part below is
-         skipped.  on = 1 / aspect = FULL are the values the GL path has always
-         used: the engine must not letterbox its own frame, the front end scales.
-         A mode change is applied before this field's draw, so it shows one field
-         later -- the same rule the GL path follows. */
-      VIDCore->Resize(0, 0, (unsigned)nw, (unsigned)nh, 1, FULL);
+      if (!g_mode_pending && nw == game_width && nh == game_height &&
+          scale == game_scale)
+         return;
+      g_mode_pending = 0;
+
+      if (hw_is_vulkan) {
+         /* The Vulkan renderer owns its targets: Resize() reaches
+            VIDVulkanResize -> VIDVulkan::resize -> Window::resize, which
+            rebuilds the renderer's offscreen targets and the images handed to
+            the front end at the scaled extent.  Nothing here is GL state, so
+            the _Ygl part below is skipped.  on = 1 / aspect = FULL are the
+            values the GL path has always used: the engine must not letterbox
+            its own frame, the front end scales the frame to its window. */
+         VIDCore->Resize(0, 0, (unsigned)out_w, (unsigned)out_h, 1, FULL);
+         game_width  = nw;
+         game_height = nh;
+         game_scale  = scale;
+         /* The slot images the front end samples are rebuilt by that resize;
+            record the size now so retro_run() publishes the size of the frame
+            it is about to hand over (Vdp2ModeChanged() only flags the change). */
+         field_width  = out_w;
+         field_height = out_h;
+         return;
+      }
+
+      /* on = 1, aspect = FULL: the engine must not letterbox its own frame (the
+         front end scales), and screen_width/height follow the scaled frame so
+         that SetSaturnResolution() keeps GlWidth/GlHeight at the output size. */
+      fb = (GLuint)(uintptr_t)LibretroFrontFbo();
+      if (fb == 0) {
+         g_mode_pending = 1;
+         return;
+      }
+      glBindFramebuffer(GL_FRAMEBUFFER, fb);
+      VIDCore->Resize(0, 0, (unsigned)out_w, (unsigned)out_h, 1, FULL);
+      /* YglGLInit() inside Resize re-reads the current framebuffer binding; pin
+         the front end's FBO again so the engine does not fall back to 0. */
+      _Ygl->default_fbo = fb;
+      /* Recompute _Ygl->width/height for the current mode after the resize:
+         without it the engine keeps rendering the first mode's size. */
+      YglRebuildGramebuffer();
+
       game_width  = nw;
       game_height = nh;
-      /* The slot images the front end samples are rebuilt by that resize;
-         record the size now so retro_run() publishes the size of the frame
-         it is about to hand over (Vdp2ModeChanged() only flags the change). */
-      field_width  = nw;
-      field_height = nh;
+      game_scale  = scale;
+      field_width  = out_w;
+      field_height = out_h;
       return;
    }
-
-   /* on = 1, aspect = FULL: the engine must not letterbox its own frame (the
-      front end scales), and screen_width/height follow the frame so that
-      SetSaturnResolution() keeps GlWidth/GlHeight at the frame size. */
-   fb = (GLuint)(uintptr_t)LibretroFrontFbo();
-   if (fb == 0)
-      return;
-   glBindFramebuffer(GL_FRAMEBUFFER, fb);
-   VIDCore->Resize(0, 0, (unsigned)nw, (unsigned)nh, 1, FULL);
-   /* YglGLInit() inside Resize re-reads the current framebuffer binding; pin the
-      front end's FBO again so the engine does not fall back to 0. */
-   _Ygl->default_fbo = fb;
-   /* With RES_ORIGINAL, _Ygl->width/height are only recomputed here; without it
-      the engine keeps rendering the first mode's size (hi-res modes would stay
-      at 320x224 internally even though the TVMD mode changed). */
-   YglRebuildGramebuffer();
-
-   game_width  = nw;
-   game_height = nh;
 }
 
 
@@ -866,7 +905,6 @@ enum { YAB_VF_AUTO = 0, YAB_VF_NTSC = 1, YAB_VF_PAL = 2 };
 
 static int  opt_videoformat = YAB_VF_AUTO;
 static int  opt_videoformat_latched = VIDEOFORMATTYPE_NTSC;  /* for av_info/region */
-static int  opt_resolution_mode = 3;            /* RES_ORIGINAL */
 static int  opt_polygon_mode = PERSPECTIVE_CORRECTION_PLAIN;  /* plain perspective / +subdivision / CPU tess */
 static int  opt_rbg_resolution_mode = 0;        /* RBG_RES_ORIGINAL */
 static int  opt_rbg_use_compute_shader = 1;
@@ -1150,10 +1188,11 @@ static void yab_options_apply(void)
    }
    if (opt_resolution_mode != applied_resolution) {
       applied_resolution = opt_resolution_mode;
-      /* Rebuilds the engine's framebuffers (vidogl.c VIDOGLSetSettingValueMode);
-         safe here: this thread owns the GL context and the machine thread does
-         not touch GL. */
+      /* The engine rebuilds its framebuffers at the new fixed multiple.  The
+         frame handed to the front end also changes size, so core_apply_resolution()
+         reconciles the renderer and the front-end image before this field. */
       VideoSetSetting(VDP_SETTING_RESOLUTION_MODE, opt_resolution_mode);
+      g_mode_pending = 1;
       LOG_INFO("option: resolution mode %d", opt_resolution_mode);
    }
 }
@@ -1395,6 +1434,25 @@ void LibretroEngineContextReset(void)
       ScspSetSfxVolume(opt_sfx_volume);
       SmpcSetSystemLanguage(opt_system_language);
       yab_options_seed();
+      {
+         const int scale = yab_selected_resolution_scale();
+         game_scale = scale;
+         if (hw_is_vulkan) {
+            /* The Vulkan renderer sizes the images it hands to the front end
+               only in resize(); give it the initial fixed-multiple frame now,
+               so the first field is already presented at the option's scale
+               instead of at the placeholder native size.  The first TVMD still
+               reconciles a different Saturn mode through
+               core_apply_resolution(). */
+            const int w = game_width * scale;
+            const int h = game_height * scale;
+
+            VIDCore->Resize(0, 0, (unsigned)w, (unsigned)h, 1, FULL);
+            field_width = w;
+            field_height = h;
+            g_mode_pending = 0;
+         }
+      }
       LOG_INFO("option: initial state dsp=%d cd=%d sfx=%d language=%d interlace=%d texcache=%d",
                opt_scsp_dsp, opt_cd_volume, opt_sfx_volume, opt_system_language,
                opt_interlace_half, YabGetTexcachePersist());
@@ -2171,11 +2229,18 @@ static unsigned yab_rotation(void)
 static void yab_fill_geometry(struct retro_game_geometry *geom)
 {
    memset(geom, 0, sizeof(*geom));
-   geom->base_width = (unsigned)(frame_width > 0 ? frame_width : game_width);
-   geom->base_height = (unsigned)(frame_height > 0 ? frame_height : game_height);
-   /* The front end allocates its hw-render FBO from these; understating them
-      (the old 320x240) left no room for the hi-res modes.  SET_GEOMETRY ignores
-      them, the av_info answer must carry them. */
+   {
+      /* Base is the native Saturn mode, not the fixed-multiple frame: the
+         front end sizes its window/aspect from base and allocates from max.
+         frame_width/height are the scaled frame, so divide the current scale
+         back out; it is always native * yab_selected_resolution_scale(). */
+      const int scale = yab_selected_resolution_scale();
+      geom->base_width = (unsigned)(frame_width > 0 ? frame_width / scale : game_width);
+      geom->base_height = (unsigned)(frame_height > 0 ? frame_height / scale : game_height);
+   }
+   /* The front end allocates its hw-render FBO from these.  They cover the
+      widest Saturn mode at the largest offered fixed multiple (4x); a live
+      option change can then grow the frame without a restart. */
    geom->max_width = GEOMETRY_MAX_W;
    geom->max_height = GEOMETRY_MAX_H;
    /* Saturn pixels are not square: every TV mode (320/352/704 wide) is 4:3. */
@@ -3235,6 +3300,7 @@ hw_ready:
       once the engine is running. */
    game_width = 320;
    game_height = 224;
+   game_scale = 1;
    frame_width = frame_height = 0;
    field_width = field_height = 0;
    g_mode_pending = 1;

@@ -688,13 +688,9 @@ void VIDVulkan::Vdp2DrawStart(void)
     vdp1->setVdp2Resolution(vdp2width, vdp2height);
     windowRenderer->changeResolution(vdp2width, vdp2height);
     generateOffscreenPath(vdp2width, vdp2height);
-    if (resolutionMode == RES_NATIVE) {
-      freeSubRenderTarget();
-    }
-    else {
-      freeSubRenderTarget();
+    freeSubRenderTarget();
+    if (useSubRenderTarget())
       generateSubRenderTarget(renderWidth, renderHeight);
-    }
     rebuildFrameBuffer = 0;
   }
 #ifndef __LIBRETRO__
@@ -955,38 +951,41 @@ void VIDVulkan::Vdp2DrawEnd(void)
     for (int i = 0; i < 8; i++)
       VkGpuProf::mark(_command_buffers[fi], VkGpuProf::SEG_MK0 + i);
 #endif
-    VkRenderPass field_pass = _renderer->getWindow()->GetVulkanRenderPassVariant(
-        _renderer->getWindow()->GetVulkanPassVariant(field_needs_depth_store));
-    if (resolutionMode != RES_NATIVE) {
-      VkRect2D tmp_render_area{};
-      tmp_render_area.offset.x = 0;
-      tmp_render_area.offset.y = 0;
-      tmp_render_area.extent.width = renderWidth;
-      tmp_render_area.extent.height = renderHeight;
-
-      VkRenderPassBeginInfo tmp_render_pass_begin_info{};
-      tmp_render_pass_begin_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-      tmp_render_pass_begin_info.renderPass = subRenderTarget.renderPass;
-      tmp_render_pass_begin_info.framebuffer = subRenderTarget.frameBuffer;
-      tmp_render_pass_begin_info.renderArea = tmp_render_area;
-      tmp_render_pass_begin_info.clearValueCount = clear_values.size();
-      tmp_render_pass_begin_info.pClearValues = clear_values.data();
-      vkCmdBeginRenderPass(_command_buffers[fi], &tmp_render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
-      field_pass = subRenderTarget.renderPass;
-
+    const int field_pass_variant = _renderer->getWindow()->GetVulkanPassVariant(field_needs_depth_store);
+    VkRenderPass field_pass = _renderer->getWindow()->GetVulkanRenderPassVariant(field_pass_variant);
+    /* The field renders into the intermediate target only when its raster
+       size differs from the final display rect (the standalone window path);
+       otherwise it renders straight into the front-end/window image.  Both use
+       the window's pass variants (same attachment formats, depth reference and
+       dependency set); only the attachment images differ in size.  A separate
+       pass object here would be incompatible with the pipelines built for the
+       window's pass. */
+    const bool use_sub = useSubRenderTarget();
+    VkFramebuffer field_framebuffer = use_sub
+        ? subRenderTarget.frameBuffer[field_pass_variant]
+        : _renderer->getWindow()->GetVulkanFramebufferVariant(field_pass_variant);
+    VkRect2D field_render_area = render_area;
+    if (use_sub) {
+      field_render_area.offset.x = 0;
+      field_render_area.offset.y = 0;
+      field_render_area.extent.width = renderWidth;
+      field_render_area.extent.height = renderHeight;
     }
-    else {
-      vkCmdBeginRenderPass(_command_buffers[fi], &render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
+    {
+      VkRenderPassBeginInfo field_begin = render_pass_begin_info;
+      field_begin.renderPass = field_pass;
+      field_begin.framebuffer = field_framebuffer;
+      field_begin.renderArea = field_render_area;
+      vkCmdBeginRenderPass(_command_buffers[fi], &field_begin, VK_SUBPASS_CONTENTS_INLINE);
     }
     if (vk_area_on()) g_vk_area.passes += 1.0;
     VkGpuProf::mark(_command_buffers[fi], VkGpuProf::SEG_PASS_BEGIN);
 
-    auto c = vk::CommandBuffer(_command_buffers[fi]);
     /* Plain Vulkan structs: an effect layer hands them to its helper, which
        re-applies them to the pass that resumes the field. */
     VkViewport viewport = {};
     VkRect2D scissor = {};
-    if (resolutionMode != RES_NATIVE) {
+    if (use_sub) {
       viewport.width = renderWidth;
       viewport.height = renderHeight;
       viewport.x = 0;
@@ -1166,7 +1165,8 @@ void VIDVulkan::Vdp2DrawEnd(void)
           else if (prg->effect != VdpPipeline::LAYER_EFFECT_NONE) {
             drawLayerWithEffect(_command_buffers[fi], prg, ubo, (i / 10.0f),
                                 layer_window_test, isDestinationAlpha,
-                                render_area, viewport, scissor);
+                                field_framebuffer, field_render_area,
+                                viewport, scissor);
           }
 
           // Normal mode
@@ -1202,7 +1202,7 @@ void VIDVulkan::Vdp2DrawEnd(void)
     }
 
 #ifndef __LIBRETRO__
-    if (resolutionMode == RES_NATIVE) {
+    if (!use_sub) {
       NanovgVulkanSetDevices(device, this->getPhysicalDevice(), _renderer->getWindow()->GetVulkanRenderPass(), _command_buffers[fi]);
       OSDDisplayMessages(NULL, 0, 0);
     }
@@ -1211,23 +1211,12 @@ void VIDVulkan::Vdp2DrawEnd(void)
     vkCmdEndRenderPass(_command_buffers[fi]);
     VkGpuProf::mark(_command_buffers[fi], VkGpuProf::SEG_MAIN_END);
 
-    if (resolutionMode != RES_NATIVE) {
+    if (use_sub) {
+      /* This field went into the intermediate target, so clear the whole
+         front-end image and leave it in the window pass's final layout before
+         the blit.  The clear also covers the letterbox bars the blit does not
+         write. */
       vkCmdBeginRenderPass(_command_buffers[fi], &render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
-      auto c = vk::CommandBuffer(_command_buffers[fi]);
-      vk::Viewport viewport;
-      vk::Rect2D scissor;
-      viewport.width = finalWidth;
-      viewport.height = finalHeight;
-      viewport.x = originx;
-      viewport.y = originy;
-      viewport.minDepth = 0.0f;
-      viewport.maxDepth = 1.0f;
-      c.setViewport(0, 1, &viewport);
-      scissor.extent.width = finalWidth;
-      scissor.extent.height = finalHeight;
-      scissor.offset.x = originx;
-      scissor.offset.y = originy;
-      c.setScissor(0, 1, &scissor);
       vkCmdEndRenderPass(_command_buffers[fi]);
       blitSubRenderTarget(_command_buffers[fi]);
 #ifndef __LIBRETRO__
@@ -1914,18 +1903,14 @@ void VIDVulkan::SetSettingValue(int type, int value)
     //_Ygl->aamode = value; ToDo
     break;
   case VDP_SETTING_RESOLUTION_MODE:
-#ifdef __LIBRETRO__
-    /* libretro: "original" (RES_ORIGINAL) used to render the scene into an
-       intermediate target and blit it into the front end's image every field.
-       The front end's image is already at the display size, so render the scene
-       straight into it (RES_NATIVE), which removes that target and the blit.
-       2x/4x keep the intermediate target: they are supersampling modes and
-       need a target larger than the front end's image. */
-    if (value == RES_ORIGINAL) value = RES_NATIVE;
-#endif
     if (resolutionMode != value) {
       resolutionMode = value;
-      rebuildFrameBuffer = 1; // rebuild frame buffers at the top of frame
+      /* A mode change also changes the raster size.  SetSaturnResolution()
+         only runs when the Saturn mode changes, so without this a live switch
+         would rebuild the target at the previous mode's size (2x stayed 1x,
+         4x stayed 2x).  The libretro port then resizes the front-end images
+         through core_apply_resolution() in the same field. */
+      applyResolutionMode();
     }
     break;
   case VDP_SETTING_RBG_RESOLUTION_MODE:
@@ -1988,6 +1973,45 @@ void VIDVulkan::setClearColor(float r, float g, float b)
   _clear_r = r;
   _clear_g = g;
   _clear_b = b;
+}
+
+/* The size the field is rendered into for the current resolutionMode: a fixed
+   multiple of the Saturn mode (original/2x/4x = 1/2/4), or the explicit
+   720p/1080p sizes.  finalWidth/finalHeight is the display rect.  In libretro
+   the front end is handed the frame at raster size, so finalWidth/Height are
+   passed to Resize() as the scaled size and equal renderWidth/Height; in the
+   standalone they are the window/aspect rect, so a differing raster size uses
+   the intermediate target and blit.  One mapping for both callers:
+   SetSaturnResolution() (Saturn mode changed) and SetSettingValue() (only the
+   resolution option changed). */
+void VIDVulkan::applyResolutionMode() {
+  switch (resolutionMode) {
+  case RES_NATIVE:
+    renderWidth = finalWidth;
+    renderHeight = finalHeight;
+    break;
+  case RES_4x:
+    renderWidth = vdp2width * 4;
+    renderHeight = vdp2height * 4;
+    break;
+  case RES_2x:
+    renderWidth = vdp2width * 2;
+    renderHeight = vdp2height * 2;
+    break;
+  case RES_ORIGINAL:
+    renderWidth = vdp2width;
+    renderHeight = vdp2height;
+    break;
+  case RES_720P:
+    renderWidth = 1280;
+    renderHeight = 720;
+    break;
+  case RES_1080P:
+    renderWidth = 1920;
+    renderHeight = 1080;
+    break;
+  }
+  rebuildFrameBuffer = 1;
 }
 
 void VIDVulkan::SetSaturnResolution(int width, int height) {
@@ -2096,39 +2120,7 @@ void VIDVulkan::SetSaturnResolution(int width, int height) {
 
     finalWidth = renderWidth;
     finalHeight = renderHeight;
-
-    switch (resolutionMode) {
-    case RES_NATIVE:
-      //renderWidth = GlWidth;
-      //renderHeight = GlHeight;
-      rebuildFrameBuffer = 1;
-      break;
-    case RES_4x:
-      renderWidth = vdp2width * 4;
-      renderHeight = vdp2height * 4;
-      rebuildFrameBuffer = 1;
-      break;
-    case RES_2x:
-      renderWidth = vdp2width * 2;
-      renderHeight = vdp2height * 2;
-      rebuildFrameBuffer = 1;
-      break;
-    case RES_ORIGINAL:
-      renderWidth = vdp2width;
-      renderHeight = vdp2height;
-      rebuildFrameBuffer = 1;
-      break;
-    case RES_720P:
-      renderWidth = 1280;
-      renderHeight = 720;
-      rebuildFrameBuffer = 1;
-      break;
-    case RES_1080P:
-      renderWidth = 1920;
-      renderHeight = 1080;
-      rebuildFrameBuffer = 1;
-      break;
-    }
+    applyResolutionMode();
   }
 
 }
@@ -7907,7 +7899,9 @@ void VIDVulkan::bindAndDraw(VkCommandBuffer commandBuffer, VdpPipeline * p, int 
 void VIDVulkan::drawLayerWithEffect(VkCommandBuffer commandBuffer, VdpPipeline * layer,
                                     const UniformBufferObject & ubo, float layer_depth,
                                     int window_test,
-                                    bool is_destination_alpha, const VkRect2D & render_area,
+                                    bool is_destination_alpha,
+                                    VkFramebuffer field_framebuffer,
+                                    const VkRect2D & render_area,
                                     const VkViewport & viewport, const VkRect2D & scissor) {
   /* The pass that resumes the field is built from the window's formats, on the
      first effect layer of the run. */
@@ -8001,7 +7995,9 @@ void VIDVulkan::drawLayerWithEffect(VkCommandBuffer commandBuffer, VdpPipeline *
   VkRenderPassBeginInfo resume_begin = {};
   resume_begin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
   resume_begin.renderPass = field_resume_pass;
-  resume_begin.framebuffer = _renderer->getWindow()->GetVulkanActiveFramebuffer();
+  /* Resume the field in the target it was rendering into -- the supersampled
+     target in 2x/4x, the front-end image otherwise -- not always the latter. */
+  resume_begin.framebuffer = field_framebuffer;
   resume_begin.renderArea = render_area;
   /* loadOp = LOAD for both attachments: a clear value would be ignored, and the
      count has to match the CLEAR attachments (there are none). */
@@ -8089,20 +8085,35 @@ void VIDVulkan::drawLayerWithEffect(VkCommandBuffer commandBuffer, VdpPipeline *
 void VIDVulkan::generateSubRenderTarget(int width, int height) {
 
   VkDevice device = getDevice();
-  VkPhysicalDevice physicalDevice = getPhysicalDevice();
+
+  if (width <= 0 || height <= 0)
+    return;
+  /* The pass variants the pipelines were built against must exist before a
+     framebuffer can name them. */
+  if (_renderer->getWindow()->GetVulkanRenderPass() == VK_NULL_HANDLE)
+    return;
 
   subRenderTarget.width = width;
   subRenderTarget.height = height;
 
-  // Find a suitable depth format
-  VkFormat fbDepthFormat;
-  VkBool32 validDepthFormat = vks::tools::getSupportedDepthFormat(physicalDevice, &fbDepthFormat);
-  assert(validDepthFormat);
+  const VkFormat color_format = _renderer->getWindow()->getColorFormat();
+  const VkFormat depth_format = _renderer->getWindow()->getDepthFormat();
+  VkImageAspectFlags depth_aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+  switch (depth_format) {
+  case VK_FORMAT_D16_UNORM_S8_UINT:
+  case VK_FORMAT_D24_UNORM_S8_UINT:
+  case VK_FORMAT_D32_SFLOAT_S8_UINT:
+    depth_aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    break;
+  default:
+    break;
+  }
 
-  // Color attachment
+  // Color attachment: the window's colour format, because the pipelines were
+  // built against the window's pass.
   VkImageCreateInfo image = vks::initializers::imageCreateInfo();
   image.imageType = VK_IMAGE_TYPE_2D;
-  image.format = VK_FORMAT_R8G8B8A8_UNORM;
+  image.format = color_format;
   image.extent.width = subRenderTarget.width;
   image.extent.height = subRenderTarget.height;
   image.extent.depth = 1;
@@ -8110,8 +8121,8 @@ void VIDVulkan::generateSubRenderTarget(int width, int height) {
   image.arrayLayers = 1;
   image.samples = VK_SAMPLE_COUNT_1_BIT;
   image.tiling = VK_IMAGE_TILING_OPTIMAL;
-  // We will sample directly from the color attachment
-  image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  // blitSubRenderTarget() copies this image into the front end's image.
+  image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 
   VkMemoryAllocateInfo memAlloc = vks::initializers::memoryAllocateInfo();
   VkMemoryRequirements memReqs;
@@ -8126,7 +8137,7 @@ void VIDVulkan::generateSubRenderTarget(int width, int height) {
 
   VkImageViewCreateInfo colorImageView = vks::initializers::imageViewCreateInfo();
   colorImageView.viewType = VK_IMAGE_VIEW_TYPE_2D;
-  colorImageView.format = VK_FORMAT_R8G8B8A8_UNORM;
+  colorImageView.format = color_format;
   colorImageView.subresourceRange = {};
   colorImageView.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
   colorImageView.subresourceRange.baseMipLevel = 0;
@@ -8136,24 +8147,9 @@ void VIDVulkan::generateSubRenderTarget(int width, int height) {
   colorImageView.image = subRenderTarget.color.image;
   VK_CHECK_RESULT(vkCreateImageView(device, &colorImageView, nullptr, &subRenderTarget.color.view));
 
-
-  // Create sampler to sample from the attachment in the fragment shader
-  VkSamplerCreateInfo samplerInfo = vks::initializers::samplerCreateInfo();
-  samplerInfo.magFilter = VK_FILTER_NEAREST;
-  samplerInfo.minFilter = VK_FILTER_NEAREST;
-  samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-  samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-  samplerInfo.addressModeV = samplerInfo.addressModeU;
-  samplerInfo.addressModeW = samplerInfo.addressModeU;
-  samplerInfo.mipLodBias = 0.0f;
-  samplerInfo.maxAnisotropy = 1.0f;
-  samplerInfo.minLod = 0.0f;
-  samplerInfo.maxLod = 1.0f;
-  samplerInfo.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
-  VK_CHECK_RESULT(vkCreateSampler(device, &samplerInfo, nullptr, &subRenderTarget.sampler));
-
-  // Depth stencil attachment
-  image.format = fbDepthFormat;
+  // Depth stencil attachment: the window's depth format and aspect mask, so
+  // the window's pass (and the VDP2 window masks in its stencil plane) applies.
+  image.format = depth_format;
   image.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
 
   VK_CHECK_RESULT(vkCreateImage(device, &image, nullptr, &subRenderTarget.depth.image));
@@ -8165,10 +8161,10 @@ void VIDVulkan::generateSubRenderTarget(int width, int height) {
 
   VkImageViewCreateInfo depthStencilView = vks::initializers::imageViewCreateInfo();
   depthStencilView.viewType = VK_IMAGE_VIEW_TYPE_2D;
-  depthStencilView.format = fbDepthFormat;
+  depthStencilView.format = depth_format;
   depthStencilView.flags = 0;
   depthStencilView.subresourceRange = {};
-  depthStencilView.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+  depthStencilView.subresourceRange.aspectMask = depth_aspects;
   depthStencilView.subresourceRange.baseMipLevel = 0;
   depthStencilView.subresourceRange.levelCount = 1;
   depthStencilView.subresourceRange.baseArrayLayer = 0;
@@ -8176,106 +8172,22 @@ void VIDVulkan::generateSubRenderTarget(int width, int height) {
   depthStencilView.image = subRenderTarget.depth.image;
   VK_CHECK_RESULT(vkCreateImageView(device, &depthStencilView, nullptr, &subRenderTarget.depth.view));
 
-  // Create a separate render pass for the offscreen rendering as it may differ from the one used for scene rendering
-
-  std::array<VkAttachmentDescription, 2> attchmentDescriptions = {};
-  // Color attachment
-  attchmentDescriptions[0].format = VK_FORMAT_R8G8B8A8_UNORM;
-  attchmentDescriptions[0].samples = VK_SAMPLE_COUNT_1_BIT;
-  attchmentDescriptions[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-  attchmentDescriptions[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-  attchmentDescriptions[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-  attchmentDescriptions[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-  attchmentDescriptions[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-  attchmentDescriptions[0].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-  // Depth attachment
-  attchmentDescriptions[1].format = fbDepthFormat;
-  attchmentDescriptions[1].samples = VK_SAMPLE_COUNT_1_BIT;
-  attchmentDescriptions[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-  attchmentDescriptions[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-  /* The VDP2 window masks are rasterised into this plane at the top of the pass
-     and every layer tests it (see VdpWindowTest), so it is cleared like the
-     depth; nothing reads it after the field. */
-  attchmentDescriptions[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-  attchmentDescriptions[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-  attchmentDescriptions[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-  attchmentDescriptions[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-
-  VkAttachmentReference colorReference = { 0, VK_IMAGE_LAYOUT_GENERAL/*VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL*/ };
-  VkAttachmentReference depthReference = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
-
-  VkSubpassDescription subpassDescription = {};
-  subpassDescription.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-  subpassDescription.colorAttachmentCount = 1;
-  subpassDescription.pColorAttachments = &colorReference;
-  subpassDescription.pDepthStencilAttachment = &depthReference;
-
-  // Use subpass dependencies for layout transitions
-  std::array<VkSubpassDependency, 3> dependencies;
-
-  dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-  dependencies[0].dstSubpass = 0;
-  dependencies[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-  dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-  dependencies[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-  dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-  dependencies[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-
-  dependencies[1].srcSubpass = 0;
-  dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-  dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-  dependencies[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-  dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-  dependencies[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-  dependencies[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-
-  dependencies[2].srcSubpass = 0;
-  dependencies[2].dstSubpass = 0;
-  dependencies[2].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-  dependencies[2].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-  dependencies[2].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-  dependencies[2].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-  dependencies[2].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-
-  // Create the actual renderpass
-  VkRenderPassCreateInfo renderPassInfo = {};
-  renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-  renderPassInfo.attachmentCount = static_cast<uint32_t>(attchmentDescriptions.size());
-  renderPassInfo.pAttachments = attchmentDescriptions.data();
-
-  //renderPassInfo.subpassCount = 0;
-  //renderPassInfo.pSubpasses = VK_NULL_HANDLE; // Optional
-
-
-  renderPassInfo.subpassCount = 1;
-  renderPassInfo.pSubpasses = &subpassDescription;
-  renderPassInfo.dependencyCount = static_cast<uint32_t>(dependencies.size());
-  renderPassInfo.pDependencies = dependencies.data();
-
-  VK_CHECK_RESULT(vkCreateRenderPass(device, &renderPassInfo, nullptr, &subRenderTarget.renderPass));
-
+  /* One framebuffer per variant of the window's pass, all over these two
+     attachments.  The pass objects are the window's own, so the pipelines built
+     for them stay compatible whatever load/store variant the field picks. */
   VkImageView attachments[2];
   attachments[0] = subRenderTarget.color.view;
   attachments[1] = subRenderTarget.depth.view;
-
-  VkFramebufferCreateInfo fbufCreateInfo = vks::initializers::framebufferCreateInfo();
-  fbufCreateInfo.renderPass = subRenderTarget.renderPass;
-  fbufCreateInfo.attachmentCount = 2;
-  fbufCreateInfo.pAttachments = attachments;
-  fbufCreateInfo.width = subRenderTarget.width;
-  fbufCreateInfo.height = subRenderTarget.height;
-  fbufCreateInfo.layers = 1;
-  VK_CHECK_RESULT(vkCreateFramebuffer(device, &fbufCreateInfo, nullptr, &subRenderTarget.frameBuffer));
-
-
-  VkSemaphoreCreateInfo semaphore_create_info{};
-  semaphore_create_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-  vkCreateSemaphore(device, &semaphore_create_info, nullptr, &subRenderTarget.color._render_complete_semaphore);
-
-  // Fill a descriptor for later use in a descriptor set
-  subRenderTarget.descriptor.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-  subRenderTarget.descriptor.imageView = subRenderTarget.color.view;
-  subRenderTarget.descriptor.sampler = subRenderTarget.sampler;
+  for (int v = 0; v < 5; v++) {
+    VkFramebufferCreateInfo fbufCreateInfo = vks::initializers::framebufferCreateInfo();
+    fbufCreateInfo.renderPass = _renderer->getWindow()->GetVulkanRenderPassVariant(v);
+    fbufCreateInfo.attachmentCount = 2;
+    fbufCreateInfo.pAttachments = attachments;
+    fbufCreateInfo.width = (uint32_t)subRenderTarget.width;
+    fbufCreateInfo.height = (uint32_t)subRenderTarget.height;
+    fbufCreateInfo.layers = 1;
+    VK_CHECK_RESULT(vkCreateFramebuffer(device, &fbufCreateInfo, nullptr, &subRenderTarget.frameBuffer[v]));
+  }
 
 }
 
@@ -8288,68 +8200,70 @@ void VIDVulkan::freeSubRenderTarget() {
   vkQueueWaitIdle(getVulkanQueue());
 #endif
 
-  if (subRenderTarget.sampler != VK_NULL_HANDLE) {
-    vkDestroySampler(device, subRenderTarget.sampler, nullptr); subRenderTarget.sampler = VK_NULL_HANDLE;
-  }
-  if (subRenderTarget.color.image != VK_NULL_HANDLE) {
-    vkDestroyImage(device, subRenderTarget.color.image, nullptr); subRenderTarget.color.image = VK_NULL_HANDLE;
-  }
-  if (subRenderTarget.color.mem != VK_NULL_HANDLE) {
-    vkFreeMemory(device, subRenderTarget.color.mem, nullptr); subRenderTarget.color.mem = VK_NULL_HANDLE;
+  for (int v = 0; v < 5; v++) {
+    if (subRenderTarget.frameBuffer[v] != VK_NULL_HANDLE) {
+      vkDestroyFramebuffer(device, subRenderTarget.frameBuffer[v], nullptr);
+      subRenderTarget.frameBuffer[v] = VK_NULL_HANDLE;
+    }
   }
   if (subRenderTarget.color.view != VK_NULL_HANDLE) {
     vkDestroyImageView(device, subRenderTarget.color.view, nullptr); subRenderTarget.color.view = VK_NULL_HANDLE;
   }
+  if (subRenderTarget.depth.view != VK_NULL_HANDLE) {
+    vkDestroyImageView(device, subRenderTarget.depth.view, nullptr); subRenderTarget.depth.view = VK_NULL_HANDLE;
+  }
+  if (subRenderTarget.color.image != VK_NULL_HANDLE) {
+    vkDestroyImage(device, subRenderTarget.color.image, nullptr); subRenderTarget.color.image = VK_NULL_HANDLE;
+  }
   if (subRenderTarget.depth.image != VK_NULL_HANDLE) {
     vkDestroyImage(device, subRenderTarget.depth.image, nullptr); subRenderTarget.depth.image = VK_NULL_HANDLE;
+  }
+  if (subRenderTarget.color.mem != VK_NULL_HANDLE) {
+    vkFreeMemory(device, subRenderTarget.color.mem, nullptr); subRenderTarget.color.mem = VK_NULL_HANDLE;
   }
   if (subRenderTarget.depth.mem != VK_NULL_HANDLE) {
     vkFreeMemory(device, subRenderTarget.depth.mem, nullptr); subRenderTarget.depth.mem = VK_NULL_HANDLE;
   }
-  if (subRenderTarget.depth.view != VK_NULL_HANDLE) {
-    vkDestroyImageView(device, subRenderTarget.depth.view, nullptr); subRenderTarget.depth.view = VK_NULL_HANDLE;
-  }
-  if (subRenderTarget.frameBuffer != VK_NULL_HANDLE) {
-    vkDestroyFramebuffer(device, subRenderTarget.frameBuffer, nullptr); subRenderTarget.frameBuffer = VK_NULL_HANDLE;
-  }
 
-  if (subRenderTarget.renderPass != VK_NULL_HANDLE) {
-    vkDestroyRenderPass(device, subRenderTarget.renderPass, nullptr); subRenderTarget.renderPass = VK_NULL_HANDLE;
-  }
-
+  subRenderTarget.width = -1;
+  subRenderTarget.height = -1;
 
 }
 
 void VIDVulkan::blitSubRenderTarget(VkCommandBuffer commandBuffer) {
-  VkDevice device = getDevice();
   VkImage dstImage = _renderer->getWindow()->getCurrentImage();
+  const VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+  /* The window's pass leaves its colour in this layout (GENERAL in libretro,
+     PRESENT_SRC_KHR in the standalone); both the supersampled target after its
+     field pass and the front-end image after the clear pass are in it. */
+  const VkImageLayout display_layout = _renderer->getWindow()->getColorFinalLayout();
 
-  // Transition destination image to transfer destination layout
-  vks::tools::insertImageMemoryBarrier(
-    commandBuffer,
-    dstImage,
-    0,
-    VK_ACCESS_TRANSFER_WRITE_BIT,
-    VK_IMAGE_LAYOUT_UNDEFINED,
-    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-    VK_PIPELINE_STAGE_TRANSFER_BIT,
-    VK_PIPELINE_STAGE_TRANSFER_BIT,
-    VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
-
-
-  // Transition swapchain image from present to transfer source layout
+  /* The supersampled target was left in the window pass's colour final layout
+     by the field pass; the front-end image was left in the same layout by the
+     clear pass the caller ran before this blit. */
   vks::tools::insertImageMemoryBarrier(
     commandBuffer,
     subRenderTarget.color.image,
-    VK_ACCESS_MEMORY_READ_BIT,
+    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
     VK_ACCESS_TRANSFER_READ_BIT,
-    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+    display_layout,
     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
     VK_PIPELINE_STAGE_TRANSFER_BIT,
-    VK_PIPELINE_STAGE_TRANSFER_BIT,
-    VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
+    range);
 
-  // Define the region to blit (we will blit the whole swapchain image)
+  vks::tools::insertImageMemoryBarrier(
+    commandBuffer,
+    dstImage,
+    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+    VK_ACCESS_TRANSFER_WRITE_BIT,
+    display_layout,
+    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+    VK_PIPELINE_STAGE_TRANSFER_BIT,
+    range);
+
+  // Define the region to blit (the whole supersampled image into the display rect)
   VkImageBlit imageBlitRegion{};
   imageBlitRegion.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
   imageBlitRegion.srcSubresource.layerCount = 1;
@@ -8365,7 +8279,8 @@ void VIDVulkan::blitSubRenderTarget(VkCommandBuffer commandBuffer) {
   imageBlitRegion.dstOffsets[1].y = originy + finalHeight;
   imageBlitRegion.dstOffsets[1].z = 1;
 
-  // Issue the blit command
+  /* Match the GLES default blit (nearest): this path is only the standalone
+     window fit; in libretro the front end scales the fixed-multiple frame. */
   vkCmdBlitImage(
     commandBuffer,
     subRenderTarget.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -8374,30 +8289,28 @@ void VIDVulkan::blitSubRenderTarget(VkCommandBuffer commandBuffer) {
     &imageBlitRegion,
     VK_FILTER_NEAREST);
 
-
-  // Transition destination image to general layout, which is the required layout for mapping the image memory later on
+  // Leave the front-end image in the layout the port advertises (GENERAL).
   vks::tools::insertImageMemoryBarrier(
     commandBuffer,
     dstImage,
     VK_ACCESS_TRANSFER_WRITE_BIT,
     VK_ACCESS_MEMORY_READ_BIT,
     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-    VK_IMAGE_LAYOUT_GENERAL,
+    display_layout,
     VK_PIPELINE_STAGE_TRANSFER_BIT,
     VK_PIPELINE_STAGE_TRANSFER_BIT,
-    VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
+    range);
 
-  // Transition back the swap chain image after the blit is done
+  // Put the supersampled target back in the pass's final layout for the next field.
   vks::tools::insertImageMemoryBarrier(
     commandBuffer,
     subRenderTarget.color.image,
     VK_ACCESS_TRANSFER_READ_BIT,
-    VK_ACCESS_MEMORY_READ_BIT,
+    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+    display_layout,
     VK_PIPELINE_STAGE_TRANSFER_BIT,
-    VK_PIPELINE_STAGE_TRANSFER_BIT,
-    VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
-
+    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+    range);
 
 }

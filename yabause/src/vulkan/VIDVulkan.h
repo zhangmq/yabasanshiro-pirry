@@ -326,6 +326,19 @@ protected:
   int rebuildFrameBuffer = 0;
 
   void SetSaturnResolution(int width, int height);
+  /* Sizes the intermediate target for the current resolutionMode (from
+     finalWidth/finalHeight or vdp2width/vdp2height) and flags a target rebuild.
+     This is the only place the mode -> render size mapping lives:
+     SetSaturnResolution() and SetSettingValue() both call it. */
+  void applyResolutionMode();
+  /* True when the field's raster size differs from the display rect, i.e. an
+     intermediate target is needed (standalone fixed-factor output into a
+     window).  In libretro the front end receives the field at raster size, so
+     finalWidth/Height equal renderWidth/Height and the field is drawn straight
+     into the front end's image. */
+  bool useSubRenderTarget() const {
+    return renderWidth != finalWidth || renderHeight != finalHeight;
+  }
 
 
   struct FrameBufferAttachment {
@@ -335,14 +348,20 @@ protected:
     VkSemaphore _render_complete_semaphore = VK_NULL_HANDLE;;
   };
 
+  /* The target used when the field's raster size differs from the final
+     display rect: the scene is rasterised at renderWidth x renderHeight and
+     blitted once into the window image by blitSubRenderTarget().  libretro
+     does not use it (the front-end image is already at raster size); the
+     standalone window still does.  It has the window's colour and depth formats
+     and one framebuffer per variant of the window's render pass: every pipeline
+     was built against that pass, so attachments with another format, another
+     pass structure or another dependency set are invalid usage. */
   struct SubRenderTarget {
     int32_t width = -1;
     int32_t height = -1;
-    VkFramebuffer frameBuffer = VK_NULL_HANDLE;
+    VkFramebuffer frameBuffer[5] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                     VK_NULL_HANDLE, VK_NULL_HANDLE };
     FrameBufferAttachment color, depth;
-    VkRenderPass renderPass = VK_NULL_HANDLE;
-    VkSampler sampler = VK_NULL_HANDLE;
-    VkDescriptorImageInfo descriptor;
   } subRenderTarget;
 
   void generateSubRenderTarget(int width, int height);
@@ -409,7 +428,9 @@ protected:
   void drawLayerWithEffect(VkCommandBuffer commandBuffer, VdpPipeline * layer,
                            const UniformBufferObject & ubo, float layer_depth,
                            int window_test,
-                           bool is_destination_alpha, const VkRect2D & render_area,
+                           bool is_destination_alpha,
+                           VkFramebuffer field_framebuffer,
+                           const VkRect2D & render_area,
                            const VkViewport & viewport, const VkRect2D & scissor);
   void deleteOfscreenPath();
   int checkCharAccessPenalty(int char_access, int ptn_access);
