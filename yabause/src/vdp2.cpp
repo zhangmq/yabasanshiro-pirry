@@ -1545,6 +1545,41 @@ Vdp2 * Vdp2RestoreRegs(int line, Vdp2* lines) {
    return line > 270 ? NULL : lines + line;
 }
 
+/* Debug override for the VDP2 effect tests: YAB_VDP2_FORCE=mz:0x3301,cc:0xA
+   replaces the field's MZCTL (full 16 bits) and the blur/gradation field of
+   CCCTL (bits 15-12) in the register set a renderer works from.  The games in
+   the test set either never enable mosaic or write it mid-frame, and there is
+   no homebrew test disc that this port can boot yet, so this is how the same
+   content reaches the mosaic/blur path in both the GL and the Vulkan renderer.
+   Parsed once; unset means the registers are left alone. */
+void Vdp2ApplyDebugOverrides(Vdp2 * regs) {
+   static int parsed = 0;
+   static int has_mz = 0, has_cc = 0;
+   static u16 mz = 0, cc = 0;
+
+   if (regs == NULL) return;
+
+   if (!parsed) {
+      const char * env = getenv("YAB_VDP2_FORCE");
+      parsed = 1;
+      if (env != NULL && env[0] != '\0') {
+         char * copy = strdup(env);
+         char * save = NULL;
+         char * tok;
+         for (tok = strtok_r(copy, ",", &save); tok != NULL; tok = strtok_r(NULL, ",", &save)) {
+            if (strncmp(tok, "mz:", 3) == 0) { mz = (u16)strtoul(tok + 3, NULL, 0); has_mz = 1; }
+            else if (strncmp(tok, "cc:", 3) == 0) { cc = (u16)strtoul(tok + 3, NULL, 0); has_cc = 1; }
+         }
+         free(copy);
+         if (has_mz) fprintf(stderr, "vdp2: forced MZCTL=0x%04x\n", mz);
+         if (has_cc) fprintf(stderr, "vdp2: forced CCCTL bits 15-12=0x%x\n", cc & 0xF);
+      }
+   }
+
+   if (has_mz) regs->MZCTL = mz;
+   if (has_cc) regs->CCCTL = (u16)((regs->CCCTL & 0x0FFF) | ((cc & 0xF) << 12));
+}
+
 //////////////////////////////////////////////////////////////////////////////
 int vdp1_frame = 0;
 int show_vdp1_frame = 0;

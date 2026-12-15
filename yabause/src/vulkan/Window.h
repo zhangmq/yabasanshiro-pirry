@@ -51,9 +51,18 @@ public:
   void								EndRender(std::vector<VkSemaphore> wait_semaphores);
 
   VkRenderPass	 GetVulkanRenderPass();
-  VkRenderPass   GetVulkanKeepRenderPass();
   VkFramebuffer						GetVulkanActiveFramebuffer();
+  /* depth-attachment variants of the window's pass: 0 stores the depth (the
+     passes an effect layer resumes load it), 1 leaves it in the tile memory, 2
+     does not clear it either.  Load/store ops are not part of pass
+     compatibility, so the pipelines built against GetVulkanRenderPass() work
+     with all of them; the renderer picks one per field. */
+  int								GetVulkanPassVariant(bool want_depth_store);
+  VkRenderPass						GetVulkanRenderPassVariant(int variant);
+  VkFramebuffer						GetVulkanFramebufferVariant(int variant);
   VkExtent2D							GetVulkanSurfaceSize();
+  /* The image the field is drawn into, i.e. the one the front end reads. */
+  VkImage								GetVulkanActiveImage();
   VkSwapchainKHR getSwapChain() { return _swapchain; }
   uint32_t     GetFrameBufferCount() { return _swapchain_image_count; }
   VkImageView getDepthStencilImageView() { return _depth_stencil_image_view; }
@@ -64,14 +73,29 @@ public:
   VkFormat getColorFormat() {
     return _surface_format.format;
   }
-#if defined(__ANDROID__)  
+  /* Depth format of the window's pass.  A pass the renderer creates over the
+     same attachments must use the same formats to stay compatible with the
+     pipelines built for the window's pass. */
+  VkFormat getDepthFormat() {
+    return _depth_stencil_format;
+  }
+  /* Layout the window's pass leaves the colour attachment in.  A pass that
+     resumes the field mid-frame must name this in its initialLayout, or it
+     claims the image is somewhere it is not. */
+  VkImageLayout getColorFinalLayout();
+/* The Android branch belongs to the standalone app, which owns an
+   ANativeWindow.  A libretro build takes its surface from the front end, so it
+   uses the same path as every other libretro target. */
+#if defined(__ANDROID__) && !defined(__LIBRETRO__)
   void setNativeWindow(void * nativeWindow) {
     window = (ANativeWindow*)nativeWindow;
   }
   ANativeWindow*             window;
 #else
   void setNativeWindow(void * nativeWindow) { }
+#if USE_FRAMEWORK_GLFW
   GLFWwindow * getWindowHandle() { return _glfw_window; }
+#endif
 #endif  
 
   void resize(int width, int height);
@@ -108,8 +132,13 @@ private:
 
   VkSurfaceKHR						_surface = VK_NULL_HANDLE;
   VkSwapchainKHR						_swapchain = VK_NULL_HANDLE;
-  VkRenderPass						_render_pass = VK_NULL_HANDLE;
-  VkRenderPass				   _render_pass_keep = VK_NULL_HANDLE;
+  /* [0] is the pass GetVulkanRenderPass() hands out and every pipeline is built
+     against; [1] and [2] are the same attachments and subpass with the depth
+     left in tile memory, and with it neither cleared nor stored; [3] and [4]
+     leave the colour uncleared too (probe only -- the picture keeps whatever
+     the previous field left).  See GetVulkanPassVariant(). */
+  VkRenderPass						_render_pass_variant[5] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                                    VK_NULL_HANDLE, VK_NULL_HANDLE };
 
   uint32_t							_surface_size_x = 512;
   uint32_t							_surface_size_y = 512;

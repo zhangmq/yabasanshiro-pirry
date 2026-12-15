@@ -44,9 +44,10 @@ class VdpPipelineWindow;
 
 struct WindowUbo {
   glm::mat4 model;
-  int windowBit;
 };
 
+/* One VDP2 window's geometry, rasterised into the field's stencil plane by
+   VdpPipelineWindow (see WindowRenderer::drawMask). */
 class Vdp2Window {
 
 public:
@@ -66,37 +67,29 @@ public:
   VkBuffer stagingBuffer;
   VkDeviceMemory stagingBufferMemory;
 
-  int init(int id, VIDVulkan * vulkan, VkRenderPass offscreenPass);
+  int init(int id, VIDVulkan * vulkan);
   int updateSize(int width, int height);
-  int flush(VkCommandBuffer commandBuffer);
-  int draw(VkCommandBuffer commandBuffer);
+  /* Copies the geometry generateWindowInfo() wrote into the mapped staging
+     buffer over to the device buffer, once per change. */
+  int upload(VkCommandBuffer commandBuffer);
+  /* Draws the mask.  Called for every field: the field's pass clears its stencil
+     plane, so the mask has to be rasterised again even when the window did not
+     change. */
+  int draw(VkCommandBuffer commandBuffer, VkRenderPass pass);
   int free();
 
-  bool isNeedDraw() {
+  bool isNeedUpload() {
     return (isUpdated == 1) ? true : false;
   }
 
 };
 
+/* The VDP2 windows (win0, win1), the way the GLES renderer keeps them in its
+   main framebuffer's stencil plane: the geometry goes into the field's pass
+   before the layers, and each layer tests the plane (see VdpWindowTest).  There
+   is no window target and no per-fragment mask sample: that was a separate
+   render pass plus one filtered texture fetch per layer fragment. */
 class WindowRenderer {
-
-  struct FrameBufferAttachment {
-    VkImage image;
-    VkDeviceMemory mem;
-    VkImageView view;
-  };
-  struct OffscreenPass {
-    int32_t width, height;
-    VkFramebuffer frameBuffer;
-    FrameBufferAttachment color, depth;
-    VkRenderPass renderPass;
-    VkSampler sampler;
-    VkDescriptorImageInfo descriptor;
-  } offscreenPass;
-
-  void createCommandPool();
-  VkCommandPool _command_pool = VK_NULL_HANDLE;
-  std::vector<VkCommandBuffer> command_buffers;
 
 public:
   WindowRenderer(int width, int height, VIDVulkan * vulkan);
@@ -110,17 +103,12 @@ public:
 
   void generateWindowInfo(Vdp2 * fixVdp2Regs, int which);
 
-  void flush(VkCommandBuffer cb);
-  void draw(VkCommandBuffer commandBuffer);
-
-  VkImageView getImageView() { return offscreenPass.color.view; }
-  VkSampler getSampler() { return offscreenPass.sampler; }
+  void upload(VkCommandBuffer cb);
+  void drawMask(VkCommandBuffer commandBuffer, VkRenderPass pass);
 
 protected:
-  VdpPipelineFactory * pipleLineFactory;
   uint32_t vdp2width;
   uint32_t vdp2height;
   VIDVulkan * vulkan;
   Vdp2Window window[2];
-  void prepareOffscreen();
 };

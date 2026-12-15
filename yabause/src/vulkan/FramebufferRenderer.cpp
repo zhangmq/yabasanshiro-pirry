@@ -20,12 +20,20 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 
 
 #include "FramebufferRenderer.h"
+#include "Renderer.h"
 #include "VIDVulkan.h"
 #include "VulkanTools.h"
+#include "VkShaderTexts.h"
+#include "VkShaderAot.h"
+#include "VkShaderCompile.h"
+#include "../yab_probe.h"
+#include "VkGpuProf.h"
+#include "../libretro/log.h"
 
 extern "C" {
 #include "vidshared.h"
 #include "debug.h"
+#include "vdp1.h"
 #include "vdp2.h"
 #include "yabause.h"
 #include "ygl.h"
@@ -33,46 +41,52 @@ extern "C" {
 #include "frameprofile.h"
 }
 
-#include "shaderc/shaderc.hpp"
-using shaderc::Compiler;
-using shaderc::CompileOptions;
-using shaderc::SpvCompilationResult;
 
 #include <string>
 using std::string;
 
 #include <iostream>
 
-extern "C" {
-  extern const GLchar Yglprg_vdp2_drawfb_cram_vulkan_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_no_color_col_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_destalpha_col_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_less_color_col_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_equal_color_col_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_more_color_col_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_msb_color_col_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_less_color_add_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_equal_color_add_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_more_color_add_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_msb_color_add_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_line_blend_fv[];
-  extern const GLchar Yglprg_vdp2_drawfb_line_add_fv[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_less_line_dest_alpha_fv[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_equal_line_dest_alpha_fv[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_more_line_dest_alpha_fv[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_msb_line_dest_alpha_fv[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_eiploge_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_hblank_vulkan_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_less_color_col_hblank_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_equal_color_col_hblank_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_more_color_col_hblank_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_msb_color_col_hblank_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_destalpha_col_hblank_f[];
-  extern const GLchar Yglprg_vdp2_drawfb_cram_eiploge_vulkan_f[];
+/* The shadow pass draws with this text; the text itself lives in
+   VkShaderTexts so the build-time collector writes the same bytes. */
+static const char * drawfb_shadow_f = VkShaderTexts::framebufferShadowFrag().c_str();
+
+
+/* The vertex half of every drawfb program.  createDescriptorSets() prepends the
+   shader header to it; the text lives in VkShaderTexts. */
+static const char * framebufferVertexSrc = VkShaderTexts::framebufferVertex().c_str();
+
+extern "C" void VkDumpFramebufferShaderTextsForBuild(void) {
+  size_t count = 0;
+  const VkShaderTexts::FramebufferProgram * programs =
+      VkShaderTexts::framebufferPrograms(&count);
+  for (size_t i = 0; i < count; i++) {
+    const string target = VkShaderTexts::framebufferProgramText(
+        programs[i].body, programs[i].hblank);
+    VkShaderAotDumpText(VKSC_FRAGMENT, target.c_str(), target.size());
+  }
+  VkShaderAotDumpText(VKSC_FRAGMENT, drawfb_shadow_f, strlen(drawfb_shadow_f));
+  {
+    string v = string("#version 450\n") + framebufferVertexSrc;
+    VkShaderAotDumpText(VKSC_VERTEX, v.c_str(), v.size());
+  }
 }
 
-
 void FramebufferRenderer::setupShaders() {
+
+  /* The twelve line-blend variants below are built on every start; the draw
+     paths also ask for another twenty on demand (destalpha, the four colour and
+     four add modes with and without hblank, plus the shadow program).  With
+     YAB_VK_SHADERDUMP_ALL set, write every one of those texts to the shader dump
+     so the prebuilt table covers the paths no test game happened to take -- a
+     build without shaderc then cannot run into a shader it cannot build. */
+  if (getenv("YAB_VK_SHADERDUMP_ALL") != NULL) {
+    VkDumpFramebufferShaderTextsForBuild();
+    size_t program_count = 0;
+    VkShaderTexts::framebufferPrograms(&program_count);
+    LOG_INFO("fb: dumped %u on-demand shader text(s)",
+             (unsigned)(program_count + 2));
+  }
 
   //compileShader(Yglprg_vdp2_drawfb_cram_no_color_col_f, "no_color_col",SRC_ALPHA);
   //compileShader(Yglprg_vdp2_drawfb_cram_destalpha_col_f, "destalpha_col",SRC_ALPHA);
@@ -90,43 +104,18 @@ void FramebufferRenderer::setupShaders() {
   //compileShader(Yglprg_vdp2_drawfb_line_blend_fv, "line_blend", SRC_ALPHA);
   //compileShader(Yglprg_vdp2_drawfb_line_add_fv, "line_add", SRC_ALPHA);
 
-  string a;
-
-  a = string(Yglprg_vdp2_drawfb_cram_less_line_dest_alpha_fv) + string(Yglprg_vdp2_drawfb_cram_destalpha_col_f);
-  compileShader(a.c_str(), "less_destalpha_line", SRC_ALPHA);
-
-  a = string(Yglprg_vdp2_drawfb_cram_equal_line_dest_alpha_fv) + string(Yglprg_vdp2_drawfb_cram_destalpha_col_f);
-  compileShader(a.c_str(), "equal_destalpha_line", SRC_ALPHA);
-
-  a = string(Yglprg_vdp2_drawfb_cram_more_line_dest_alpha_fv) + string(Yglprg_vdp2_drawfb_cram_destalpha_col_f);
-  compileShader(a.c_str(), "more_destalpha_line", SRC_ALPHA);
-
-  a = string(Yglprg_vdp2_drawfb_cram_msb_line_dest_alpha_fv) + string(Yglprg_vdp2_drawfb_cram_destalpha_col_f);
-  compileShader(a.c_str(), "msb_destalpha_line", SRC_ALPHA);
-
-  a = string(Yglprg_vdp2_drawfb_cram_less_color_col_f) + string(Yglprg_vdp2_drawfb_line_blend_fv);
-  compileShader(a.c_str(), "less_color_col_line", NONE);
-
-  a = string(Yglprg_vdp2_drawfb_cram_equal_color_col_f) + string(Yglprg_vdp2_drawfb_line_blend_fv);
-  compileShader(a.c_str(), "equal_color_col_line", NONE);
-
-  a = string(Yglprg_vdp2_drawfb_cram_more_color_col_f) + string(Yglprg_vdp2_drawfb_line_blend_fv);
-  compileShader(a.c_str(), "more_color_col_line", NONE);
-
-  a = string(Yglprg_vdp2_drawfb_cram_msb_color_col_f) + string(Yglprg_vdp2_drawfb_line_blend_fv);
-  compileShader(a.c_str(), "msb_color_col_line", NONE);
-
-  a = string(Yglprg_vdp2_drawfb_cram_less_color_add_f) + string(Yglprg_vdp2_drawfb_line_add_fv);
-  compileShader(a.c_str(), "less_color_add_line", NONE);
-
-  a = string(Yglprg_vdp2_drawfb_cram_equal_color_add_f) + string(Yglprg_vdp2_drawfb_line_add_fv);
-  compileShader(a.c_str(), "equal_color_add_line", NONE);
-
-  a = string(Yglprg_vdp2_drawfb_cram_more_color_add_f) + string(Yglprg_vdp2_drawfb_line_add_fv);
-  compileShader(a.c_str(), "more_color_add_line", NONE);
-
-  a = string(Yglprg_vdp2_drawfb_cram_msb_color_add_f) + string(Yglprg_vdp2_drawfb_line_add_fv);
-  compileShader(a.c_str(), "msb_color_add_line", NONE);
+  /* The line-colour variants: same list (and same order) the build-time
+     collector walks, so every one of them is in the table before a draw path
+     asks for it. */
+  {
+    size_t line_count = 0;
+    const VkShaderTexts::FramebufferLineProgram * lines =
+        VkShaderTexts::framebufferLinePrograms(&line_count);
+    for (size_t i = 0; i < line_count; i++) {
+      const string a = VkShaderTexts::framebufferLineProgramBody(lines[i]);
+      compileShader(a.c_str(), lines[i].name, (ColorClacMode)lines[i].blend);
+    }
+  }
 
 #if 0
   compileShader(Yglprg_vdp2_drawfb_cram_no_color_col_f, "hblank", NONE);
@@ -166,34 +155,12 @@ FramebufferRenderer::FramebufferRenderer(VIDVulkan * vulkan) {
 
   memset(&ubo, 0, sizeof(ubo));
 
-  vertexShaderName = R"S(
-    layout(binding = 0) uniform vdp2regs { 
-     mat4 u_mvpMatrix;   
-     float u_pri[8]; 
-     float u_alpha[8]; 
-     vec4 u_coloroffset;
-     float u_cctl;
-     float u_emu_height;
-     float u_vheight;
-     int u_color_ram_offset;
-     float u_viewport_offset;
-     int u_sprite_window;
-     float u_from;
-     float u_to;
-    } ubo;
-
-    layout(location = 0) in vec4 a_position;
-    layout(location = 1) in vec4 inColor;
-    layout(location = 2) in vec4 a_texcoord;
-
-    layout (location = 0) out vec4 v_texcoord;
-
-    void main() {
-        v_texcoord  = a_texcoord;
-        gl_Position = ubo.u_mvpMatrix * a_position;
-
-    }
-  )S";
+  /* The fragment shaders this module is paired with (the VDP2 CRAM prelude and
+     the shadow shader) take a vec2 texture coordinate, and every full-screen
+     quad only carries a 2D address, so the varying is a vec2 here as well.
+     Sending a vec4 to a vec2 input needs the maintenance4 feature and fails
+     pipeline creation on a device that does not enable it. */
+  vertexShaderName = framebufferVertexSrc;
 
 
   _vertexBuffer = 0;
@@ -223,12 +190,41 @@ void FramebufferRenderer::setup() {
   setupShaders();
 }
 
-void FramebufferRenderer::onStartFrame(Vdp2 * fixVdp2Regs, VkCommandBuffer commandBuffer) {
-  renderCount = 0;
-  updateVdp2Reg(fixVdp2Regs);
-  if (lineTexture != VK_NULL_HANDLE) {
-    perline.update(vulkan, commandBuffer);
+/* CPU side of the per-line set-up: fill the per-line buffer from this field's
+   register snapshot and decide lineTexture.  Must run before the pre-pass upload
+   (flush()) of the same field: the buffer used to be filled in onStartFrame(),
+   which runs inside the open render pass, so flush() uploaded the previous
+   field's data and the in-pass perline.update() was an illegal copy inside a
+   render pass (VUID-vkCmdCopyBufferToImage-renderpass). */
+void FramebufferRenderer::prepareFrame(Vdp2 * fixVdp2Regs) {
+  /* Per-field register dump for the interlace work: BKTAU bit15 is the per-line
+     background colour table, LNCLEN the line colour table, TVMD bits 4-5 the
+     vertical resolution mode (3 = the case the height switch clamps to 256) and
+     bits 6-7 the interlace mode; VDP1's FBCR bit3 selects the double-interlace
+     field.  Off unless YAB_VK_REGS=1. */
+  {
+    static int regs_probe = -1;
+    if (regs_probe < 0) {
+      const char *e = getenv("YAB_VK_REGS");
+      regs_probe = (e != NULL && e[0] == '1') ? 1 : 0;
+    }
+    if (regs_probe) {
+      static unsigned long long n = 0;
+      u16 tvmd = fixVdp2Regs->TVMD;
+      LOGI("vkr: regs n=%llu TVMD=%04x vres=%u il=%u BKTAU=%04x BKTAL=%04x LNCLEN=%04x FBCR=%04x",
+           ++n, tvmd, (unsigned)((tvmd >> 4) & 3), (unsigned)((tvmd >> 6) & 3),
+           fixVdp2Regs->BKTAU, fixVdp2Regs->BKTAL, fixVdp2Regs->LNCLEN,
+           (unsigned)Vdp1Regs->FBCR);
+    }
   }
+  updateVdp2Reg(fixVdp2Regs);
+}
+
+void FramebufferRenderer::onStartFrame(Vdp2 * fixVdp2Regs, VkCommandBuffer commandBuffer) {
+  /* The per-line data was uploaded before the pass (prepareFrame + flush); a copy
+     recorded here would be inside the render pass, which is illegal. */
+  (void)fixVdp2Regs;
+  (void)commandBuffer;
 }
 
 void FramebufferRenderer::onEndFrame() {
@@ -263,11 +259,14 @@ void FramebufferRenderer::updateVdp2Reg(Vdp2 * fixVdp2Regs) {
 
     if (perline.dynamicBuf == nullptr) {
       perline.create(vulkan, 512, 1 + 8 + 8);
+      /* Positions the loop below never writes must stay at a known value: the
+         change check in flush() compares the whole buffer. */
+      memset(perline.dynamicBuf, 0, sizeof(u32) * 512 * (1 + 8 + 8));
     }
     linebuf = perline.dynamicBuf;
     for (line = 0; line < vulkan->vdp2height; line++) {
       linebuf[line] = 0xFF000000;
-      Vdp2 * lVdp2Regs = &Vdp2Lines[line >> line_shift];
+      Vdp2 * lVdp2Regs = &Vdp2LinesRender[line >> line_shift];
 
       u8 *cclist = (u8 *)&lVdp2Regs->CCRSA;
       u8 *prilist = (u8 *)&lVdp2Regs->PRISA;
@@ -320,6 +319,11 @@ void FramebufferRenderer::updateVdp2Reg(Vdp2 * fixVdp2Regs) {
       }
     }
     lineTexture = perline.imageView;
+    /* The copy in flush() forces a layout transition on the image the VDP2
+       shaders sample; doing that every field is expensive on the handheld.
+       Upload only when this field's data actually differs. */
+    perlineDirty = (_perlinePrev == nullptr) ||
+                   memcmp(_perlinePrev, linebuf, sizeof(u32) * 512 * (1 + 8 + 8)) != 0;
   }
   else
   {
@@ -419,13 +423,14 @@ void FramebufferRenderer::drawWithDestAlphaMode(Vdp2 * fixVdp2Regs, VkCommandBuf
     if (i > maxpri) break;
     if ((i + 1) < minpri) continue;
 
+    const int slot = allocRenderSlot();
     void* data;
-    vkMapMemory(device, ubuffer[renderCount].mem, 0, sizeof(ubo), 0, &data);
+    vkMapMemory(device, ubuffer[slot].mem, 0, sizeof(ubo), 0, &data);
     memcpy(data, &ubo, sizeof(ubo));
-    vkUnmapMemory(device, ubuffer[renderCount].mem);
-    updateDescriptorSets(renderCount);
+    vkUnmapMemory(device, ubuffer[slot].mem);
+    updateDescriptorSets(slot);
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-      _pipelineLayout, 0, 1, &_descriptorSet[this->renderCount], 0, nullptr);
+      _pipelineLayout, 0, 1, &_descriptorSet[slot], 0, nullptr);
 
 
     if (((fixVdp2Regs->CCCTL >> 6) & 0x01) == 0x01) {
@@ -502,8 +507,6 @@ void FramebufferRenderer::drawWithDestAlphaMode(Vdp2 * fixVdp2Regs, VkCommandBuf
 
     vkCmdDrawIndexed(commandBuffer, indices.size(), 1, 0, 0, 0);
 
-    renderCount++;
-
   }
 }
 
@@ -516,15 +519,16 @@ void FramebufferRenderer::draw(Vdp2 * fixVdp2Regs, VkCommandBuffer commandBuffer
   ubo.from = from / 10.0f;
   ubo.to = to / 10.0f;
 
+  const int slot = allocRenderSlot();
   void* data;
-  vkMapMemory(device, ubuffer[renderCount].mem, 0, sizeof(ubo), 0, &data);
+  vkMapMemory(device, ubuffer[slot].mem, 0, sizeof(ubo), 0, &data);
   memcpy(data, &ubo, sizeof(ubo));
-  vkUnmapMemory(device, ubuffer[renderCount].mem);
+  vkUnmapMemory(device, ubuffer[slot].mem);
 
-  updateDescriptorSets(renderCount);
+  updateDescriptorSets(slot);
 
   vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-    _pipelineLayout, 0, 1, &_descriptorSet[this->renderCount], 0, nullptr);
+    _pipelineLayout, 0, 1, &_descriptorSet[slot], 0, nullptr);
 
   //----------------------------------------------------------------------------------
   VkPipeline pgid = findShader("no_color_col", Yglprg_vdp2_drawfb_cram_no_color_col_f, NONE);
@@ -723,8 +727,6 @@ void FramebufferRenderer::draw(Vdp2 * fixVdp2Regs, VkCommandBuffer commandBuffer
     0, VK_INDEX_TYPE_UINT16);
 
   vkCmdDrawIndexed(commandBuffer, indices.size(), 1, 0, 0, 0);
-
-  renderCount++;
 }
 
 
@@ -737,59 +739,17 @@ void FramebufferRenderer::drawShadow(Vdp2 * fixVdp2Regs, VkCommandBuffer command
   ubo.from = from / 10.0f;
   ubo.to = to / 10.0f;
 
+  const int slot = allocRenderSlot();
   void* data;
-  vkMapMemory(device, ubuffer[renderCount].mem, 0, sizeof(ubo), 0, &data);
+  vkMapMemory(device, ubuffer[slot].mem, 0, sizeof(ubo), 0, &data);
   memcpy(data, &ubo, sizeof(ubo));
-  vkUnmapMemory(device, ubuffer[renderCount].mem);
+  vkUnmapMemory(device, ubuffer[slot].mem);
 
 
-  updateDescriptorSets(renderCount);
+  updateDescriptorSets(slot);
 
   vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-    _pipelineLayout, 0, 1, &_descriptorSet[this->renderCount], 0, nullptr);
-
-  const GLchar drawfb_shadow_f[] =
-#if defined(_OGLES3_)
-    "#version 310 es \n"
-    "precision highp sampler2D; \n"
-    "precision highp float;\n"
-#else
-    "#version 430 \n"
-#endif
-    "layout(binding = 0) uniform vdp2regs { \n"
-    " mat4 matrix; \n"
-    " float u_pri[8]; \n"
-    " float u_alpha[8]; \n"
-    " vec4 u_coloroffset;\n"
-    " float u_cctl; \n"
-    " float u_emu_height; \n"
-    " float u_vheight; \n"
-    " int u_color_ram_offset; \n"
-    " float u_viewport_offset; \n"
-    " int u_sprite_window; \n"
-    " float u_from;\n"
-    " float u_to;\n"
-    "}; \n"
-    "layout(binding = 1) uniform highp sampler2D s_vdp1FrameBuffer;\n"
-    "layout(binding = 2) uniform sampler2D s_color; \n"
-    "layout(binding = 3) uniform sampler2D s_line; \n"
-    "layout(location = 0) in vec2 v_texcoord;\n"
-    "layout(location = 0) out vec4 fragColor;\n"
-    "void main()\n"
-    "{\n"
-    "  vec2 addr = v_texcoord;\n"
-    "  highp vec4 fbColor = texture(s_vdp1FrameBuffer,addr);\n"
-    "  int additional = int(fbColor.a * 255.0);\n"
-    "  if( (additional & 0x80) == 0 ){ discard; } // show? \n"
-    "  highp float depth = u_pri[ (additional&0x07) ];\n"
-    "  if( (additional & 0x40) != 0 && fbColor.b != 0.0 ){  // index color and shadow? \n"
-    "    fragColor = vec4(0.0,0.0,0.0,0.5);\n"
-    "  }else{ // direct color \n"
-    "    discard;\n"
-    "  } \n"
-    "  gl_FragDepth = depth;\n"
-    "}\n";
-
+    _pipelineLayout, 0, 1, &_descriptorSet[slot], 0, nullptr);
 
   //----------------------------------------------------------------------------------
   VkPipeline pgid = findShader("shadow", drawfb_shadow_f, SRC_ALPHA);
@@ -807,8 +767,6 @@ void FramebufferRenderer::drawShadow(Vdp2 * fixVdp2Regs, VkCommandBuffer command
     0, VK_INDEX_TYPE_UINT16);
 
   vkCmdDrawIndexed(commandBuffer, indices.size(), 1, 0, 0, 0);
-
-  renderCount++;
 }
 
 
@@ -895,6 +853,7 @@ static std::vector<char> readFile(const std::string& filename) {
 VkPipeline FramebufferRenderer::compileShader(const char * code, const char * name, enum ColorClacMode c) {
 
   VkDevice device = vulkan->getDevice();
+  const auto started = std::chrono::steady_clock::now();
 
   string sname = string(name);
 
@@ -904,41 +863,35 @@ VkPipeline FramebufferRenderer::compileShader(const char * code, const char * na
     target = string(code);
   }
   else {
-    if (sname.find("hblank") != string::npos) {
-      target = Yglprg_vdp2_drawfb_hblank_vulkan_f;
-    }
-    else {
-      target = Yglprg_vdp2_drawfb_cram_vulkan_f;
-    }
-
-    target += string(code);
-    target += Yglprg_vdp2_drawfb_cram_eiploge_vulkan_f;
+    target = VkShaderTexts::framebufferProgramText(
+        code, sname.find("hblank") != string::npos);
   }
 
 
-  LOGI("%s%s", "compiling: ", name);
+  /* Prebuilt module for this exact text: the twelve line-blend variants below
+     are assembled and compiled on every start, which alone is ~2.5 s on a
+     low-end CPU.  The fallback keeps a shader that is not in the table
+     working, one compile, exactly as before. */
+  const uint32_t * spirv = NULL;
+  uint32_t spirv_words = 0;
+  std::vector<uint32_t> data;
 
-  Compiler compiler;
-  CompileOptions options;
-  options.SetOptimizationLevel(shaderc_optimization_level_performance);
-  //options.SetOptimizationLevel(shaderc_optimization_level_zero);
-  SpvCompilationResult result = compiler.CompileGlslToSpv(
-    target,
-    shaderc_fragment_shader,
-    name,
-    options);
-
-  LOGI("%s%d\n", " erros: ", (int)result.GetNumErrors());
-  if (result.GetNumErrors() != 0) {
-    LOGI("%s%s\n", "messages", result.GetErrorMessage().c_str());
-    throw std::runtime_error("failed to create shader module!");
+  if (VkShaderAotFind(VKSC_FRAGMENT, target.c_str(), target.size(),
+                      &spirv, &spirv_words) == 0) {
+    LOGI("%s%s", "compiling: ", name);
+    long long compiled_ms = 0;
+    if (VkShaderCompileToSpirv(VKSC_FRAGMENT, target, name, &data, &compiled_ms) == 0) {
+      throw std::runtime_error("failed to create shader module!");
+    }
+    LOGI("shader %s compiled in %lld ms", name, compiled_ms);
+    spirv = data.data();
+    spirv_words = (uint32_t)data.size();
   }
-  std::vector<uint32_t> data = { result.cbegin(), result.cend() };
 
   VkShaderModuleCreateInfo createInfo = {};
   createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-  createInfo.codeSize = data.size() * sizeof(uint32_t);
-  createInfo.pCode = data.data();
+  createInfo.codeSize = spirv_words * sizeof(uint32_t);
+  createInfo.pCode = spirv;
   VkShaderModule shaderModule;
   if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
     throw std::runtime_error("failed to create shader module!");
@@ -1023,11 +976,24 @@ VkPipeline FramebufferRenderer::compileShader(const char * code, const char * na
   pipelineInfo.basePipelineIndex = -1; // Optional
 
   VkPipeline graphicsPipeline;;
-  if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &graphicsPipeline) != VK_SUCCESS) {
+  {
+    const double t0_ = VkGpuProf::nowMs();
+    const VkResult pr_ = vkCreateGraphicsPipelines(device, yabVkPipelineCacheFor(device), 1, &pipelineInfo, nullptr, &graphicsPipeline);
+    yab_pipe_ms += VkGpuProf::nowMs() - t0_;
+    yab_pipe_n++;
+    (void)pr_;
+  }
+  if (graphicsPipeline == VK_NULL_HANDLE) {
     throw std::runtime_error("failed to create graphics pipeline!");
   }
 
   pipelines[name] = graphicsPipeline;
+
+  /* Startup creates twelve of these; with the shaders prebuilt this line is
+     where the rest of the first-frame cost can be seen. */
+  LOG_DEBUG("vk: framebuffer pipeline '%s' built in %lld ms", name,
+            (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started).count());
 
   return graphicsPipeline;
 
@@ -1144,27 +1110,27 @@ void FramebufferRenderer::createDescriptorSets() {
     }
   }
 
-  Compiler compiler;
-  CompileOptions options;
-  options.SetOptimizationLevel(shaderc_optimization_level_performance);
-  //options.SetOptimizationLevel(shaderc_optimization_level_zero);
-  SpvCompilationResult result = compiler.CompileGlslToSpv(
-    get_shader_header() + vertexShaderName,
-    shaderc_vertex_shader,
-    "framebuffer",
-    options);
-
-  std::cout << " erros: " << result.GetNumErrors() << std::endl;
-  if (result.GetNumErrors() != 0) {
-    std::cout << "messages: " << result.GetErrorMessage() << std::endl;
-    throw std::runtime_error("failed to create shader module!");
+  /* Same treatment as the fragment shaders: the full-screen quad's vertex
+     shader is static text too. */
+  string vtarget = get_shader_header() + vertexShaderName;
+  const uint32_t * vspirv = NULL;
+  uint32_t vspirv_words = 0;
+  std::vector<uint32_t> vdata;
+  if (VkShaderAotFind(VKSC_VERTEX, vtarget.c_str(), vtarget.size(),
+                      &vspirv, &vspirv_words) == 0) {
+    long long compiled_ms = 0;
+    if (VkShaderCompileToSpirv(VKSC_VERTEX, vtarget, "framebuffer", &vdata, &compiled_ms) == 0) {
+      throw std::runtime_error("failed to create shader module!");
+    }
+    LOGI("shader framebuffer vertex compiled in %lld ms", compiled_ms);
+    vspirv = vdata.data();
+    vspirv_words = (uint32_t)vdata.size();
   }
-  std::vector<uint32_t> data = { result.cbegin(), result.cend() };
 
   VkShaderModuleCreateInfo createInfo = {};
   createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-  createInfo.codeSize = data.size() * sizeof(uint32_t);
-  createInfo.pCode = data.data();
+  createInfo.codeSize = vspirv_words * sizeof(uint32_t);
+  createInfo.pCode = vspirv;
   if (vkCreateShaderModule(device, &createInfo, nullptr, &_vertShaderModule) != VK_SUCCESS) {
     throw std::runtime_error("failed to create shader module!");
   }
@@ -1406,7 +1372,14 @@ void FramebufferRenderer::createDescriptorSets() {
   pipelineInfo.basePipelineHandle = VK_NULL_HANDLE; // Optional
   pipelineInfo.basePipelineIndex = -1; // Optional
 
-  if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &_graphicsPipeline) != VK_SUCCESS) {
+  {
+    const double t0_ = VkGpuProf::nowMs();
+    const VkResult pr_ = vkCreateGraphicsPipelines(device, yabVkPipelineCacheFor(device), 1, &pipelineInfo, nullptr, &_graphicsPipeline);
+    yab_pipe_ms += VkGpuProf::nowMs() - t0_;
+    yab_pipe_n++;
+    (void)pr_;
+  }
+  if (_graphicsPipeline == VK_NULL_HANDLE) {
     throw std::runtime_error("failed to create graphics pipeline!");
   }
 #endif

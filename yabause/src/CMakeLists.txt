@@ -147,6 +147,11 @@ if (IOS)
 	# iOS can't use compute shader
 else ()
 	set(yabause_SOURCES ${yabause_SOURCES} ygl_texture.cpp)
+	# The VDP2 draw-frame-buffer and rotation-background shader texts are shared
+	# with the Vulkan renderer (and with the build-time shader-table collector),
+	# so their definitions live in one file that every build compiles.  It needs
+	# no Vulkan or GL header, only the C++ standard library.
+	set(yabause_SOURCES ${yabause_SOURCES} vulkan/VkShaderTexts.cpp)
 endif ()
 
 option(YAB_WANT_SH2_CACHE "Enable Sh2 cache emulation" OFF)
@@ -837,6 +842,11 @@ set( VULKAN_SOURCES
  vulkan/VdpPipeline.cpp
  vulkan/VdpPipelineFactory.h
  vulkan/VdpPipelineFactory.cpp
+ vulkan/VkShaderAot.cpp
+ vulkan/VkShaderAot.h
+ vulkan/VkShaderBlobs.h
+ vulkan/VkShaderCompile.h
+ vulkan/VkShaderCompileShaderc.cpp
  vulkan/RBGGeneratorVulkan.h
  vulkan/VulkanScene.cpp
  vulkan/VulkanScene.h

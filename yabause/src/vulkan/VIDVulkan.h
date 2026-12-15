@@ -52,13 +52,6 @@ struct UniformBufferObject {
   glm::mat4 mvp;
   glm::vec4 color_offset;
   int blendmode;
-  int offsetx;
-  int offsety;
-  int windowWidth;
-  int windowHeight;
-  int winmask;
-  int winflag;
-  int winmode;
   float emu_height;
   float vheight;
   float viewport_offset;
@@ -140,6 +133,26 @@ public:
     vdp2draw_struct * input,
     CharTexture * output,
     float * colors, TextureCache * c, int cash_flg);
+
+  /* Fixed atlas position for full-frame content that is rewritten every field
+     (port of YglQuadSlot): see the definition in VIDVulkan.cpp.  Returns 1 when
+     the caller has to raster into *texture, 0 when the stored slot content was
+     still valid and only the quad was emitted (quad_only). */
+  int genSlotPolygon(
+    VdpPipeline ** pipleLine,
+    vdp2draw_struct * input,
+    CharTexture * texture,
+    uint64_t key,
+    int quad_only = 0);
+
+  /* NBG0/NBG1 per-line sites: signature check + quad + raster (or skip). */
+  int genSlotPerLine(
+    VdpPipeline ** pipleLine,
+    vdp2draw_struct * slot_info,
+    vdp2draw_struct * raster_info,
+    CharTexture * texture,
+    uint64_t key,
+    int site);
 
   void onUpdateColorRamWord(u32 addr);
 
@@ -232,6 +245,9 @@ protected:
   bool rotate_screen = false;
 
   int _vdp2_interlace = 0;
+  /* False until Vdp2SetResolution() has seen a real TVMD: the port's geometry
+     poll must not publish the constructor's provisional 320x240. */
+  bool _mode_known = false;
   int _nbg0priority = 0;
   int _nbg1priority = 0;
   int _nbg2priority = 0;
@@ -341,6 +357,13 @@ protected:
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
+    /* The window's colour and depth formats, and a depth attachment in the
+       subpass: a layer is drawn here with the program the window's pass is
+       built for, and a pass without the depth reference is not compatible with
+       it (VUID-vkCmdDrawIndexed-renderPass-02684). */
+    VkImage depthImage = VK_NULL_HANDLE;
+    VkDeviceMemory depthMem = VK_NULL_HANDLE;
+    VkImageView depthView = VK_NULL_HANDLE;
     VkRenderPass renderPass = VK_NULL_HANDLE;
     VkSampler sampler = VK_NULL_HANDLE;
     VkDescriptorImageInfo descriptor;
@@ -354,16 +377,40 @@ protected:
     VkDeviceMemory vertexBufferMemory = VK_NULL_HANDLE;
     VkBuffer indexBuffer = VK_NULL_HANDLE;
     VkDeviceMemory indexBufferMemory = VK_NULL_HANDLE;
-    VdpPipelineBlit * blit;
-    VdpPipelineMosaic * mosaic;
+    /* The effect programs, GLES's YglBlit*: a quad over the whole field that
+       reads the offscreen target and writes the field pass.  One per effect,
+       with the destination-alpha variant of the per-line one. */
+    VdpPipelineMosaic * mosaic[BLIT_BLEND_COUNT] = {};
+    VdpPipelinePerLine * perline = nullptr;
+    VdpPipelinePerLineDst * perlineDestination = nullptr;
+    VdpPipelineBlur * blur[BLIT_BLEND_COUNT] = {};
   } offscreenRenderer;
 
 
+  /* The pass a VDP2 effect resumes the field in: same attachments and subpass as
+     the window's pass, but loadOp = LOAD.  A layer that needs the offscreen
+     target is drawn there and the field continues afterwards; Vulkan bakes the
+     loadOp into the pass, so "bind the target again" needs this second object
+     (GLES does the same with glBindFramebuffer(targetfbo)).  Created on first
+     use, destroyed in deInit(). */
+  VkRenderPass field_resume_pass = VK_NULL_HANDLE;
+  void createFieldResumePass();
+
   void generateOffscreenPath(int width, int height);
   void generateOffscreenRenderer();
-  void renderToOffecreenTarget(VkCommandBuffer commandBuffer, VdpPipeline * render);
-  void renderEffectToMainTarget(VkCommandBuffer commandBuffer, const UniformBufferObject & ubo, int mode);
-  void renderWithLineEffectToMainTarget(VdpPipeline * p, VkCommandBuffer commandBuffer, const UniformBufferObject & ubo, VkImageView lineinfo);
+  /* Binds a program's descriptor set, program, vertex and index buffer and
+     draws its polygons.  The caller owns the UBO and the descriptor update. */
+  void bindAndDraw(VkCommandBuffer commandBuffer, VdpPipeline * p,
+                   int windowTest = VDP_WINDOW_TEST_NONE);
+  /* GLES's two-step effect draw for one layer: the layer into the offscreen
+     target (Ygl_useTmpBuffer) and then the effect quad into the field pass
+     (YglBlit*).  Returns with the field pass begun again.  layer_depth is the
+     clip-space z of the quad, which keeps the field's depth staircase intact. */
+  void drawLayerWithEffect(VkCommandBuffer commandBuffer, VdpPipeline * layer,
+                           const UniformBufferObject & ubo, float layer_depth,
+                           int window_test,
+                           bool is_destination_alpha, const VkRect2D & render_area,
+                           const VkViewport & viewport, const VkRect2D & scissor);
   void deleteOfscreenPath();
   int checkCharAccessPenalty(int char_access, int ptn_access);
 

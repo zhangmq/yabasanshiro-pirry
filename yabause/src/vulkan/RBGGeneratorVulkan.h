@@ -49,13 +49,17 @@ public:
 
   void updateDescriptorSets(int id);
 
-  VkSemaphore getCompleteSemaphore() {
-    if (tex_surface[0].rendered) {
-      tex_surface[0].rendered = false;
-      return static_cast<VkSemaphore>(semaphores.complete);
+  /* One completion semaphore per target image: a field can submit both rotation
+     layers, and a binary semaphore must not be signalled a second time before the
+     first signal has been waited.  The caller collects both. */
+  VkSemaphore getCompleteSemaphore(int index) {
+    if (index < 0 || index > 1)
+      return VK_NULL_HANDLE;
+    if (tex_surface[index].rendered) {
+      tex_surface[index].rendered = false;
+      return static_cast<VkSemaphore>(semaphores.complete[index]);
     }
     return VK_NULL_HANDLE;
-
   }
 
 protected:
@@ -105,8 +109,14 @@ protected:
 
   struct Semaphores {
     vk::Semaphore ready = nullptr;
-    vk::Semaphore complete = nullptr;
+    vk::Semaphore complete[2] = { nullptr, nullptr };
   } semaphores;
+
+  /* Completion of our own last compute submission.  The queue belongs to the
+     front end, so waiting the whole queue (vkQueueWaitIdle) would wait its
+     present as well; this fence covers only the submission that reads the
+     buffers we are about to refill. */
+  vk::Fence fence = nullptr;
 
   vk::Pipeline compile_color_dot(const char * base[], int size, const char * color, const char * dot);
 

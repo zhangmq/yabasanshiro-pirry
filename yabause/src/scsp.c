@@ -161,6 +161,9 @@ int use_new_scsp = 0;
    `sound dsp`); the menu toggles it live. With the DSP off, DSP-only slots (DISDL 0, IMXL > 0, e.g. Grandia
    music) are output dry at the IMXL level so nothing goes silent. */
 int g_scsp_dsp_off = 1;
+/* Front end entry point for the same switch (core option / menu).  The mixer
+   keeps loading the int directly: it is read per sample. */
+void ScspSetDspEnabled(int enabled) { g_scsp_dsp_off = enabled ? 0 : 1; }
 #ifdef __LIBRETRO__
 /* Audio level probe (2026-11-13, read-only).  "Some titles play too quietly"
    needs to be split into the paths that carry the sound: the dry slot mix, the

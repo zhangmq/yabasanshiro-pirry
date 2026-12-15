@@ -37,6 +37,23 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 
 class Window;
 
+/* Driver pipeline cache, shared by every pipeline the renderer creates for a
+   device, and persisted across launches.
+
+   Creating a pipeline makes the driver compile it.  On this device that is
+   ~4 ms each and ~145 ms for the 34 pipelines a field needs, on *every* launch:
+   the driver keeps nothing between runs unless the application hands back the
+   cache blob it got.  The GLES driver caches its programs on disk by itself, so
+   without this the two backends do not even start from the same place.
+
+   The blob is opaque and driver-specific: a stale one is not an error, the
+   driver ignores what it cannot use, so a corrupt or foreign file costs nothing
+   but the read.  The path comes from the front end's save directory (see
+   yabVkPipelineCacheSetPath); with no path set, nothing is persisted. */
+VkPipelineCache yabVkPipelineCacheFor(VkDevice device);
+void yabVkPipelineCacheSetPathProvider(const char *(*provider)(void));
+void yabVkPipelineCacheSave(VkDevice device);
+
 class Renderer
 {
 public:

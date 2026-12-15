@@ -27,3 +27,4 @@ AGENTS.md
 # Runtime output of local (standalone) runs: written to the CWD
 /cfg/
 /nvram/
+yabause/src/vulkan/VkShaderBlobs.h

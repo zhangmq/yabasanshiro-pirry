@@ -20,17 +20,26 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 
 #include "Vdp1Renderer.h"
 #include "VIDVulkan.h"
+#include "../libretro/log.h"
+#include <string.h>
 #include "VulkanInitializers.hpp"
 #include "VulkanTools.h"
 #include "TextureManager.h"
 #include "VertexManager.h"
 #include "VdpPipelineFactory.h"
 #include "VdpPipeline.h"
+#include "Renderer.h"
+#include "../yab_probe.h"
 
-#include "shaderc/shaderc.hpp"
-using shaderc::Compiler;
-using shaderc::CompileOptions;
-using shaderc::SpvCompilationResult;
+#include "VkShaderTexts.h"
+#include "VkShaderAot.h"
+#include "VkGpuProf.h"
+#include "VkShaderCompile.h"
+#include "../vdp1_tess.h"
+
+#include <chrono>
+#include <stdio.h>
+
 
 #define GLM_FORCE_RADIANS
 //#define GLM_FORCE_DEPTH_ZERO_TO_ONE
@@ -50,7 +59,33 @@ using shaderc::SpvCompilationResult;
 #define IS_HALF_LUMINANCE(a)   ((a&0x03)==0x02)
 #define IS_REPLACE_OR_HALF_TRANSPARENT(a) ((a&0x03)==0x03)
 
+/* TEMPORARY probe: the quad area the sprite pass asks for, per field.  It
+   decides whether a backend that reports more fill time is drawing more pixels
+   or drawing the same pixels more slowly. */
+static double g_vdp1area_q, g_vdp1area_px, g_vdp1area_fields;
+static int g_vdp1area_on = -1;
+
 #define FB_COLOR_FORMAT VK_FORMAT_R8G8B8A8_UNORM
+
+/* Optional dump of the VDP1 quads that go through genPolygon(), enabled with
+   YAB_VK_TESSDUMP=<path>.  One "F <field>" line at the start of every VDP1
+   field, then one "Q ..." line per quad with the data the emission path uses
+   (subdivision count, dst, has-colors, size and the four sprite vertices).
+   Used to replay real workloads in a standalone benchmark; off by default. */
+static FILE *g_qdump = NULL;
+static int   g_qdump_ready = 0;
+static unsigned long long g_qdump_field = 0;
+
+static FILE *qdump_file(void) {
+  if (!g_qdump_ready) {
+    const char *p;
+    g_qdump_ready = 1;
+    p = getenv("YAB_VK_TESSDUMP");
+    if (p != NULL && p[0] != '\0') g_qdump = fopen(p, "w");
+  }
+  return g_qdump;
+}
+
 
 //#define ATLAS_BIAS (0)
 
@@ -81,10 +116,33 @@ extern "C" int YglCalcTextureQ(float   *pnts, float *q);
 #endif
 
 
+/* Source range of this sprite's texels in VDP1 VRAM, for the texture cache's
+   freshness check (same convention as the GLES path, vidogl.c: conservatively the
+   16bpp size; in LUT colour mode the content also depends on the 32-byte colour
+   table at CMDCOLR<<3). */
+extern u32 g_vdp1_decode_gen;
+
+static void SetVdp1Source(TextureManager * tm, const vdp1cmd_struct & cmd) {
+  u32 s_w = ((cmd.CMDSIZE >> 8) & 0x3F) * 8;
+  u32 s_h = cmd.CMDSIZE & 0xFF;
+  u32 s_len = s_w * s_h * 2;
+  if (s_len == 0) s_len = 32;
+  if (((cmd.CMDPMOD >> 3) & 0x7) == 1)
+    tm->setSource((cmd.CMDSRCA << 3) & 0x7FFFF, s_len,
+                  ((u32)cmd.CMDCOLR << 3) & 0x7FFFF, 32, YGL_TEXSRC_VDP1);
+  else
+    tm->setSource((cmd.CMDSRCA << 3) & 0x7FFFF, s_len, 0, 0, YGL_TEXSRC_VDP1);
+}
+
 Vdp1Renderer::Vdp1Renderer(int width, int height, VIDVulkan * vulkan) {
   this->vulkan = vulkan;
   this->width = width;
   this->height = height;
+
+  /* The struct is a bag of Vulkan handles and flags: prepareOffscreen() keeps the
+     render pass across resolution changes (it depends on the attachment formats,
+     not on the extent), so "not created yet" has to be a defined value. */
+  memset(&offscreenPass, 0, sizeof(offscreenPass));
 
   cpuFramebufferWriteCount[0] = 0;
   cpuFramebufferWriteCount[1] = 0;
@@ -92,12 +150,30 @@ Vdp1Renderer::Vdp1Renderer(int width, int height, VIDVulkan * vulkan) {
   cpuWidth = -1;
   cpuHeight = -1;
 
+  /* Take the starting slot from the engine instead of assuming 0.  The engine
+     toggles Vdp1External.current_frame and this pair together, so drawframe has
+     to equal the engine's current frame at every point in time, including the
+     first one; but current_frame outlives this object: Vdp1Init()/Vdp1DeInit()
+     leave it alone while the renderer is rebuilt on every content load
+     (YabauseInit -> VideoInit).  A hard-coded pair therefore started one slot
+     off whenever the previous session ended on slot 1, and because both sides
+     toggle together that offset lasted the whole session. */
+  drawframe = Vdp1External.current_frame & 1;
+  readframe = drawframe ? 0 : 1;
+
 
   pipleLineFactory = new VdpPipelineFactory();
 
 }
 
 Vdp1Renderer::~Vdp1Renderer() {
+
+  /* The last field's objects are still in the list (drawStart() moves them to
+     the factory's free list at the start of the next field); release them before
+     the factory goes away so their shared entries can be destroyed. */
+  for (size_t i = 0; i < piplelines.size(); i++) delete piplelines[i];
+  piplelines.clear();
+  currentPipeLine = nullptr;
 
   delete pipleLineFactory;
   VkDevice device = vulkan->getDevice();
@@ -113,6 +189,16 @@ Vdp1Renderer::~Vdp1Renderer() {
   vkDestroyImageView(device, offscreenPass.depth.view, nullptr);
   vkDestroyFramebuffer(device, offscreenPass.frameBuffer[0], nullptr);
   vkDestroyFramebuffer(device, offscreenPass.frameBuffer[1], nullptr);
+  vkDestroyFramebuffer(device, offscreenPass.frameBufferClear[0], nullptr);
+  vkDestroyFramebuffer(device, offscreenPass.frameBufferClear[1], nullptr);
+  vkDestroyFramebuffer(device, offscreenPass.frameBufferNoDepth[0], nullptr);
+  vkDestroyFramebuffer(device, offscreenPass.frameBufferNoDepth[1], nullptr);
+  vkDestroyRenderPass(device, offscreenPass.renderPass, nullptr);
+  offscreenPass.renderPass = VK_NULL_HANDLE;
+  vkDestroyRenderPass(device, offscreenPass.renderPassClear, nullptr);
+  offscreenPass.renderPassClear = VK_NULL_HANDLE;
+  vkDestroyRenderPass(device, offscreenPass.renderPassNoDepth, nullptr);
+  offscreenPass.renderPassNoDepth = VK_NULL_HANDLE;
 
   if (dstImage != VK_NULL_HANDLE) { vkDestroyImage(device, dstImage, nullptr); }
   if (dstImageMemory != VK_NULL_HANDLE) { vkFreeMemory(device, dstImageMemory, nullptr); }
@@ -139,12 +225,26 @@ void Vdp1Renderer::setUp() {
   tm->init(512, 512);
 
   vm = new VertexManager(vulkan);
-  vm->init(1024 * 128, 1024 * 128);
+  vm->init(1024 * 128);
 
   genClearPipeline();
 
   pipleLineFactory->setRenderPath(offscreenPass.renderPass);
 
+}
+
+void Vdp1Renderer::discardPipelines() {
+  /* Drop the factory's free list and shared entries first (it idles the device),
+     then release the objects of the last field.  drawStart() would move them to
+     the factory's free list, which the discard just emptied, so they would
+     survive -- and keep their shared entries alive -- until the next mode
+     change. */
+  pipleLineFactory->dicardAllPielines();
+  for (size_t i = 0; i < piplelines.size(); i++) {
+    delete piplelines[i];
+  }
+  piplelines.clear();
+  currentPipeLine = nullptr;
 }
 
 void Vdp1Renderer::createUniformBuffer()
@@ -160,8 +260,13 @@ void Vdp1Renderer::changeResolution(int width, int height) {
   this->width = width;
   this->height = height;
 
-  vkQueueWaitIdle(vulkan->getVulkanQueue());
   VkDevice device = vulkan->getDevice();
+#ifndef __LIBRETRO__
+  /* Standalone: this can run without a preceding device wait.  The libretro
+     caller is Vdp2DrawStart's mode change, which has already idled the device
+     through the front end's helper, so waiting again here is redundant. */
+  vkQueueWaitIdle(vulkan->getVulkanQueue());
+#endif
 
   vkDestroySampler(device, offscreenPass.sampler, nullptr);
   vkDestroyImage(device, offscreenPass.color[0].image, nullptr);
@@ -175,6 +280,10 @@ void Vdp1Renderer::changeResolution(int width, int height) {
   vkDestroyImageView(device, offscreenPass.depth.view, nullptr);
   vkDestroyFramebuffer(device, offscreenPass.frameBuffer[0], nullptr);
   vkDestroyFramebuffer(device, offscreenPass.frameBuffer[1], nullptr);
+  vkDestroyFramebuffer(device, offscreenPass.frameBufferClear[0], nullptr);
+  vkDestroyFramebuffer(device, offscreenPass.frameBufferClear[1], nullptr);
+  vkDestroyFramebuffer(device, offscreenPass.frameBufferNoDepth[0], nullptr);
+  vkDestroyFramebuffer(device, offscreenPass.frameBufferNoDepth[1], nullptr);
 
   prepareOffscreen();
 }
@@ -204,7 +313,8 @@ void Vdp1Renderer::prepareOffscreen() {
   image.samples = VK_SAMPLE_COUNT_1_BIT;
   image.tiling = VK_IMAGE_TILING_OPTIMAL;
   // We will sample directly from the color attachment
-  image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
   VkMemoryAllocateInfo memAlloc = vks::initializers::memoryAllocateInfo();
   VkMemoryRequirements memReqs;
@@ -253,6 +363,44 @@ void Vdp1Renderer::prepareOffscreen() {
   VK_CHECK_RESULT(vkCreateImageView(device, &colorImageView, nullptr, &offscreenPass.color[1].view));
 
 
+  /* Put both colour attachments into the layout the pass expects to find them
+     in (see the attachment descriptions below).  Every later user of the image
+     either runs inside the pass or borrows it for a blit and returns it to
+     SHADER_READ_ONLY_OPTIMAL before its submission ends, so this is the only
+     one-time transition needed. */
+  {
+    VkCommandBufferAllocateInfo allocInfo = vks::initializers::commandBufferAllocateInfo(
+      _command_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1);
+    VkCommandBuffer cmd;
+    VK_CHECK_RESULT(vkAllocateCommandBuffers(device, &allocInfo, &cmd));
+    VkCommandBufferBeginInfo beginInfo = vks::initializers::commandBufferBeginInfo();
+    VK_CHECK_RESULT(vkBeginCommandBuffer(cmd, &beginInfo));
+    for (int i = 0; i < 2; i++) {
+      vks::tools::insertImageMemoryBarrier(
+        cmd,
+        offscreenPass.color[i].image,
+        0,
+        VK_ACCESS_SHADER_READ_BIT,
+        VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
+    }
+    VK_CHECK_RESULT(vkEndCommandBuffer(cmd));
+    VkSubmitInfo submitInfo = vks::initializers::submitInfo();
+    submitInfo.commandBufferCount = 1;
+    submitInfo.pCommandBuffers = &cmd;
+    VkFenceCreateInfo fenceInfo = vks::initializers::fenceCreateInfo(VK_FLAGS_NONE);
+    VkFence fence;
+    VK_CHECK_RESULT(vkCreateFence(device, &fenceInfo, nullptr, &fence));
+    VK_CHECK_RESULT(yabLibretroVkQueueSubmit(vulkan->getVulkanQueue(), 1, &submitInfo, fence));
+    VK_CHECK_RESULT(vkWaitForFences(device, 1, &fence, VK_TRUE, DEFAULT_FENCE_TIMEOUT));
+    vkDestroyFence(device, fence, nullptr);
+    vkFreeCommandBuffers(device, _command_pool, 1, &cmd);
+  }
+
+
   // Create sampler to sample from the attachment in the fragment shader
   VkSamplerCreateInfo samplerInfo = vks::initializers::samplerCreateInfo();
   samplerInfo.magFilter = VK_FILTER_NEAREST;
@@ -292,82 +440,125 @@ void Vdp1Renderer::prepareOffscreen() {
   depthStencilView.image = offscreenPass.depth.image;
   VK_CHECK_RESULT(vkCreateImageView(device, &depthStencilView, nullptr, &offscreenPass.depth.view));
 
-  // Create a separate render pass for the offscreen rendering as it may differ from the one used for scene rendering
+  /* The pass depends on the attachment formats only, not on the extent, and the
+     pipelines the factory builds are created against it.  Rebuilding it on a
+     resolution change (what this used to do) left those pipelines pointing at
+     the previous pass while the new framebuffers used the new one.  Build it
+     once, in setUp(); a resolution change only rebuilds the images below. */
+  if (offscreenPass.renderPass == VK_NULL_HANDLE) {
+    // Create a separate render pass for the offscreen rendering as it may differ from the one used for scene rendering
 
-  std::array<VkAttachmentDescription, 2> attchmentDescriptions = {};
-  // Color attachment
-  attchmentDescriptions[0].format = FB_COLOR_FORMAT;
-  attchmentDescriptions[0].samples = VK_SAMPLE_COUNT_1_BIT;
-  attchmentDescriptions[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-  attchmentDescriptions[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-  attchmentDescriptions[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-  attchmentDescriptions[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-  attchmentDescriptions[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-  attchmentDescriptions[0].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-  // Depth attachment
-  attchmentDescriptions[1].format = fbDepthFormat;
-  attchmentDescriptions[1].samples = VK_SAMPLE_COUNT_1_BIT;
-  attchmentDescriptions[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-  attchmentDescriptions[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-  attchmentDescriptions[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-  attchmentDescriptions[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
-  attchmentDescriptions[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-  attchmentDescriptions[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    std::array<VkAttachmentDescription, 2> attchmentDescriptions = {};
+    // Color attachment
+    /* renderPass loads the colour the slot already holds, which is what the
+       CPU-written frame buffer path needs: blitCpuWrittenFramebuffer() copies
+       this field's image into the slot before the pass starts.  Every other
+       field uses renderPassClear below, so the two passes have to agree on the
+       layout this pass starts and ends in: the draw() function brings the slot
+       in from SHADER_READ_ONLY_OPTIMAL (where the sampling side -- the VDP2
+       pass, the CPU blit and the readback -- leaves it) and returns it there
+       after the pass.  The attachment itself must be in
+       COLOR_ATTACHMENT_OPTIMAL while it is rendered to: a colour attachment
+       declared in a sampled layout is undefined usage, and a tiled driver then
+       loses its compressed/fast-clear render path. */
+    attchmentDescriptions[0].format = FB_COLOR_FORMAT;
+    attchmentDescriptions[0].samples = VK_SAMPLE_COUNT_1_BIT;
+    attchmentDescriptions[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    attchmentDescriptions[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attchmentDescriptions[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attchmentDescriptions[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attchmentDescriptions[0].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    attchmentDescriptions[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    // Depth attachment
+    /* The stencil buffer holds VDP1's clip mask: 0 outside the system clip, 1
+       inside it and 2 inside the user clip.  The two clip quads only rewrite
+       their own rectangles, so anything else has to start at 0 every field --
+       the GL renderer clears stencil every frame for the same reason.  LOAD
+       from UNDEFINED was both a validation error and driver-dependent (some
+       drivers zero the attachment, some keep the previous field's mask).  The
+       clear value is {1.0f, 0} in both places that begin this pass. */
+    attchmentDescriptions[1].format = fbDepthFormat;
+    attchmentDescriptions[1].samples = VK_SAMPLE_COUNT_1_BIT;
+    attchmentDescriptions[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attchmentDescriptions[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attchmentDescriptions[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    /* The mask never leaves the pass: it is cleared at the start and only
+       tested by the sprites that follow within the same field, so storing the
+       stencil plane back to memory is pure bandwidth. */
+    attchmentDescriptions[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attchmentDescriptions[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attchmentDescriptions[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
-  VkAttachmentReference colorReference = { 0, VK_IMAGE_LAYOUT_GENERAL/*VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL*/ };
-  VkAttachmentReference depthReference = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+    /* COLOR_ATTACHMENT_OPTIMAL while the subpass runs.  GENERAL here is the
+       legacy of the port's first port: it keeps the driver on its general
+       (uncompressed) image path for every fragment written. */
+    VkAttachmentReference colorReference = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkAttachmentReference depthReference = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
 
-  VkSubpassDescription subpassDescription = {};
-  subpassDescription.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-  subpassDescription.colorAttachmentCount = 1;
-  subpassDescription.pColorAttachments = &colorReference;
-  subpassDescription.pDepthStencilAttachment = &depthReference;
+    VkSubpassDescription subpassDescription = {};
+    subpassDescription.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpassDescription.colorAttachmentCount = 1;
+    subpassDescription.pColorAttachments = &colorReference;
+    subpassDescription.pDepthStencilAttachment = &depthReference;
 
-  // Use subpass dependencies for layout transitions
-  std::array<VkSubpassDependency, 3> dependencies;
+    // Use subpass dependencies for layout transitions
+    std::array<VkSubpassDependency, 3> dependencies;
 
-  dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-  dependencies[0].dstSubpass = 0;
-  dependencies[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-  dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-  dependencies[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-  dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-  dependencies[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+    dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    dependencies[0].dstSubpass = 0;
+    dependencies[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependencies[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dependencies[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
 
-  dependencies[1].srcSubpass = 0;
-  dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-  dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-  dependencies[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-  dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-  dependencies[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-  dependencies[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+    dependencies[1].srcSubpass = 0;
+    dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependencies[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dependencies[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    dependencies[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
 
-  dependencies[2].srcSubpass = 0;
-  dependencies[2].dstSubpass = 0;
-  dependencies[2].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-  dependencies[2].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-  dependencies[2].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-  dependencies[2].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-  dependencies[2].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-
-
-
-  // Create the actual renderpass
-  VkRenderPassCreateInfo renderPassInfo = {};
-  renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-  renderPassInfo.attachmentCount = static_cast<uint32_t>(attchmentDescriptions.size());
-  renderPassInfo.pAttachments = attchmentDescriptions.data();
-
-  //renderPassInfo.subpassCount = 0;
-  //renderPassInfo.pSubpasses = VK_NULL_HANDLE; // Optional
+    dependencies[2].srcSubpass = 0;
+    dependencies[2].dstSubpass = 0;
+    dependencies[2].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependencies[2].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependencies[2].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dependencies[2].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dependencies[2].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
 
 
-  renderPassInfo.subpassCount = 1;
-  renderPassInfo.pSubpasses = &subpassDescription;
-  renderPassInfo.dependencyCount = static_cast<uint32_t>(dependencies.size());
-  renderPassInfo.pDependencies = dependencies.data();
 
-  VK_CHECK_RESULT(vkCreateRenderPass(device, &renderPassInfo, nullptr, &offscreenPass.renderPass));
+    // Create the actual renderpass
+    VkRenderPassCreateInfo renderPassInfo = {};
+    renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    renderPassInfo.attachmentCount = static_cast<uint32_t>(attchmentDescriptions.size());
+    renderPassInfo.pAttachments = attchmentDescriptions.data();
+
+    //renderPassInfo.subpassCount = 0;
+    //renderPassInfo.pSubpasses = VK_NULL_HANDLE; // Optional
+
+
+    renderPassInfo.subpassCount = 1;
+    renderPassInfo.pSubpasses = &subpassDescription;
+    renderPassInfo.dependencyCount = static_cast<uint32_t>(dependencies.size());
+    renderPassInfo.pDependencies = dependencies.data();
+
+    VK_CHECK_RESULT(vkCreateRenderPass(device, &renderPassInfo, nullptr, &offscreenPass.renderPass));
+
+    /* Same pass with the colour cleared instead of loaded.  The clear is left to
+       the pass, not to a vkCmdClearColorImage recorded before it: a clear outside
+       the pass is only ordered by its own barrier, and one that waits at
+       TOP_OF_PIPE does not wait for the previous field's fragment shader reads
+       of the same image (VDP2 samples one slot while VDP1 redraws the other), so
+       the clear and the sampling could overlap -- visible as a torn scene change.
+       As a load op the clear runs in COLOR_ATTACHMENT_OUTPUT and is covered by
+       the pass's external dependency below. */
+    attchmentDescriptions[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    VK_CHECK_RESULT(vkCreateRenderPass(device, &renderPassInfo, nullptr, &offscreenPass.renderPassClear));
+    LOG_INFO("vkr: VDP1 offscreen render pass created (%ux%u)", offscreenPass.width, offscreenPass.height);
+  }
 
 
 
@@ -395,6 +586,74 @@ void Vdp1Renderer::prepareOffscreen() {
   fbufCreateInfo.height = offscreenPass.height;
   fbufCreateInfo.layers = 1;
   VK_CHECK_RESULT(vkCreateFramebuffer(device, &fbufCreateInfo, nullptr, &offscreenPass.frameBuffer[1]));
+
+  /* A framebuffer is bound to one render pass, so the clear variant needs its
+     own pair over the same two colour images and the same stencil image. */
+  attachments[0] = offscreenPass.color[0].view;
+  attachments[1] = offscreenPass.depth.view;
+  fbufCreateInfo.renderPass = offscreenPass.renderPassClear;
+  VK_CHECK_RESULT(vkCreateFramebuffer(device, &fbufCreateInfo, nullptr, &offscreenPass.frameBufferClear[0]));
+
+  attachments[0] = offscreenPass.color[1].view;
+  attachments[1] = offscreenPass.depth.view;
+  VK_CHECK_RESULT(vkCreateFramebuffer(device, &fbufCreateInfo, nullptr, &offscreenPass.frameBufferClear[1]));
+
+  /* The colour-only pass for fields without a user clip.  It depends on the
+     attachment format only, so it is created once (a resolution change rebuilds
+     the images and the framebuffers, not the pass); the framebuffers reference
+     this resolution's colour views and are rebuilt every time. */
+  if (offscreenPass.renderPassNoDepth == VK_NULL_HANDLE) {
+    std::array<VkAttachmentDescription, 1> one = {};
+    one[0].format = FB_COLOR_FORMAT;
+    one[0].samples = VK_SAMPLE_COUNT_1_BIT;
+    one[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    one[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    one[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    one[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    one[0].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    one[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkAttachmentReference colorRef = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription sub = {};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &colorRef;
+    VkRenderPassCreateInfo info = {};
+    info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    info.attachmentCount = 1;
+    info.pAttachments = one.data();
+    info.subpassCount = 1;
+    info.pSubpasses = &sub;
+    VkSubpassDependency dep[2] = {};
+    dep[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    dep[0].dstSubpass = 0;
+    dep[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dep[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    dep[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dep[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+    dep[1].srcSubpass = 0;
+    dep[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    dep[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dep[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dep[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    dep[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+    info.dependencyCount = 2;
+    info.pDependencies = dep;
+    VK_CHECK_RESULT(vkCreateRenderPass(device, &info, nullptr, &offscreenPass.renderPassNoDepth));
+    LOG_INFO("vkr: VDP1 pass without depth/stencil created (scissor clipping)");
+  }
+  for (int i = 0; i < 2; i++) {
+    VkImageView view = offscreenPass.color[i].view;
+    VkFramebufferCreateInfo fi = vks::initializers::framebufferCreateInfo();
+    fi.renderPass = offscreenPass.renderPassNoDepth;
+    fi.attachmentCount = 1;
+    fi.pAttachments = &view;
+    fi.width = offscreenPass.width;
+    fi.height = offscreenPass.height;
+    fi.layers = 1;
+    VK_CHECK_RESULT(vkCreateFramebuffer(device, &fi, nullptr, &offscreenPass.frameBufferNoDepth[i]));
+  }
 
   VkSemaphoreCreateInfo semaphore_create_info{};
   semaphore_create_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
@@ -434,12 +693,109 @@ void Vdp1Renderer::createCommandPool() {
 }
 
 
+
+/* 3D-pipeline probe: how many VDP1 commands reached the renderer, and which
+   pipeline ids were asked for, in the last second.  PERFLOG's "vdp1=" counts
+   frame-buffer swaps (Vdp1External swap_frame_buffer), not draws: a scene that
+   renders into a double-buffered VDP1 frame buffer without swapping, or one
+   whose 3D reaches the display through another path, shows vdp1=0 while the
+   polygons are still being drawn.  This counter is the direct answer to "is the
+   3D pipeline in use" -- it counts the draw calls themselves and which pipeline
+   id each field used (vdp1ProbePipelines() builds that part of the line).  One
+   line per second while any VDP1 draw happens, plus one line when it goes idle;
+   LOG_ENABLED builds only. */
+#ifdef __LIBRETRO__
+extern unsigned Vdp1FrameBufferReads;
+#endif
+
+namespace {
+
+struct Vdp1Probe {
+  unsigned sprite;
+  unsigned scaled;
+  unsigned distorted;
+  unsigned polygon;
+  unsigned polyline;
+  unsigned line;
+  unsigned fields;
+  unsigned pipelines[PG_MAX];   /* fields in which the id drew something */
+};
+
+Vdp1Probe vdp1_probe;
+
+/* "id:fields ..." for the probe line. */
+const char * vdp1ProbePipelines() {
+  static char text[512];
+  size_t n = 0;
+  text[0] = '\0';
+  for (int i = 0; i < PG_MAX; i++) {
+    if (vdp1_probe.pipelines[i] == 0 || n + 16 >= sizeof(text)) continue;
+    n += snprintf(text + n, sizeof(text) - n, "%s%d:%u", n ? " " : "", i,
+                  vdp1_probe.pipelines[i]);
+  }
+  return text;
+}
+
+bool vdp1_probe_active = false;
+std::chrono::steady_clock::time_point vdp1_probe_t0 =
+    std::chrono::steady_clock::now();
+bool vdp1_probe_started = false;
+
+void vdp1ProbeTick() {
+  const std::chrono::steady_clock::time_point now =
+      std::chrono::steady_clock::now();
+  if (!vdp1_probe_started) {
+    vdp1_probe_started = true;
+    vdp1_probe_t0 = now;
+  }
+  const double dt =
+      std::chrono::duration_cast<std::chrono::microseconds>(now - vdp1_probe_t0)
+          .count() / 1e6;
+  if (dt < 1.0) return;
+  vdp1_probe_t0 = now;
+
+  const unsigned total = vdp1_probe.sprite + vdp1_probe.scaled +
+                         vdp1_probe.distorted + vdp1_probe.polygon +
+                         vdp1_probe.polyline + vdp1_probe.line;
+  if (total != 0 || vdp1_probe_active) {
+#ifdef __LIBRETRO__
+    const unsigned fb_reads = Vdp1FrameBufferReads;
+    Vdp1FrameBufferReads = 0;
+#else
+    const unsigned fb_reads = 0;
+#endif
+    LOG_INFO("3DPROBE cmds=%u sprite=%u scaled=%u distorted=%u polygon=%u "
+             "polyline=%u line=%u fields=%u fb_reads=%u pipelines=[%s]",
+             total, vdp1_probe.sprite, vdp1_probe.scaled, vdp1_probe.distorted,
+             vdp1_probe.polygon, vdp1_probe.polyline, vdp1_probe.line,
+             vdp1_probe.fields, fb_reads, vdp1ProbePipelines());
+  }
+  vdp1_probe_active = (total != 0);
+  vdp1_probe = Vdp1Probe();
+}
+
+} /* namespace */
+
 void Vdp1Renderer::drawStart(void) {
+
+  fieldNeedsStencil = false;
 
   int i;
   int maxpri;
   int minpri;
   int line = 0;
+
+  /* Invariant: drawframe tracks Vdp1External.current_frame (see the
+     constructor).  Nothing should ever break it; if something does, say so once
+     per session instead of letting the whole session render one slot off. */
+  if (drawframe != (Vdp1External.current_frame & 1)) {
+    static int warned = 0;
+    if (warned < 4) {
+      LOG_WARN("vkr: VDP1 slot out of step: drawframe=%d current_frame=%d",
+               drawframe, (int)(Vdp1External.current_frame & 1));
+      warned++;
+    }
+  }
 
   for (int i = 0; i < piplelines.size(); i++) {
     pipleLineFactory->garbage(piplelines[i]);
@@ -447,19 +803,70 @@ void Vdp1Renderer::drawStart(void) {
   piplelines.clear();
   currentPipeLine = nullptr;
 
+#ifndef __LIBRETRO__
+  /* Standalone: the window's present waits for the queue, so nothing can be
+     pending here and the pool is discarded as a whole (original behaviour). */
   vkResetCommandPool(vulkan->getDevice(),this->_command_pool,0);
+#else
+  /* No pool-wide reset here.  These submissions carry no fence, so "is anything
+     still executing?" is not known at this point; resetting the pool would
+     discard command buffers that may still be pending -- and the front end also
+     references one of its own per slot, so a pool reset is not ours to do
+     anyway.  The 32-entry ring in getNextCommandBuffer() is what makes this
+     safe instead: a field takes one or two buffers, so a given buffer comes
+     round again about 16 fields later, while the front end's image ring keeps
+     the CPU at most about three fields ahead of the GPU.  Each buffer is reset
+     individually when it is handed out again, by which time it is long done. */
+#endif
   tm->reset();
   vm->reset();
 
 
-  fixVdp2Regs = Vdp2RestoreRegs(0, Vdp2Lines);
+  fixVdp2Regs = Vdp2RestoreRegs(0, Vdp2LinesRender);
   if (fixVdp2Regs == NULL) fixVdp2Regs = Vdp2Regs;
   memcpy(&baseVdp2Regs, fixVdp2Regs, sizeof(Vdp2));
   fixVdp2Regs = &baseVdp2Regs;
 
+  {
+    /* SPCTL and CCCTL decide what is baked into the atlas texels (priority, colour
+       calculation index, shadow flag via VDP1COLOR) and are neither in the cache
+       key nor in the VRAM freshness check, so a register change bumps a generation
+       that cached sprites have to match (same as vidogl.c). */
+    static u32 last_id = 0xFFFFFFFFu;
+    u32 id_val = ((u32)fixVdp2Regs->SPCTL << 16) ^ (u32)fixVdp2Regs->CCCTL;
+    if (id_val != last_id) { last_id = id_val; g_vdp1_decode_gen++; }
+  }
+
+  /* The sprite priority band this field can put on screen, from the same render
+     snapshot the command list is decoded from (the GLES renderer computes the
+     identical range in VIDOGLVdp1DrawStart).  The VDP2 layer pass composites
+     the VDP1 frame buffer into one band at a time; a band outside this range
+     would be discarded in full, so the caller skips that draw. */
+  {
+    u8 *sprprilist = (u8 *)&fixVdp2Regs->PRISA;
+    maxpri = 0x00;
+    minpri = 0x07;
+    for (int i = 0; i < 8; i++) {
+      if ((sprprilist[i] & 0x07) < minpri) minpri = (sprprilist[i] & 0x07);
+      if ((sprprilist[i] & 0x07) > maxpri) maxpri = (sprprilist[i] & 0x07);
+    }
+    vdp1_maxpri = maxpri;
+    vdp1_minpri = minpri;
+  }
+
   msbShadowCount[drawframe] = 0;
 
-  YglSprite sprite;
+  cpuBlitTarget = -1;
+
+  {
+    FILE *f = qdump_file();
+    if (f != NULL) fprintf(f, "F %llu\n", ++g_qdump_field);
+  }
+
+  /* The clip rectangles below are quads only in this renderer (the GLES backend
+     clips with glScissor), and genPolygon() reads w/h/dst/flip; leaving them
+     uninitialised made the subdivision decision depend on stack garbage. */
+  YglSprite sprite = {};
   piplelines.clear();
   sprite.vertices[0] = (s16)(Vdp1Regs->systemclipX1) * vdp1wratio;
   sprite.vertices[1] = (s16)(Vdp1Regs->systemclipY1) * vdp1hratio;
@@ -485,7 +892,12 @@ void Vdp1Renderer::drawStart(void) {
   genPolygon(&sprite, NULL, NULL, NULL, 0);
 
 
-  Vdp1DrawCommands(Vdp1Ram, Vdp1Regs, NULL);
+  /* Decode the list from the render snapshot, not from the live Vdp1Ram the SH2
+     is already rewriting for the next field: the snapshot is taken at the
+     dispatch under the render join (vdp1.cpp), and the GLES renderer decodes
+     from the same pointer (VIDOGLVdp1DrawStart).  Passing live RAM here made the
+     two renderers read different command streams. */
+  Vdp1DrawCommands(Vdp1RamRender, Vdp1Regs, NULL);
 
 }
 
@@ -591,6 +1003,7 @@ void Vdp1Renderer::erase() {
   vkBeginCommandBuffer(cb, &cmdBufInfo);
   vkCmdBeginRenderPass(cb, &renderPassBeginInfo, VK_SUBPASS_CONTENTS_INLINE);
 
+
   VkViewport viewport = vks::initializers::viewport((float)offscreenPass.width, (float)offscreenPass.height, 0.0f, 1.0f);
   vkCmdSetViewport(cb, 0, 1, &viewport);
 
@@ -608,11 +1021,7 @@ void Vdp1Renderer::erase() {
   vkCmdBindVertexBuffers(cb,
     0, 1, vertexBuffers, offsets);
 
-  vkCmdBindIndexBuffer(cb,
-    _indexBuffer,
-    0, VK_INDEX_TYPE_UINT16);
-
-  vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+  vkCmdDraw(cb, 6, 1, 0, 0);
 
   vkCmdEndRenderPass(cb);
   vkEndCommandBuffer(cb);
@@ -625,10 +1034,11 @@ void Vdp1Renderer::erase() {
   submit_info.pWaitDstStageMask = nullptr;
   submit_info.commandBufferCount = 1;
   submit_info.pCommandBuffers = &cb;
-  vkQueueSubmit(vulkan->getVulkanQueue(), 1, &submit_info, VK_NULL_HANDLE);
+  yabLibretroVkQueueSubmit(vulkan->getVulkanQueue(), 1, &submit_info, VK_NULL_HANDLE);
   //vkQueueWaitIdle(vulkan->getVulkanQueue());
   //vkDeviceWaitIdle(device);
 }
+
 
 void Vdp1Renderer::change() {
   u32 current_drawframe = 0;
@@ -641,10 +1051,31 @@ void Vdp1Renderer::change() {
 
 void Vdp1Renderer::drawEnd(void) {
 
+  vdp1_probe.fields++;
+  for (size_t i = 0; i < piplelines.size(); i++) {
+    const int id = (int)piplelines[i]->prgid;
+    if (id >= 0 && id < PG_MAX) vdp1_probe.pipelines[id]++;
+  }
+  if (currentPipeLine != nullptr && (int)currentPipeLine->prgid >= 0 &&
+      (int)currentPipeLine->prgid < PG_MAX) {
+    vdp1_probe.pipelines[(int)currentPipeLine->prgid]++;
+  }
+  vdp1ProbeTick();
+
+  /* TEMPORARY probe: quad pixels the sprite pass asked for this field. */
+  if (g_vdp1area_on > 0) {
+    g_vdp1area_fields += 1.0;
+    if (((int)g_vdp1area_fields % 240) == 0) {
+      LOG_INFO("vdp1area: fields=%.0f quads=%.1f px=%.0f",
+               g_vdp1area_fields, g_vdp1area_q / 240.0, g_vdp1area_px / 240.0);
+      g_vdp1area_q = 0.0;
+      g_vdp1area_px = 0.0;
+    }
+  }
+
   VkDevice device = vulkan->getDevice();
 
   if (currentPipeLine == nullptr) {
-    int fi = drawframe;
     return;
   }
 
@@ -663,9 +1094,11 @@ void Vdp1Renderer::drawEnd(void) {
   memcpy(data, &ubo, sizeof(vdp1Ubo));
   vkUnmapMemory(device, _uniformBufferMemory);
 
-  piplelines.push_back(currentPipeLine);
+  if (currentPipeLine != nullptr) {
+    piplelines.push_back(currentPipeLine);
+  }
   for (int i = 0; i < piplelines.size(); i++) {
-    piplelines[i]->moveToVertexBuffer(piplelines[i]->vertices, piplelines[i]->indices);
+    piplelines[i]->moveToVertexBuffer();
     piplelines[i]->setUBO(&ubo, sizeof(vdp1Ubo));
     piplelines[i]->setSampler(VdpPipeline::bindIdTexture, tm->geTextureImageView(), tm->getTextureSampler());
     piplelines[i]->setSampler(VdpPipeline::bindIdFbo, offscreenPass.color[drawframe].view, offscreenPass.sampler);
@@ -675,13 +1108,60 @@ void Vdp1Renderer::drawEnd(void) {
     vm->flush(commandBuffer);
   });
 
+  /* The CPU-written frame buffer is uploaded with its own submission, so it has
+     to run before this record starts using the colour attachment as a render
+     target: the old call sat inside the render pass and had that submission
+     move the attachment to TRANSFER_DST_OPTIMAL while the pass was drawing into
+     it (the pass assumes GENERAL).  The blit only writes colour, which the
+     system/user clip pipelines never touch, so doing it before them is the same
+     order the old loop produced.  It also has to run before the pass variant is
+     chosen below, because it is what decides whether this field starts from the
+     slot's content or from a cleared one. */
+  blitCpuWrittenFramebuffer(drawframe);
+
   VkClearValue clearValues[2];
   clearValues[0].color = { { 0.0f, 0.0f, 0.0f, 0.0f } };
   clearValues[1].depthStencil = { 1.0f, 0 };
 
   VkRenderPassBeginInfo renderPassBeginInfo = vks::initializers::renderPassBeginInfo();
-  renderPassBeginInfo.renderPass = offscreenPass.renderPass;
-  renderPassBeginInfo.framebuffer = offscreenPass.frameBuffer[drawframe];
+  /* VDP1's frame buffer does not carry over from one field to the next here.
+     renderPassClear does that as its colour load op; see the pass comment in
+     prepareOffscreen().  The one exception is the game's own CPU-written frame
+     buffer, which blitCpuWrittenFramebuffer() just copied into this slot -- that
+     is this field's content already, so the slot is loaded instead. */
+  /* TEMPORARY probes: YAB_VK_VDP1_LOAD=1 loads the colour instead of clearing it
+     (separates the per-field clear from the sprite draws) and
+     YAB_VK_VDP1_NODRAW=1 keeps the pass but drops the draws (leaves the clear
+     and the store). */
+  static int vdp1_load = -1, vdp1_nodraw = -1;
+  if (vdp1_load < 0) {
+    const char *e = getenv("YAB_VK_VDP1_LOAD");
+    vdp1_load = (e != NULL && e[0] == '1');
+    e = getenv("YAB_VK_VDP1_NODRAW");
+    vdp1_nodraw = (e != NULL && e[0] == '1');
+  }
+  const bool keepColor = (cpuBlitTarget == drawframe) || vdp1_load;
+  /* A user clip is the only thing the stencil is needed for; without one the
+     sprite pass runs colour-only and the system clip is a scissor rectangle. */
+  const bool useStencil = fieldNeedsStencil || keepColor;
+  if (useStencil) {
+    renderPassBeginInfo.renderPass =
+      keepColor ? offscreenPass.renderPass : offscreenPass.renderPassClear;
+    renderPassBeginInfo.framebuffer =
+      keepColor ? offscreenPass.frameBuffer[drawframe] : offscreenPass.frameBufferClear[drawframe];
+  } else {
+    renderPassBeginInfo.renderPass = offscreenPass.renderPassNoDepth;
+    renderPassBeginInfo.framebuffer = offscreenPass.frameBufferNoDepth[drawframe];
+    renderPassBeginInfo.clearValueCount = 1;
+  }
+
+  /* The pass the sprites are drawn in, as the pipeline's key: the colour-only
+     pass has no depth/stencil attachment, so the pipelines built for the
+     depth/stencil one are not compatible with it and each id needs its own
+     variant there.  renderPassClear differs from renderPass only in its load
+     op, which compatibility ignores, so it uses the same pipelines. */
+  const VkRenderPass sprite_pass = useStencil ? offscreenPass.renderPass
+                                              : offscreenPass.renderPassNoDepth;
   renderPassBeginInfo.renderArea.extent.width = offscreenPass.width;
   renderPassBeginInfo.renderArea.extent.height = offscreenPass.height;
   renderPassBeginInfo.clearValueCount = 2;
@@ -689,15 +1169,62 @@ void Vdp1Renderer::drawEnd(void) {
 
   VkCommandBuffer cb = getNextCommandBuffer();
 
-  //if(piplelines.size() != 0)
-  //  blitCpuWrittenFramebuffer(fi);
+  {
+    const char *e = getenv("YAB_VK_SLOTS");
+    if (e != NULL && e[0] == '1') {
+      static unsigned long long n = 0;
+      LOGI("vkr: draw n=%llu draw=%d read=%d pipes=%d blit=%d",
+           ++n, drawframe, readframe, (int)piplelines.size(), cpuBlitTarget);
+    }
+  }
 
   VkCommandBufferBeginInfo cmdBufInfo = vks::initializers::commandBufferBeginInfo();
   vkBeginCommandBuffer(cb, &cmdBufInfo);
+  VkGpuProf::vdp1Begin(cb);
 
   //tm->updateTextureImage();
 
+  /* The slot rests in SHADER_READ_ONLY_OPTIMAL (that is where the VDP2 pass
+     samples it, where the CPU blit leaves it and what the readback expects);
+     the pass renders in COLOR_ATTACHMENT_OPTIMAL.  Both transitions are in this
+     command buffer, so the ordering is the submission's. */
+  vks::tools::insertImageMemoryBarrier(
+    cb,
+    offscreenPass.color[drawframe].image,
+    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+    VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+    VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
+
   vkCmdBeginRenderPass(cb, &renderPassBeginInfo, VK_SUBPASS_CONTENTS_INLINE);
+
+  /* Without a stencil, the system clip (0,0)-(systemclipX2, systemclipY2) is the
+     scissor; sprite coordinates reach the framebuffer through the ortho
+     projection over vdp2width/vdp2height, so they scale by width/vdp2width. */
+  /* Always: a field that does have a user clip still runs its no-clip sprites
+     with the stencil test off, and the system clip is the scissor for them. */
+  {
+    const float ow = (vulkan->vdp2width > 0) ? (float)vulkan->vdp2width : (float)offscreenPass.width;
+    const float oh = (vulkan->vdp2height > 0) ? (float)vulkan->vdp2height : (float)offscreenPass.height;
+    const float sx = (float)offscreenPass.width / ow;
+    const float sy = (float)offscreenPass.height / oh;
+    int x0 = (int)((float)Vdp1Regs->systemclipX1 * vdp1wratio * sx);
+    int y0 = (int)((float)Vdp1Regs->systemclipY1 * vdp1hratio * sy);
+    int x1 = (int)((float)(Vdp1Regs->systemclipX2 + 1) * vdp1wratio * sx);
+    int y1 = (int)((float)(Vdp1Regs->systemclipY2 + 1) * vdp1hratio * sy);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int)offscreenPass.width) x1 = (int)offscreenPass.width;
+    if (y1 > (int)offscreenPass.height) y1 = (int)offscreenPass.height;
+    if (x1 <= x0 || y1 <= y0) { x0 = 0; y0 = 0; x1 = (int)offscreenPass.width; y1 = (int)offscreenPass.height; }
+    VkRect2D sysclip;
+    sysclip.offset.x = x0; sysclip.offset.y = y0;
+    sysclip.extent.width = (uint32_t)(x1 - x0); sysclip.extent.height = (uint32_t)(y1 - y0);
+    vkCmdSetScissor(cb, 0, 1, &sysclip);
+  }
 
   VkViewport viewport = vks::initializers::viewport((float)offscreenPass.width, (float)offscreenPass.height, 0.0f, 1.0f);
   vkCmdSetViewport(cb, 0, 1, &viewport);
@@ -705,20 +1232,47 @@ void Vdp1Renderer::drawEnd(void) {
   VkRect2D scissor = vks::initializers::rect2D(offscreenPass.width, offscreenPass.height, 0, 0);
   vkCmdSetScissor(cb, 0, 1, &scissor);
 
+
   VkDeviceSize offsets[1] = { 0 };
 
   // Mirrored scene
   //vkCmdBindDescriptorSets(drawCmdBuffers[i], VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayouts.shaded, 0, 1, &descriptorSets.offscreen, 0, NULL);
   //vkCmdBindPipeline(drawCmdBuffers[i], VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.shadedOffscreen);
 
+  if (vdp1_nodraw) piplelines.clear();
+  /* TEMPORARY probe: draws and vertices the sprite pass issues per field, to
+     compare the geometry volume with the GL path's.  One line every 240 fields.
+     Counts what the loop below really binds and draws: a pipeline is bound and
+     one vkCmdDraw is issued per non-empty pipeline. */
+  {
+    static int vdp1_probe = -1;
+    static double acc_draws, acc_verts, acc_pipes, acc_n;
+    if (vdp1_probe < 0) {
+      const char *e = getenv("YAB_VDP1PROBE");
+      vdp1_probe = (e != NULL) ? (e[0] == '1') : (YAB_PROBE_DEFAULT_ON != 0);
+    }
+    if (vdp1_probe) {
+      double d = 0, v = 0;
+      for (uint32_t i = 0; i < piplelines.size(); i++)
+        if (piplelines[i]->getVertexCount() > 0) { d += 1.0; v += (double)piplelines[i]->getVertexCount(); }
+      acc_draws += d; acc_verts += v; acc_pipes += (double)piplelines.size(); acc_n += 1.0;
+      if (((int)acc_n % 240) == 0) {
+        LOG_INFO("vdp1probe: fields=%.0f draws=%.2f pipes=%.2f verts=%.0f",
+                 acc_n, acc_draws / acc_n, acc_pipes / acc_n, acc_verts / acc_n);
+        acc_draws = acc_verts = acc_pipes = acc_n = 0.0;
+      }
+    }
+  }
   for (uint32_t i = 0; i < piplelines.size(); i++) {
 
-    if (piplelines[i]->vertexSize > 0) {
+    if (!useStencil && (piplelines[i]->prgid == PG_VDP1_SYSTEM_CLIP ||
+                        piplelines[i]->prgid == PG_VDP1_USER_CLIP)) {
+      /* The clip quads only write the stencil mask; with a colour-only pass the
+         system clip is the scissor and a user clip cannot be active here. */
+      continue;
+    }
 
-      if (piplelines[i]->prgid != PG_VDP1_SYSTEM_CLIP && piplelines[i]->prgid != PG_VDP1_USER_CLIP) {
-        blitCpuWrittenFramebuffer(drawframe);
-      }
-
+    if (piplelines[i]->getVertexCount() > 0) {
 
       piplelines[i]->updateDescriptorSets();
 
@@ -734,8 +1288,8 @@ void Vdp1Renderer::drawEnd(void) {
         */
 
         VkImageMemoryBarrier imageMemoryBarrier = vks::initializers::imageMemoryBarrier();
-        imageMemoryBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        imageMemoryBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        imageMemoryBarrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        imageMemoryBarrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         imageMemoryBarrier.image = offscreenPass.color[drawframe].image;
         imageMemoryBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         imageMemoryBarrier.subresourceRange.baseMipLevel = 0;
@@ -753,18 +1307,36 @@ void Vdp1Renderer::drawEnd(void) {
 
       vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
         piplelines[i]->getPipelineLayout(), 0, 1, &piplelines[i]->_descriptorSet, 0, nullptr);
-      vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, piplelines[i]->getGraphicsPipeline());
+      vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, piplelines[i]->getGraphicsPipeline(sprite_pass));
 
       VkBuffer vertexBuffers[] = { vm->getVertexBuffer(piplelines[i]->vectexBlock) };
       VkDeviceSize offsets[] = { piplelines[i]->vertexOffset };
 
       vkCmdBindVertexBuffers(cb, 0, 1, vertexBuffers, offsets);
 
-      vkCmdBindIndexBuffer(cb,
-        vm->getIndexBuffer(piplelines[i]->vectexBlock),
-        piplelines[i]->indexOffset, VK_INDEX_TYPE_UINT16);
+#ifdef YAB_VDP1_TINYSCISSOR
+      /* TEMPORARY probe (build with -DYAB_VDP1_TINYSCISSOR=1): keep every bind,
+         pipeline switch and draw, but clip the fill to one pixel.  The difference
+         against the normal build is the sprite pass's fill cost; what is left is
+         the per-draw state-change cost.  The picture is garbage, timing is not. */
+      {
+        VkRect2D tiny = vks::initializers::rect2D(1, 1, 0, 0);
+        vkCmdSetScissor(cb, 0, 1, &tiny);
+      }
+#endif
 
-      vkCmdDrawIndexed(cb, piplelines[i]->indexSize, 1, 0, 0, 0);
+      if (piplelines[i]->isPatchList()) {
+        /* Four control points per patch, never indexed. */
+        vkCmdDraw(cb, piplelines[i]->getVertexCount(), 1, 0, 0);
+      }
+      else {
+        /* Four corners per quad and the one shared index pattern (see
+           VertexManager::getQuadIndexBuffer): the GLES path expands every quad
+           into six vertices and draws them with glDrawArrays. */
+        uint32_t quads = piplelines[i]->getQuadCount();
+        vkCmdBindIndexBuffer(cb, vm->getQuadIndexBuffer(quads), 0, VK_INDEX_TYPE_UINT16);
+        vkCmdDrawIndexed(cb, quads * 6, 1, 0, 0, 0);
+      }
 
       if (piplelines[i]->prgid != PG_VDP1_SYSTEM_CLIP && piplelines[i]->prgid != PG_VDP1_USER_CLIP) {
         this->cpuFramebufferWriteCount[0] = 0;
@@ -772,8 +1344,68 @@ void Vdp1Renderer::drawEnd(void) {
       }
     }
   }
+
+  {
+    FILE *f = qdump_file();
+    if (f != NULL) fflush(f);
+  }
+
+  {
+    /* Optional probe for B1.  Every draw indexes the shared quad pattern with
+       uint16, so a pass that grows past 65536 vertices cannot be addressed;
+       count instead of clamping to find out whether any title gets close.  Also
+       reports the MSB shadow count of both slots: it is accumulated for the
+       field being drawn and sampled for the field being read, so a difference
+       means the shadow pass trails one field. */
+    const char *e = getenv("YAB_VK_B1");
+    if (e != NULL && e[0] == '1') {
+      static unsigned long long n = 0;
+      unsigned maxv = 0;
+      int over = 0;
+      if (vdp1_nodraw) piplelines.clear();
+  /* TEMPORARY probe (YAB_VDP1PROBE=1): draws and vertices the sprite pass issues
+     per field, to compare the geometry volume with the GL path's. */
+  {
+    static int vdp1_probe = -1;
+    static double acc_draws, acc_verts, acc_n;
+    if (vdp1_probe < 0) { const char *e = getenv("YAB_VDP1PROBE"); vdp1_probe = (e != NULL && e[0] == '1'); }
+    if (vdp1_probe) {
+      double d = 0, v = 0;
+      for (uint32_t i = 0; i < piplelines.size(); i++)
+        if (piplelines[i]->getVertexCount() > 0) { d += 1.0; v += (double)piplelines[i]->getVertexCount(); }
+      acc_draws += d; acc_verts += v; acc_n += 1.0;
+      if (((int)acc_n % 60) == 0) {
+        fprintf(stderr, "vdp1probe: fields=%.0f draws=%.1f verts=%.0f\n", acc_n, acc_draws / acc_n, acc_verts / acc_n);
+        acc_draws = acc_verts = acc_n = 0.0;
+      }
+    }
+  }
+  for (uint32_t i = 0; i < piplelines.size(); i++) {
+        const unsigned v = (unsigned)piplelines[i]->getVertexCount();
+        if (v > maxv) maxv = v;
+        if (v > 65536u) over++;
+      }
+      LOGI("vkb1: field=%llu pipes=%d maxverts=%u over=%d shadows=%d/%d sdctl=%04X",
+           ++n, (int)piplelines.size(), maxv, over,
+           msbShadowCount[drawframe], msbShadowCount[readframe],
+           (unsigned)baseVdp2Regs.SDCTL);
+    }
+  }
+
   vkCmdEndRenderPass(cb);
 
+  vks::tools::insertImageMemoryBarrier(
+    cb,
+    offscreenPass.color[drawframe].image,
+    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+    VK_ACCESS_MEMORY_READ_BIT,
+    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
+
+  VkGpuProf::vdp1End(cb);
 
   vkEndCommandBuffer(cb);
 
@@ -797,7 +1429,7 @@ void Vdp1Renderer::drawEnd(void) {
   submit_info.pCommandBuffers = &cb;
   submit_info.signalSemaphoreCount = 0; //1;
   submit_info.pSignalSemaphores = nullptr; // &offscreenPass.color[fi]._render_complete_semaphore;
-  vkQueueSubmit(vulkan->getVulkanQueue(), 1, &submit_info, VK_NULL_HANDLE);
+  yabLibretroVkQueueSubmit(vulkan->getVulkanQueue(), 1, &submit_info, VK_NULL_HANDLE);
   offscreenPass.color[drawframe].updated = true;
   offscreenPass.color[drawframe].readed = false;
 
@@ -850,6 +1482,7 @@ void Vdp1Renderer::setTextureRatio(int vdp2widthratio, int vdp2heightratio)
 
 
 void Vdp1Renderer::NormalSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
+  vdp1_probe.sprite++;
   vdp1cmd_struct cmd;
   YglSprite sprite;
   CharTexture texture;
@@ -864,7 +1497,7 @@ void Vdp1Renderer::NormalSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
   short CMDYA;
 
 
-  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1Ram);
+  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1RamRender);
   if ((cmd.CMDSIZE & 0x8000)) {
     regs->EDSR |= 2;
     return; // BAD Command
@@ -880,8 +1513,8 @@ void Vdp1Renderer::NormalSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
   if ((CMDXA & 0x1000)) CMDXA |= 0xE000; else CMDXA &= ~(0xE000);
   if ((CMDYA & 0x1000)) CMDYA |= 0xE000; else CMDYA &= ~(0xE000);
 
-  x = CMDXA + localX;
-  y = CMDYA + localY;
+  x = CMDXA + Vdp1Regs->localX;
+  y = CMDYA + Vdp1Regs->localY;
   sprite.w = ((cmd.CMDSIZE >> 8) & 0x3F) * 8;
   sprite.h = cmd.CMDSIZE & 0xFF;
   if (sprite.w == 0 || sprite.h == 0) {
@@ -909,7 +1542,7 @@ void Vdp1Renderer::NormalSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
 
   sprite.priority = 8;
 
-  CMDPMOD = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x4);
+  CMDPMOD = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x4);
   // damaged data
   if (((cmd.CMDPMOD >> 3) & 0x7) > 5) {
     return;
@@ -944,7 +1577,7 @@ void Vdp1Renderer::NormalSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
   {
     for (i = 0; i < 4; i++)
     {
-      color2 = T1ReadWord(Vdp1Ram, (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
+      color2 = T1ReadWord(Vdp1RamRender, (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
       col[(i << 2) + 0] = (float)((color2 & 0x001F)) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 1] = (float)((color2 & 0x03E0) >> 5) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 2] = (float)((color2 & 0x7C00) >> 10) / (float)(0x1F) - 0.5f;
@@ -953,6 +1586,7 @@ void Vdp1Renderer::NormalSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
 
     if (sprite.w > 0 && sprite.h > 0)
     {
+      SetVdp1Source(tm, cmd);
       if (tm->isCached(tmp, &cash)) {
         genPolygon(&sprite, NULL, col, &cash, 0);
         return;
@@ -968,6 +1602,7 @@ void Vdp1Renderer::NormalSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
   {
     if (sprite.w > 0 && sprite.h > 0)
     {
+      SetVdp1Source(tm, cmd);
       if (tm->isCached(tmp, &cash)) {
         genPolygon(&sprite, NULL, NULL, &cash, 0);
         return;
@@ -981,6 +1616,7 @@ void Vdp1Renderer::NormalSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
 }
 
 void Vdp1Renderer::ScaledSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
+  vdp1_probe.scaled++;
   vdp1cmd_struct cmd;
   YglSprite sprite;
   CharTexture texture;
@@ -993,7 +1629,7 @@ void Vdp1Renderer::ScaledSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
   float col[4 * 4];
   int i;
 
-  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1Ram);
+  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1RamRender);
   if (cmd.CMDSIZE == 0) {
     return; // BAD Command
   }
@@ -1007,8 +1643,8 @@ void Vdp1Renderer::ScaledSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
   if ((cmd.CMDYB & 0x1000)) cmd.CMDYB |= 0xE000; else cmd.CMDYB &= ~(0xE000);
   if ((cmd.CMDYD & 0x1000)) cmd.CMDYD |= 0xE000; else cmd.CMDYD &= ~(0xE000);
 
-  x = cmd.CMDXA + localX;
-  y = cmd.CMDYA + localY;
+  x = cmd.CMDXA + Vdp1Regs->localX;
+  y = cmd.CMDYA + Vdp1Regs->localY;
   sprite.w = ((cmd.CMDSIZE >> 8) & 0x3F) * 8;
   sprite.h = cmd.CMDSIZE & 0xFF;
   sprite.flip = (cmd.CMDCTRL & 0x30) >> 4;
@@ -1017,8 +1653,8 @@ void Vdp1Renderer::ScaledSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
   switch ((cmd.CMDCTRL & 0xF00) >> 8)
   {
   case 0x0: // Only two coordinates
-    rw = cmd.CMDXC - x + localX;
-    rh = cmd.CMDYC - y + localY;
+    rw = cmd.CMDXC - x + Vdp1Regs->localX;
+    rh = cmd.CMDYC - y + Vdp1Regs->localY;
     if (rw > 0) { rw += 1; }
     else { x += 1; }
     if (rh > 0) { rh += 1; }
@@ -1108,7 +1744,7 @@ void Vdp1Renderer::ScaledSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
   tmp <<= 16;
   tmp |= cmd.CMDPMOD;
 
-  CMDPMOD = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x4);
+  CMDPMOD = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x4);
   sprite.uclipmode = (CMDPMOD >> 9) & 0x03;
 
   sprite.priority = 8;
@@ -1153,7 +1789,7 @@ void Vdp1Renderer::ScaledSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
   {
     for (i = 0; i < 4; i++)
     {
-      color2 = T1ReadWord(Vdp1Ram, (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
+      color2 = T1ReadWord(Vdp1RamRender, (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
       col[(i << 2) + 0] = (float)((color2 & 0x001F)) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 1] = (float)((color2 & 0x03E0) >> 5) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 2] = (float)((color2 & 0x7C00) >> 10) / (float)(0x1F) - 0.5f;
@@ -1162,6 +1798,8 @@ void Vdp1Renderer::ScaledSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
 
     if (sprite.w > 0 && sprite.h > 0)
     {
+
+      SetVdp1Source(tm, cmd);
 
       if (tm->isCached(tmp, &cash)) {
         genPolygon(&sprite, NULL, col, &cash, 0);
@@ -1193,6 +1831,8 @@ void Vdp1Renderer::ScaledSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
     if (sprite.w > 0 && sprite.h > 0)
     {
 
+      SetVdp1Source(tm, cmd);
+
       if (tm->isCached(tmp, &cash)) {
         genPolygon(&sprite, NULL, NULL, &cash, 0);
         return;
@@ -1218,6 +1858,7 @@ void Vdp1Renderer::ScaledSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer
 }
 
 void Vdp1Renderer::DistortedSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
+  vdp1_probe.distorted++;
 
   vdp1cmd_struct cmd;
   YglSprite sprite;
@@ -1229,7 +1870,7 @@ void Vdp1Renderer::DistortedSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuf
   float col[4 * 4];
   int isSquare;
 
-  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1Ram);
+  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1RamRender);
   if (cmd.CMDSIZE == 0) {
     return; // BAD Command
   }
@@ -1370,14 +2011,14 @@ void Vdp1Renderer::DistortedSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuf
 #endif
 
 
-  sprite.vertices[0] = (sprite.vertices[0] + localX) * vdp1wratio;
-  sprite.vertices[1] = (sprite.vertices[1] + localY) * vdp1hratio;
-  sprite.vertices[2] = (sprite.vertices[2] + localX) * vdp1wratio;
-  sprite.vertices[3] = (sprite.vertices[3] + localY) * vdp1hratio;
-  sprite.vertices[4] = (sprite.vertices[4] + localX) * vdp1wratio;
-  sprite.vertices[5] = (sprite.vertices[5] + localY) * vdp1hratio;
-  sprite.vertices[6] = (sprite.vertices[6] + localX) * vdp1wratio;
-  sprite.vertices[7] = (sprite.vertices[7] + localY) * vdp1hratio;
+  sprite.vertices[0] = (sprite.vertices[0] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[1] = (sprite.vertices[1] + Vdp1Regs->localY) * vdp1hratio;
+  sprite.vertices[2] = (sprite.vertices[2] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[3] = (sprite.vertices[3] + Vdp1Regs->localY) * vdp1hratio;
+  sprite.vertices[4] = (sprite.vertices[4] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[5] = (sprite.vertices[5] + Vdp1Regs->localY) * vdp1hratio;
+  sprite.vertices[6] = (sprite.vertices[6] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[7] = (sprite.vertices[7] + Vdp1Regs->localY) * vdp1hratio;
 
 
   tmp = cmd.CMDSRCA;
@@ -1427,12 +2068,14 @@ void Vdp1Renderer::DistortedSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuf
   {
     for (i = 0; i < 4; i++)
     {
-      color2 = T1ReadWord(Vdp1Ram, (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
+      color2 = T1ReadWord(Vdp1RamRender, (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
       col[(i << 2) + 0] = (float)((color2 & 0x001F)) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 1] = (float)((color2 & 0x03E0) >> 5) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 2] = (float)((color2 & 0x7C00) >> 10) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 3] = 1.0f;
     }
+
+    SetVdp1Source(tm, cmd);
 
     if (tm->isCached(tmp, &cash)) {
       genPolygon(&sprite, NULL, col, &cash, 0);
@@ -1445,6 +2088,7 @@ void Vdp1Renderer::DistortedSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuf
   }
   else // No Gouraud shading, use same color for all 4 vertices
   {
+    SetVdp1Source(tm, cmd);
     if (tm->isCached(tmp, &cash)) {
       genPolygon(&sprite, NULL, NULL, &cash, 0);
       return;
@@ -1463,8 +2107,8 @@ void Vdp1Renderer::SystemClipping(u8 * ram, Vdp1 * regs) {
 
   Vdp1Regs->systemclipX1 = 0;
   Vdp1Regs->systemclipY1 = 0;
-  Vdp1Regs->systemclipX2 = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x14);
-  Vdp1Regs->systemclipY2 = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x16);
+  Vdp1Regs->systemclipX2 = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x14);
+  Vdp1Regs->systemclipY2 = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x16);
 
   sprite.vertices[0] = (s16)(Vdp1Regs->systemclipX1) * vdp1wratio;
   sprite.vertices[1] = (s16)(Vdp1Regs->systemclipY1) * vdp1hratio;
@@ -1494,10 +2138,10 @@ void Vdp1Renderer::UserClipping(u8 * ram, Vdp1 * regs) {
 
   YglSprite sprite = {};
 
-  Vdp1Regs->userclipX1 = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0xC);
-  Vdp1Regs->userclipY1 = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0xE);
-  Vdp1Regs->userclipX2 = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x14);
-  Vdp1Regs->userclipY2 = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x16);
+  Vdp1Regs->userclipX1 = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0xC);
+  Vdp1Regs->userclipY1 = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0xE);
+  Vdp1Regs->userclipX2 = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x14);
+  Vdp1Regs->userclipY2 = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x16);
 
   sprite.vertices[0] = (s16)(Vdp1Regs->systemclipX1) * vdp1wratio;
   sprite.vertices[1] = (s16)(Vdp1Regs->systemclipY1) * vdp1hratio;
@@ -1527,6 +2171,7 @@ void Vdp1Renderer::UserClipping(u8 * ram, Vdp1 * regs) {
 
 
 void Vdp1Renderer::PolygonDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
+  vdp1_probe.polygon++;
   u16 color;
   u16 CMDPMOD;
   u8 alpha;
@@ -1545,7 +2190,7 @@ void Vdp1Renderer::PolygonDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
 
   sprite.linescreen = 0;
 
-  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1Ram);
+  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1RamRender);
 
   if ((cmd.CMDYA & 0x1000)) cmd.CMDYA |= 0xE000; else cmd.CMDYA &= ~(0xE000);
   if ((cmd.CMDYC & 0x1000)) cmd.CMDYC |= 0xE000; else cmd.CMDYC &= ~(0xE000);
@@ -1647,17 +2292,17 @@ void Vdp1Renderer::PolygonDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
 
   }
 
-  sprite.vertices[0] = (sprite.vertices[0] + localX) * vdp1wratio;
-  sprite.vertices[1] = (sprite.vertices[1] + localY) * vdp1hratio;
-  sprite.vertices[2] = (sprite.vertices[2] + localX) * vdp1wratio;
-  sprite.vertices[3] = (sprite.vertices[3] + localY) * vdp1hratio;
-  sprite.vertices[4] = (sprite.vertices[4] + localX) * vdp1wratio;
-  sprite.vertices[5] = (sprite.vertices[5] + localY) * vdp1hratio;
-  sprite.vertices[6] = (sprite.vertices[6] + localX) * vdp1wratio;
-  sprite.vertices[7] = (sprite.vertices[7] + localY) * vdp1hratio;
+  sprite.vertices[0] = (sprite.vertices[0] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[1] = (sprite.vertices[1] + Vdp1Regs->localY) * vdp1hratio;
+  sprite.vertices[2] = (sprite.vertices[2] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[3] = (sprite.vertices[3] + Vdp1Regs->localY) * vdp1hratio;
+  sprite.vertices[4] = (sprite.vertices[4] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[5] = (sprite.vertices[5] + Vdp1Regs->localY) * vdp1hratio;
+  sprite.vertices[6] = (sprite.vertices[6] + Vdp1Regs->localX) * vdp1wratio;
+  sprite.vertices[7] = (sprite.vertices[7] + Vdp1Regs->localY) * vdp1hratio;
 
-  color = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x6);
-  CMDPMOD = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x4);
+  color = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x6);
+  CMDPMOD = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x4);
   sprite.uclipmode = (CMDPMOD >> 9) & 0x03;
 
   // Check if the Gouraud shading bit is set and the color mode is RGB
@@ -1665,7 +2310,7 @@ void Vdp1Renderer::PolygonDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
   {
     for (i = 0; i < 4; i++)
     {
-      color2 = T1ReadWord(Vdp1Ram, (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
+      color2 = T1ReadWord(Vdp1RamRender, (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
       col[(i << 2) + 0] = (float)((color2 & 0x001F)) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 1] = (float)((color2 & 0x03E0) >> 5) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 2] = (float)((color2 & 0x7C00) >> 10) / (float)(0x1F) - 0.5f;
@@ -1769,9 +2414,27 @@ void Vdp1Renderer::PolygonDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
     genPolygon(&sprite, &texture, NULL, NULL, 0);
   }
 
-  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1Ram);
+  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1RamRender);
   *texture.textdata = readPolygonColor(&cmd);
 
+}
+
+/* Build-time text collector entry (no renderer instance): same two texts the
+   clear pipeline compiles. */
+extern "C" void VkDumpClearShaderTextsForBuild(void) {
+  const std::string hdr = "#version 450\n";
+  std::string v = hdr + VkShaderTexts::clearVertex();
+  std::string f = hdr + VkShaderTexts::clearFrag();
+  VkShaderAotDumpText(VKSC_VERTEX, v.c_str(), v.size());
+  VkShaderAotDumpText(VKSC_FRAGMENT, f.c_str(), f.size());
+}
+
+void Vdp1Renderer::dumpShaderTexts() {
+  const std::string hdr = get_shader_header();
+  std::string v = hdr + VkShaderTexts::clearVertex();
+  std::string f = hdr + VkShaderTexts::clearFrag();
+  VkShaderAotDumpText(VKSC_VERTEX, v.c_str(), v.size());
+  VkShaderAotDumpText(VKSC_FRAGMENT, f.c_str(), f.size());
 }
 
 void Vdp1Renderer::genClearPipeline() {
@@ -1779,7 +2442,6 @@ void Vdp1Renderer::genClearPipeline() {
   VkDevice device = vulkan->getDevice();
 
   std::vector<Vertex> vertices;
-  std::vector<uint16_t> indices;
 
   Vertex a(glm::vec4(-1.0f, -1.0f, 0.0f, 1.0f), glm::vec4(0.0f, 0.0f, 0.0f, 0.0f), glm::vec4(0.0f, 1.0f, 0.0f, 1.0f));
   vertices.push_back(a);
@@ -1787,8 +2449,10 @@ void Vdp1Renderer::genClearPipeline() {
   vertices.push_back(b);
   Vertex c(glm::vec4(1.0f, 1.0f, 0.0f, 1.0f), glm::vec4(0.0f, 0.0f, 0.0f, 0.0f), glm::vec4(1.0f, 0.0f, 0.0f, 1.0f));
   vertices.push_back(c);
+  vertices.push_back(c);              /* second triangle: c, d, a */
   Vertex d(glm::vec4(-1.0f, 1.0f, 0.0f, 1.0f), glm::vec4(0.0f, 0.0f, 0.0f, 0.0f), glm::vec4(0.0f, 0.0f, 0.0f, 1.0f));
   vertices.push_back(d);
+  vertices.push_back(a);
 
   VkDeviceSize bufferSize = sizeof(vertices[0]) * vertices.size();
 
@@ -1815,53 +2479,8 @@ void Vdp1Renderer::genClearPipeline() {
   vkFreeMemory(device, stagingBufferMemory, nullptr);
 
 
-  indices.push_back(0);
-  indices.push_back(1);
-  indices.push_back(2);
-  indices.push_back(2);
-  indices.push_back(3);
-  indices.push_back(0);
-
-  bufferSize = sizeof(indices[0]) * indices.size();
-
-  vulkan->createBuffer(bufferSize,
-    VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-    stagingBuffer,
-    stagingBufferMemory);
-
-  vkMapMemory(device, stagingBufferMemory, 0, bufferSize, 0, &data);
-  memcpy(data, indices.data(), (size_t)bufferSize);
-  vkUnmapMemory(device, stagingBufferMemory);
-
-  vulkan->createBuffer(bufferSize,
-    VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, _indexBuffer, _indexBufferMemory);
-
-  vulkan->copyBuffer(stagingBuffer, _indexBuffer, bufferSize);
-
-  vkDestroyBuffer(device, stagingBuffer, nullptr);
-  vkFreeMemory(device, stagingBufferMemory, nullptr);
-
-
-  std::string vertexShaderName = R"S(
-    layout(location = 0) in vec4 a_position;
-    layout(location = 1) in vec4 inColor;
-    layout(location = 2) in vec4 a_texcoord;
-    void main() {
-        gl_Position = a_position;
-    }
-  )S";
-
-  std::string fragmentShaderName = R"S(
-    layout(binding = 0) uniform vdp2regs { 
-      vec4 clearColor;
-    };
-    layout(location = 0) out vec4 outColor;
-    void main() {
-        outColor = clearColor;
-    }
-  )S";
+  std::string vertexShaderName = VkShaderTexts::clearVertex();
+  std::string fragmentShaderName = VkShaderTexts::clearFrag();
 
   bufferSize = sizeof(ClearUbo);
   vulkan->createBuffer(bufferSize,
@@ -1913,48 +2532,54 @@ void Vdp1Renderer::genClearPipeline() {
     throw std::runtime_error("failed to allocate descriptor set!");
   }
 
-  Compiler compiler;
-  CompileOptions options;
-  options.SetOptimizationLevel(shaderc_optimization_level_performance);
+  /* The clear pass runs before everything else, so its two static shaders are
+     on the first-frame path: take them from the prebuilt table when possible,
+     like the pipeline and framebuffer shaders. */
+  const string clearVert = get_shader_header() + vertexShaderName;
+  const string clearFrag = get_shader_header() + fragmentShaderName;
 
-  SpvCompilationResult result = compiler.CompileGlslToSpv(
-    get_shader_header() + vertexShaderName,
-    shaderc_vertex_shader,
-    "clear vertex",
-    options);
-
-  std::cout << " erros: " << result.GetNumErrors() << std::endl;
-  if (result.GetNumErrors() != 0) {
-    std::cout << "messages: " << result.GetErrorMessage() << std::endl;
-    throw std::runtime_error(result.GetErrorMessage());
+  const uint32_t * vertSpirv = NULL;
+  uint32_t vertWords = 0;
+  std::vector<uint32_t> vertData;
+  if (VkShaderAotFind(VKSC_VERTEX, clearVert.c_str(), clearVert.size(),
+                      &vertSpirv, &vertWords) == 0) {
+    long long compiled_ms = 0;
+    if (VkShaderCompileToSpirv(VKSC_VERTEX, clearVert, "clear vertex", &vertData,
+                               &compiled_ms) == 0) {
+      throw std::runtime_error("failed to create shader module!");
+    }
+    LOGI("shader clear vertex compiled in %lld ms", compiled_ms);
+    vertSpirv = vertData.data();
+    vertWords = (uint32_t)vertData.size();
   }
-  std::vector<uint32_t> shaderData = { result.cbegin(), result.cend() };
 
   VkShaderModuleCreateInfo createInfo = {};
   createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-  createInfo.codeSize = shaderData.size() * sizeof(uint32_t);
-  createInfo.pCode = shaderData.data();
+  createInfo.codeSize = vertWords * sizeof(uint32_t);
+  createInfo.pCode = vertSpirv;
   if (vkCreateShaderModule(device, &createInfo, nullptr, &_vertShaderModule) != VK_SUCCESS) {
     throw std::runtime_error("failed to create shader module!");
   }
 
-  result = compiler.CompileGlslToSpv(
-    get_shader_header() + fragmentShaderName,
-    shaderc_fragment_shader,
-    "clear fragment",
-    options);
-
-  std::cout << " erros: " << result.GetNumErrors() << std::endl;
-  if (result.GetNumErrors() != 0) {
-    std::cout << "messages: " << result.GetErrorMessage() << std::endl;
-    throw std::runtime_error(result.GetErrorMessage());
+  const uint32_t * fragSpirv = NULL;
+  uint32_t fragWords = 0;
+  std::vector<uint32_t> fshaderData;
+  if (VkShaderAotFind(VKSC_FRAGMENT, clearFrag.c_str(), clearFrag.size(),
+                      &fragSpirv, &fragWords) == 0) {
+    long long compiled_ms = 0;
+    if (VkShaderCompileToSpirv(VKSC_FRAGMENT, clearFrag, "clear fragment", &fshaderData,
+                               &compiled_ms) == 0) {
+      throw std::runtime_error("failed to create shader module!");
+    }
+    LOGI("shader clear fragment compiled in %lld ms", compiled_ms);
+    fragSpirv = fshaderData.data();
+    fragWords = (uint32_t)fshaderData.size();
   }
 
-  std::vector<uint32_t> fshaderData = { result.cbegin(), result.cend() };
   VkShaderModuleCreateInfo fcreateInfo = {};
   fcreateInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-  fcreateInfo.codeSize = fshaderData.size() * sizeof(uint32_t);
-  fcreateInfo.pCode = fshaderData.data();
+  fcreateInfo.codeSize = fragWords * sizeof(uint32_t);
+  fcreateInfo.pCode = fragSpirv;
   if (vkCreateShaderModule(device, &fcreateInfo, nullptr, &_fragShaderModule) != VK_SUCCESS) {
     throw std::runtime_error("failed to create shader module!");
   }
@@ -2151,7 +2776,14 @@ void Vdp1Renderer::genClearPipeline() {
   pipelineInfo.basePipelineIndex = -1; // Optional
 
   VkPipeline graphicsPipeline;;
-  if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &_graphicsPipeline) != VK_SUCCESS) {
+  {
+    const double t0_ = VkGpuProf::nowMs();
+    const VkResult pr_ = vkCreateGraphicsPipelines(device, yabVkPipelineCacheFor(device), 1, &pipelineInfo, nullptr, &_graphicsPipeline);
+    yab_pipe_ms += VkGpuProf::nowMs() - t0_;
+    yab_pipe_n++;
+    (void)pr_;
+  }
+  if (_graphicsPipeline == VK_NULL_HANDLE) {
     throw std::runtime_error("failed to create graphics pipeline!");
   }
 
@@ -2228,6 +2860,7 @@ void  Vdp1Renderer::makeLinePolygon(s16 *v1, s16 *v2, float *outv) {
 
 
 void Vdp1Renderer::PolylineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
+  vdp1_probe.polyline++;
   s16 v[8];
   float line_poygon[8];
   u16 color;
@@ -2249,17 +2882,17 @@ void Vdp1Renderer::PolylineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
   polygon.blendmode = VDP1_COLOR_CL_REPLACE;
   polygon.linescreen = 0;
   polygon.dst = 0;
-  v[0] = localX + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x0C));
-  v[1] = localY + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x0E));
-  v[2] = localX + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x10));
-  v[3] = localY + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x12));
-  v[4] = localX + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x14));
-  v[5] = localY + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x16));
-  v[6] = localX + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x18));
-  v[7] = localY + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x1A));
+  v[0] = Vdp1Regs->localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x0C));
+  v[1] = Vdp1Regs->localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x0E));
+  v[2] = Vdp1Regs->localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x10));
+  v[3] = Vdp1Regs->localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x12));
+  v[4] = Vdp1Regs->localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x14));
+  v[5] = Vdp1Regs->localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x16));
+  v[6] = Vdp1Regs->localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x18));
+  v[7] = Vdp1Regs->localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x1A));
 
-  color = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x6);
-  CMDPMOD = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x4);
+  color = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x6);
+  CMDPMOD = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x4);
   polygon.uclipmode = (CMDPMOD >> 9) & 0x03;
   polygon.cor = 0x00;
   polygon.cog = 0x00;
@@ -2287,7 +2920,7 @@ void Vdp1Renderer::PolylineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
     int i;
     for (i = 0; i < 4; i++)
     {
-      color2 = T1ReadWord(Vdp1Ram, (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
+      color2 = T1ReadWord(Vdp1RamRender, (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
       col[(i << 2) + 0] = (float)((color2 & 0x001F)) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 1] = (float)((color2 & 0x03E0) >> 5) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 2] = (float)((color2 & 0x7C00) >> 10) / (float)(0x1F) - 0.5f;
@@ -2347,7 +2980,7 @@ void Vdp1Renderer::PolylineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
     genPolygon(&polygon, &texture, NULL, &c, 1);
   }
 
-  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1Ram);
+  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1RamRender);
   *texture.textdata = readPolygonColor(&cmd);
 
   /*
@@ -2382,7 +3015,7 @@ void Vdp1Renderer::PolylineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
       }
     }
     else {
-      Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1Ram);
+      Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1RamRender);
       *texture.textdata = Vdp1ReadPolygonColor(&cmd);
     }
   */
@@ -2500,6 +3133,7 @@ void Vdp1Renderer::PolylineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
 }
 
 void Vdp1Renderer::LineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
+  vdp1_probe.line++;
   s16 v[4];
   u16 color;
   u16 CMDPMOD;
@@ -2523,13 +3157,13 @@ void Vdp1Renderer::LineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
   polygon.blendmode = VDP1_COLOR_CL_REPLACE;
   polygon.linescreen = 0;
   polygon.dst = 0;
-  v[0] = localX + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x0C));
-  v[1] = localY + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x0E));
-  v[2] = localX + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x10));
-  v[3] = localY + (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x12));
+  v[0] = Vdp1Regs->localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x0C));
+  v[1] = Vdp1Regs->localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x0E));
+  v[2] = Vdp1Regs->localX + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x10));
+  v[3] = Vdp1Regs->localY + (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x12));
 
-  color = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x6);
-  CMDPMOD = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x4);
+  color = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x6);
+  CMDPMOD = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x4);
   polygon.uclipmode = (CMDPMOD >> 9) & 0x03;
 
   if (color & 0x8000)
@@ -2552,7 +3186,7 @@ void Vdp1Renderer::LineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
     int i;
     for (i = 0; i < 4; i += 2)
     {
-      color2 = T1ReadWord(Vdp1Ram, (T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
+      color2 = T1ReadWord(Vdp1RamRender, (T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0x1C) << 3) + (i << 1));
       col[(i << 2) + 0] = (float)((color2 & 0x001F)) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 1] = (float)((color2 & 0x03E0) >> 5) / (float)(0x1F) - 0.5f;
       col[(i << 2) + 2] = (float)((color2 & 0x7C00) >> 10) / (float)(0x1F) - 0.5f;
@@ -2604,14 +3238,14 @@ void Vdp1Renderer::LineDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
     genPolygon(&polygon, &texture, NULL, NULL, 0);
   }
 
-  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1Ram);
+  Vdp1ReadCommand(&cmd, Vdp1Regs->addr, Vdp1RamRender);
   *texture.textdata = readPolygonColor(&cmd);
 
 }
 
 void Vdp1Renderer::LocalCoordinate(u8 * ram, Vdp1 * regs) {
-  localX = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0xC);
-  localY = T1ReadWord(Vdp1Ram, Vdp1Regs->addr + 0xE);
+  Vdp1Regs->localX = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0xC);
+  Vdp1Regs->localY = T1ReadWord(Vdp1RamRender, Vdp1Regs->addr + 0xE);
 }
 
 void Vdp1Renderer::readPriority(vdp1cmd_struct *cmd, int * priority, int * colorcl, int * normal_shadow)
@@ -2639,9 +3273,9 @@ void Vdp1Renderer::readPriority(vdp1cmd_struct *cmd, int * priority, int * color
     *priority = 0;
 
     charAddr = cmd->CMDSRCA * 8;
-    dot = T1ReadByte(Vdp1Ram, charAddr & 0x7FFFF);
+    dot = T1ReadByte(Vdp1RamRender, charAddr & 0x7FFFF);
     colorLut = cmd->CMDCOLR * 8;
-    lutPri = T1ReadWord(Vdp1Ram, (dot >> 4) * 2 + colorLut);
+    lutPri = T1ReadWord(Vdp1RamRender, (dot >> 4) * 2 + colorLut);
     if (!(lutPri & 0x8000)) {
       not_lut = 0;
       reg_src = &lutPri;
@@ -2944,7 +3578,7 @@ void Vdp1Renderer::readTexture(vdp1cmd_struct *cmd, YglSprite *sprite, CharTextu
       j = 0;
       endcnt = 0;
       while (j < sprite->w) {
-        dot = T1ReadByte(Vdp1Ram, charAddr & 0x7FFFF);
+        dot = T1ReadByte(Vdp1RamRender, charAddr & 0x7FFFF);
 
         // Pixel 1
         if (endcnt >= 2) {
@@ -3016,7 +3650,7 @@ void Vdp1Renderer::readTexture(vdp1cmd_struct *cmd, YglSprite *sprite, CharTextu
       endcnt = 0;
       while (j < sprite->w)
       {
-        dot = T1ReadByte(Vdp1Ram, charAddr & 0x7FFFF);
+        dot = T1ReadByte(Vdp1RamRender, charAddr & 0x7FFFF);
 
         if (!END && endcnt >= 2) {
           *texture->textdata++ = 0;
@@ -3031,7 +3665,7 @@ void Vdp1Renderer::readTexture(vdp1cmd_struct *cmd, YglSprite *sprite, CharTextu
           endcnt++;
         }
         else {
-          const int colorindex = T1ReadWord(Vdp1Ram, ((dot >> 4) * 2 + colorLut) & 0x7FFFF);
+          const int colorindex = T1ReadWord(Vdp1RamRender, ((dot >> 4) * 2 + colorLut) & 0x7FFFF);
           if ((colorindex & 0x8000) && MSB_SHADOW) {
             *texture->textdata++ = VDP1COLOR(1, 0, priority, 1, 0);
           }
@@ -3071,7 +3705,7 @@ void Vdp1Renderer::readTexture(vdp1cmd_struct *cmd, YglSprite *sprite, CharTextu
           endcnt++;
         }
         else {
-          const int colorindex = T1ReadWord(Vdp1Ram, ((dot & 0xF) * 2 + colorLut) & 0x7FFFF);
+          const int colorindex = T1ReadWord(Vdp1RamRender, ((dot & 0xF) * 2 + colorLut) & 0x7FFFF);
           if ((colorindex & 0x8000) && MSB_SHADOW)
           {
             *texture->textdata++ = VDP1COLOR(1, 0, priority, 1, 0);
@@ -3113,7 +3747,7 @@ void Vdp1Renderer::readTexture(vdp1cmd_struct *cmd, YglSprite *sprite, CharTextu
       endcnt = 0;
       for (j = 0; j < sprite->w; j++)
       {
-        dot = T1ReadByte(Vdp1Ram, charAddr & 0x7FFFF);
+        dot = T1ReadByte(Vdp1RamRender, charAddr & 0x7FFFF);
         charAddr++;
         if (endcnt >= 2) {
           *texture->textdata++ = 0x0;
@@ -3153,7 +3787,7 @@ void Vdp1Renderer::readTexture(vdp1cmd_struct *cmd, YglSprite *sprite, CharTextu
       endcnt = 0;
       for (j = 0; j < sprite->w; j++)
       {
-        dot = T1ReadByte(Vdp1Ram, charAddr & 0x7FFFF);
+        dot = T1ReadByte(Vdp1RamRender, charAddr & 0x7FFFF);
         charAddr++;
         if (endcnt >= 2) {
           *texture->textdata++ = 0x0;
@@ -3193,7 +3827,7 @@ void Vdp1Renderer::readTexture(vdp1cmd_struct *cmd, YglSprite *sprite, CharTextu
     for (i = 0; i < sprite->h; i++) {
       endcnt = 0;
       for (j = 0; j < sprite->w; j++) {
-        dot = T1ReadByte(Vdp1Ram, charAddr & 0x7FFFF);
+        dot = T1ReadByte(Vdp1RamRender, charAddr & 0x7FFFF);
         charAddr++;
         if (endcnt >= 2) {
           *texture->textdata++ = 0x0;
@@ -3242,7 +3876,7 @@ void Vdp1Renderer::readTexture(vdp1cmd_struct *cmd, YglSprite *sprite, CharTextu
       endcnt = 0;
       for (j = 0; j < sprite->w; j++)
       {
-        dot = T1ReadWord(Vdp1Ram, charAddr & 0x7FFFF);
+        dot = T1ReadWord(Vdp1RamRender, charAddr & 0x7FFFF);
         charAddr += 2;
 
         if (endcnt == 2) {
@@ -3336,7 +3970,7 @@ u32 Vdp1Renderer::readPolygonColor(vdp1cmd_struct *cmd)
       return VDP1COLOR(0, colorcl, priority, 0, VDP1COLOR16TO24(cmd->CMDCOLR));
     }
 
-    temp = T1ReadWord(Vdp1Ram, colorLut & 0x7FFFF);
+    temp = T1ReadWord(Vdp1RamRender, colorLut & 0x7FFFF);
     if (temp & 0x8000) {
       if (MSB) color = VDP1COLOR(0, 1, priority, 1, 0);
       else color = VDP1COLOR(0, colorcl, priority, 0, VDP1COLOR16TO24(temp));
@@ -3461,10 +4095,17 @@ u32 Vdp1Renderer::readPolygonColor(vdp1cmd_struct *cmd)
   return color;
 }
 
-
 int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * colors, TextureCache * c, int cash_flg) {
-
-  unsigned int x, y;
+  if (g_vdp1area_on < 0) {
+    const char *e = getenv("YAB_VDP1AREA");
+    g_vdp1area_on = (e != NULL) ? (e[0] == '1') : (YAB_PROBE_DEFAULT_ON != 0);
+  }
+  if (g_vdp1area_on) {
+    g_vdp1area_q += 1.0;
+    g_vdp1area_px += (double)input->w * (double)input->h;
+  }
+  if (input->uclipmode != 0) fieldNeedsStencil = true;
+  unsigned int x = 0, y = 0;
   VdpPipeline *program;
   float * vtxa;
   float q[4];
@@ -3549,7 +4190,6 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
     program = currentPipeLine;
   }
 
-  
 
   Vertex tmp[4];
   tmp[0].pos[0] = input->vertices[0];
@@ -3633,6 +4273,27 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
     tmp[3].color[3] = colors[15];
   }
 
+  /* TEMPORARY probe (YAB_VDP1PROBE=1): quads and the screen area they cover, to
+     tell a geometry problem from a per-pixel one. */
+  {
+    static int pp_ = -1; static double pq_, pa_, pn_;
+    if (pp_ < 0) { const char *e_ = getenv("YAB_VDP1PROBE"); pp_ = (e_ != NULL && e_[0] == '1'); }
+    if (pp_) {
+      const float *v_ = input->vertices;
+      float x0_ = v_[0], x1_ = v_[0], y0_ = v_[1], y1_ = v_[1];
+      for (int k_ = 2; k_ < 8; k_ += 2) {
+        if (v_[k_] < x0_) x0_ = v_[k_]; if (v_[k_] > x1_) x1_ = v_[k_];
+        if (v_[k_ + 1] < y0_) y0_ = v_[k_ + 1]; if (v_[k_ + 1] > y1_) y1_ = v_[k_ + 1];
+      }
+      pq_ += 1.0; pa_ += (double)(x1_ - x0_) * (double)(y1_ - y0_); pn_ += 1.0;
+      if (((int)pn_ % 60) == 0) {
+        fprintf(stderr, "vdp1area: fields=%.0f quads=%.1f area=%.2f screens\n",
+                pn_, pq_ / pn_, pa_ / pn_ / ((double)offscreenPass.width * (double)offscreenPass.height));
+        pq_ = pa_ = pn_ = 0.0;
+      }
+    }
+  }
+
   // TESS?
   if (proygonMode == GPU_TESSERATION && prg != PG_VDP1_SYSTEM_CLIP && prg != PG_VDP1_USER_CLIP ) {
 
@@ -3645,18 +4306,85 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
     tmp[3].texCoord[2] = 0.0f;
     tmp[3].texCoord[3] = 1.0f;
 
-    int lastVertex = program->vertices.size();
-
-    program->indices.push_back(lastVertex + 0);
-    program->indices.push_back(lastVertex + 1);
-    program->indices.push_back(lastVertex + 2);
-    program->indices.push_back(lastVertex + 3);
-    program->vertices.push_back(tmp[0]);
-    program->vertices.push_back(tmp[1]);
-    program->vertices.push_back(tmp[2]);
-    program->vertices.push_back(tmp[3]);
+    /* One four-point patch. */
+    program->addVertices(tmp, 4);
 
   }else{
+
+    /* Subdivided quad: draw the subdivision grid the GLES renderer uses (see
+       Vdp1TessGridSize() in vdp1_tess.h) instead of two triangles.  Degenerate quads lose
+       one texture half on the plain split; distorted ones follow the diagonal
+       where VDP1 interpolates bilinearly.  Texture coordinates stay in atlas
+       texel units here (the vertex shader divides by u_texsize) and q is 1,
+       exactly like YglTriangleGrowShading_in. */
+    {
+      int qtess = 1;
+      /* The clip rectangles are not VDP1 sprites and are never subdivided
+         (the clip path of the GLES backend does not go through its grid). */
+      if (prg != PG_VDP1_SYSTEM_CLIP && prg != PG_VDP1_USER_CLIP)
+        qtess = Vdp1TessGridSize(input, colors != NULL, proygonMode);
+      {
+        FILE *f = qdump_file();
+        if (f != NULL) {
+          const float *v = input->vertices;
+          fprintf(f, "Q %d %d %d %d %d %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f\n",
+                  qtess, input->dst, colors != NULL, input->w, input->h,
+                  v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+        }
+      }
+      if (qtess > 1) {
+        const float * v = input->vertices;
+        const int T = qtess;
+        const float s_step = (tmp[2].texCoord[0] - tmp[0].texCoord[0]) / (float)T;
+        const float t_step = (tmp[2].texCoord[1] - tmp[0].texCoord[1]) / (float)T;
+        const float adx = (v[6] - v[0]) / (float)T, ady = (v[7] - v[1]) / (float)T;
+        const float bcx = (v[4] - v[2]) / (float)T, bcy = (v[5] - v[3]) / (float)T;
+
+        for (int tv = 0; tv < T; tv++) {
+          const float ax = v[0] + adx * tv, ay = v[1] + ady * tv;
+          const float bx = v[2] + bcx * tv, by = v[3] + bcy * tv;
+          const float abx = (bx - ax) / (float)T, aby = (by - ay) / (float)T;
+          const float cx = v[2] + bcx * (tv + 1), cy = v[3] + bcy * (tv + 1);
+          const float dx = v[0] + adx * (tv + 1), dy = v[1] + ady * (tv + 1);
+          const float dcx = (cx - dx) / (float)T, dcy = (cy - dy) / (float)T;
+
+          for (int tu = 0; tu < T; tu++) {
+            const float dax = ax + abx * tu, day = ay + aby * tu;
+            const float dbx = dax + abx,     dby = day + aby;
+            const float ddx = dx + dcx * tu, ddy = dy + dcy * tu;
+            const float dcx2 = ddx + dcx,    dcy2 = ddy + dcy;
+            /* Cell corners: lower left, lower right, upper right, upper left
+               (same winding as ygles.c).  The quad draw splits them into the two
+               triangles it used to be expanded into here. */
+            const float cpx[4] = { dax, dbx, dcx2, ddx };
+            const float cpy[4] = { day, dby, dcy2, ddy };
+            const int   cpu2[4] = { 0, 1, 1, 0 };
+            const int   cpv2[4] = { 0, 0, 1, 1 };
+            const float s0 = tmp[0].texCoord[0] + s_step * tu;
+            const float t0 = tmp[0].texCoord[1] + t_step * tv;
+            Vertex quad[4];
+            for (int k = 0; k < 4; k++) {
+              quad[k].pos[0] = cpx[k];  quad[k].pos[1] = cpy[k];
+              quad[k].pos[2] = 0.0f;    quad[k].pos[3] = 1.0f;
+              quad[k].texCoord[0] = s0 + s_step * cpu2[k];
+              quad[k].texCoord[1] = t0 + t_step * cpv2[k];
+              quad[k].texCoord[2] = 0.0f;
+              quad[k].texCoord[3] = 1.0f;
+              if (colors != NULL) {
+                const float uu = (float)(tu + cpu2[k]), vv = (float)(tv + cpv2[k]);
+                for (int ch = 0; ch < 4; ch++) {
+                  /* bilinear vertex colour, same weights as ygles.c */
+                  quad[k].color[ch] = (((tmp[0].color[ch] * (T - uu) + tmp[1].color[ch] * uu) / (float)T * (T - vv))
+                                     + ((tmp[3].color[ch] * (T - uu) + tmp[2].color[ch] * uu) / (float)T * vv)) / (float)T;
+                }
+              }
+            }
+            program->addQuad(quad);
+          }
+        }
+        return 0;
+      }
+    }
 
     if (input->dst == 1)
     {
@@ -3693,19 +4421,7 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
     }
 
 
-    int lastVertex = program->vertices.size();
-
-    program->indices.push_back(lastVertex + 0);
-    program->indices.push_back(lastVertex + 1);
-    program->indices.push_back(lastVertex + 2);
-    program->indices.push_back(lastVertex + 2);
-    program->indices.push_back(lastVertex + 3);
-    program->indices.push_back(lastVertex + 0);
-
-    program->vertices.push_back(tmp[0]);
-    program->vertices.push_back(tmp[1]);
-    program->vertices.push_back(tmp[2]);
-    program->vertices.push_back(tmp[3]);
+    program->addQuad(tmp);
   }
 
   return 0;
@@ -3714,6 +4430,10 @@ int Vdp1Renderer::genPolygon(YglSprite * input, CharTexture * output, float * co
 
 extern "C" {
   extern u8 * Vdp1FrameBuffer[2];
+}
+
+void Vdp1Renderer::waitUploads() {
+  if (tm != nullptr) tm->waitUploads();
 }
 
 void Vdp1Renderer::readFrameBuffer(u32 type, u32 addr, void * out) {
@@ -3764,6 +4484,14 @@ void Vdp1Renderer::readFrameBuffer(u32 type, u32 addr, void * out) {
   }
 
   VkDevice device = vulkan->getDevice();
+  /* The readback is cached for the field.  If the system clip grew after it was
+     taken, the cached area can be smaller than the pixel being read; drop the
+     cache so the block below takes it again at the current size instead of
+     indexing past the mapped image. */
+  if (offscreenPass.color[drawframe].readed &&
+      ((int)Pix >= dstWidth || (int)Line >= dstHeight)) {
+    offscreenPass.color[drawframe].readed = false;
+  }
   if (offscreenPass.color[drawframe].readed == false) {
 
     VkImage srcImage = offscreenPass.color[drawframe].image;
@@ -3886,15 +4614,18 @@ void Vdp1Renderer::readFrameBuffer(u32 type, u32 addr, void * out) {
       VK_PIPELINE_STAGE_TRANSFER_BIT,
       VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
 
-    // Transition swapchain image from present to transfer source layout
+    /* The colour attachment rests in SHADER_READ_ONLY_OPTIMAL (that is the
+       offscreen pass's finalLayout).  Take it for a transfer read and give it
+       back further down: the next render pass declares that same layout as its
+       initialLayout. */
     vks::tools::insertImageMemoryBarrier(
       cmdBuffer,
       srcImage,
-      VK_ACCESS_MEMORY_READ_BIT,
+      VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
       VK_ACCESS_TRANSFER_READ_BIT,
-      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-      VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
       VK_PIPELINE_STAGE_TRANSFER_BIT,
       VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
 
@@ -3932,13 +4663,13 @@ void Vdp1Renderer::readFrameBuffer(u32 type, u32 addr, void * out) {
       VK_PIPELINE_STAGE_TRANSFER_BIT,
       VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
 
-    // Transition swapchain image from present to transfer source layout
+    // The blit left dstDeviceImage in TRANSFER_DST_OPTIMAL; the copy below reads it.
     vks::tools::insertImageMemoryBarrier(
       cmdBuffer,
       dstDeviceImage,
-      VK_ACCESS_MEMORY_READ_BIT,
+      VK_ACCESS_TRANSFER_WRITE_BIT,
       VK_ACCESS_TRANSFER_READ_BIT,
-      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
       VK_PIPELINE_STAGE_TRANSFER_BIT,
       VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -3962,6 +4693,18 @@ void Vdp1Renderer::readFrameBuffer(u32 type, u32 addr, void * out) {
       1,
       &imageCopyRegion);
 
+    // Give the colour attachment back in the layout the offscreen pass begins in.
+    vks::tools::insertImageMemoryBarrier(
+      cmdBuffer,
+      srcImage,
+      VK_ACCESS_TRANSFER_READ_BIT,
+      VK_ACCESS_SHADER_READ_BIT,
+      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+      VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
+
     VK_CHECK_RESULT(vkEndCommandBuffer(cmdBuffer));
 
     VkSubmitInfo submitInfo = vks::initializers::submitInfo();
@@ -3972,7 +4715,7 @@ void Vdp1Renderer::readFrameBuffer(u32 type, u32 addr, void * out) {
     VkFence fence;
     VK_CHECK_RESULT(vkCreateFence(device, &fenceInfo, nullptr, &fence));
     // Submit to the queue
-    VK_CHECK_RESULT(vkQueueSubmit(vulkan->getVulkanQueue(), 1, &submitInfo, fence));
+    VK_CHECK_RESULT(yabLibretroVkQueueSubmit(vulkan->getVulkanQueue(), 1, &submitInfo, fence));
     // Wait for the fence to signal that command buffer has finished executing
     VK_CHECK_RESULT(vkWaitForFences(device, 1, &fence, VK_TRUE, DEFAULT_FENCE_TIMEOUT));
     vkDestroyFence(device, fence, nullptr);
@@ -4058,6 +4801,7 @@ void Vdp1Renderer::blitCpuWrittenFramebuffer(int target) {
   if (cpuFramebufferWriteCount[target] == 0) return;
 
   cpuFramebufferWriteCount[target] = 0;
+  cpuBlitTarget = target;
   //cpuFramebufferWriteCount[1] = 0;
 
 
@@ -4141,6 +4885,7 @@ void Vdp1Renderer::blitCpuWrittenFramebuffer(int target) {
       memAllocInfo.memoryTypeIndex = vulkan->findMemoryType(memRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
       VK_CHECK_RESULT(vkAllocateMemory(device, &memAllocInfo, nullptr, &writeImageMemory));
       VK_CHECK_RESULT(vkBindImageMemory(device, writeImage, writeImageMemory, 0));
+      writeImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
   }
 
@@ -4153,11 +4898,16 @@ void Vdp1Renderer::blitCpuWrittenFramebuffer(int target) {
   // Map image memory so we can start copying from it
   uint32_t* data;
   vkMapMemory(device, writeImageMemory, 0, VK_WHOLE_SIZE, 0, (void**)&data);
-  data += subResourceLayout.offset;
+  data += subResourceLayout.offset / 4;
 
+  /* A linear-tiled image does not necessarily have rowPitch == width * 4: the
+     driver pads every row.  Writing with the width as the row stride shifts
+     each row sideways by the padding and shears the whole image (the NFS
+     loading screen showed exactly that). */
+  const uint32_t dstPitch = (uint32_t)(subResourceLayout.rowPitch / 4);
   for (int v = 0; v < writeHeight; v++) {
     for (int u = 0; u < writeWidth; u++) {
-      data[writeWidth* (writeHeight - 1 - v) + u] = cpuWriteBuffer[cpuWidth*(cpuHeight - 1 - v) + u];
+      data[dstPitch * (writeHeight - 1 - v) + u] = cpuWriteBuffer[cpuWidth*(cpuHeight - 1 - v) + u];
     }
   }
 
@@ -4170,28 +4920,32 @@ void Vdp1Renderer::blitCpuWrittenFramebuffer(int target) {
   VkCommandBufferBeginInfo cmdBufInfo = vks::initializers::commandBufferBeginInfo();
   VK_CHECK_RESULT(vkBeginCommandBuffer(cmdBuffer, &cmdBufInfo));
 
-  // Transition destination image to transfer destination layout
+  /* The colour attachment rests in SHADER_READ_ONLY_OPTIMAL (the offscreen
+     pass's finalLayout); the blit writes it and the barrier further down puts
+     it back, because the next render pass begins in that layout. */
   vks::tools::insertImageMemoryBarrier(
     cmdBuffer,
     dstImage,
-    0,
+    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
     VK_ACCESS_TRANSFER_WRITE_BIT,
-    VK_IMAGE_LAYOUT_UNDEFINED,
+    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-    VK_PIPELINE_STAGE_TRANSFER_BIT,
+    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
     VK_PIPELINE_STAGE_TRANSFER_BIT,
     VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
 
 
-  // Transition swapchain image from present to transfer source layout
+  /* writeImage is host-written; the host write has to be made visible to the
+     transfer read, and the layout used here is whatever the previous
+     submission left it in. */
   vks::tools::insertImageMemoryBarrier(
     cmdBuffer,
     writeImage,
-    VK_ACCESS_MEMORY_READ_BIT,
+    VK_ACCESS_HOST_WRITE_BIT,
     VK_ACCESS_TRANSFER_READ_BIT,
-    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+    writeImageLayout,
     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-    VK_PIPELINE_STAGE_TRANSFER_BIT,
+    VK_PIPELINE_STAGE_HOST_BIT,
     VK_PIPELINE_STAGE_TRANSFER_BIT,
     VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
 
@@ -4200,7 +4954,17 @@ void Vdp1Renderer::blitCpuWrittenFramebuffer(int target) {
   imageBlitRegion.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
   imageBlitRegion.srcSubresource.layerCount = 1;
   imageBlitRegion.srcOffsets[1].x = writeWidth * ((float)vdp2Width / (float)writeWidth);
-  imageBlitRegion.srcOffsets[1].y = writeHeight * ((float)vdp2Height / (float)writeHeight);
+  /* The CPU-written rows are copied bottom-up (framebuffer y = 0 is the last
+     row of the image), so if the system clip is taller than the VDP2 screen
+     the rows outside the screen sit at the low end of the image and the source
+     rect has to start there: row 0 is framebuffer y = writeHeight - 1. */
+  if ((int32_t)writeHeight > (int32_t)vdp2Height) {
+    imageBlitRegion.srcOffsets[0].y = (int32_t)writeHeight - (int32_t)vdp2Height;
+    imageBlitRegion.srcOffsets[1].y = (int32_t)writeHeight;
+  }
+  else {
+    imageBlitRegion.srcOffsets[1].y = writeHeight * ((float)vdp2Height / (float)writeHeight);
+  }
   imageBlitRegion.srcOffsets[1].z = 1;
   imageBlitRegion.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
   imageBlitRegion.dstSubresource.layerCount = 1;
@@ -4217,6 +4981,18 @@ void Vdp1Renderer::blitCpuWrittenFramebuffer(int target) {
     &imageBlitRegion,
     VK_FILTER_NEAREST);
 
+  // Give the colour attachment back in the layout the offscreen pass begins in.
+  vks::tools::insertImageMemoryBarrier(
+    cmdBuffer,
+    dstImage,
+    VK_ACCESS_TRANSFER_WRITE_BIT,
+    VK_ACCESS_SHADER_READ_BIT,
+    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    VK_PIPELINE_STAGE_TRANSFER_BIT,
+    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+    VkImageSubresourceRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
+
   VK_CHECK_RESULT(vkEndCommandBuffer(cmdBuffer));
 
   VkSubmitInfo submitInfo = vks::initializers::submitInfo();
@@ -4227,11 +5003,13 @@ void Vdp1Renderer::blitCpuWrittenFramebuffer(int target) {
   VkFence fence;
   VK_CHECK_RESULT(vkCreateFence(device, &fenceInfo, nullptr, &fence));
   // Submit to the queue
-  VK_CHECK_RESULT(vkQueueSubmit(vulkan->getVulkanQueue(), 1, &submitInfo, fence));
+  VK_CHECK_RESULT(yabLibretroVkQueueSubmit(vulkan->getVulkanQueue(), 1, &submitInfo, fence));
   // Wait for the fence to signal that command buffer has finished executing
   VK_CHECK_RESULT(vkWaitForFences(device, 1, &fence, VK_TRUE, DEFAULT_FENCE_TIMEOUT));
   vkDestroyFence(device, fence, nullptr);
   vkFreeCommandBuffers(device, _command_pool, 1, &cmdBuffer);
+
+  writeImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 
 }
 

@@ -24,6 +24,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 
 #define LOG_MSG_MAX    1024
 #define LOG_PREFIX_MAX 64
@@ -118,11 +121,18 @@ void LogVPrintf(int level, const char *fmt, va_list ap)
 
    if (s_sink != NULL)
       s_sink(level, line);
-   else
+#if defined(__ANDROID__)
+   /* Mirror to logcat: the front end's own logger may drop or filter the
+      callback (an app's stdout goes to /dev/null), and a probe build has to be
+      observable from `adb logcat -s yaba`. */
+   __android_log_print(ANDROID_LOG_INFO, "yaba", "%s", line);
+#else
+   if (s_sink == NULL)
    {
       fputs(line, stdout);
       fflush(stdout);
    }
+#endif
 }
 
 void LogPrintf(int level, const char *fmt, ...)

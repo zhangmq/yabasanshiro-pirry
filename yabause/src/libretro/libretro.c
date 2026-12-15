@@ -36,10 +36,17 @@
 
 #include "libretro.h"
 #include "libretro_core_options.h"   /* core options v2 table */
+#ifdef HAVE_VULKAN
+#include "vulkan/VIDVulkanCInterface.h"   /* VIDCORE_VULKAN, CVIDVulkan */
+#endif
 #include "log.h"
 #include <pthread.h>
 #include <signal.h>
+/* Not on Android: a core does not install handlers there (see
+   retro_set_environment), so the backtrace code is not compiled either. */
+#if !defined(__ANDROID__)
 #include <execinfo.h>
+#endif
 #include <unistd.h>
 #include <time.h>
 #include <GLES3/gl3.h>
@@ -77,8 +84,14 @@ static unsigned ev_posted, ev_seen;
 static pthread_mutex_t st_mtx = PTHREAD_MUTEX_INITIALIZER;
 static double acc_draw_ms, acc_present_ms, acc_wait_ms;
 static double acc_machine_ms;
+static double acc_machine_cpu_ms;
 static unsigned acc_machine_n;
 static unsigned acc_calls;
+/* Temporary probe: whole retro_run call, the gap before it (front end side) and
+   the Vdp2FinishField slice (limiter + Sync + VIN token). */
+static double acc_call_ms, acc_gap_ms, acc_finish_ms;
+static struct timespec rr_prev_out;
+static int rr_have_prev;
 
 static void on_event_posted(void)
 {
@@ -132,10 +145,11 @@ extern unsigned Vdp2FieldSeq(void);
 extern void EnableAutoFrameSkip(void);
 extern void DisableAutoFrameSkip(void);
 extern int  g_perline_requested;
-/* Config-driven globals of the standalone (main.cpp:346/364) that the engine
-   reads directly and whose engine defaults differ from the standalone's. */
-extern int  g_scsp_dsp_off;      /* scsp.c:163 defaults to 1 = SCSP DSP off   */
-extern int  g_texcache_persist;  /* yglcache.c:49 defaults to 0               */
+/* Config-driven engine state of the standalone (main.cpp:346/364): the engine
+   owns the values and now exposes setters, so the option strings stay here. */
+extern void ScspSetDspEnabled(int enabled);   /* scsp.c, wraps g_scsp_dsp_off */
+extern void YabSetTexcachePersist(int on);    /* yglcache.c                    */
+extern int  YabGetTexcachePersist(void);      /* yglcache.c                    */
 extern int  g_emulated_bios;   /* port_stubs.c: 0 when a real BIOS is used */
 extern void YabauseSetDecilineMode(int on);
 
@@ -173,6 +187,7 @@ static int cmd_disc_eject;
 static char cmd_disc_path[YAB_PATH_MAX];
 
 extern int YabSaveStateBuffer(void **buffer, size_t *size);
+extern size_t YabSaveStateBufferMax(void);
 extern int YabLoadStateBuffer(const void *buffer, size_t size);
 /* Engine-side repair after a state load/reset: the state restores Vdp1Regs/
    Vdp2Regs/RAM but not the renderer's field state machine (queues, snapshots,
@@ -218,6 +233,7 @@ static int yab_cmd_exec(int type, const void *load, size_t load_size,
       }
    } else if (type == YAB_CMD_LOAD) {
       ok = (YabLoadStateBuffer(load, load_size) == 0) ? 1 : 0;
+      LOG_INFO("engine: state load %s (%u bytes)", ok ? "ok" : "FAILED", (unsigned)load_size);
       if (ok) {
          Vdp2AfterLoadState();
          SNDLibretroDropBacklog();
@@ -433,7 +449,9 @@ static void *machine_main(void *arg)
       cheat_apply_pending();/* front end reset()/set() since the last field */
       if (!machine_run)
          break;
+      struct timespec c0, c1;
       clock_gettime(CLOCK_MONOTONIC, &m0);
+      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
       /* One machine frame through the peripheral core: PERDummy just runs
          YabauseExec(), PERLIBRETRO applies the published pad state first. */
       if (PERCore != NULL)
@@ -442,8 +460,10 @@ static void *machine_main(void *arg)
          YabauseExec();
       sram_sync();
       clock_gettime(CLOCK_MONOTONIC, &m1);
+      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
       pthread_mutex_lock(&st_mtx);
       acc_machine_ms += (m1.tv_sec - m0.tv_sec) * 1e3 + (m1.tv_nsec - m0.tv_nsec) / 1e6;
+      acc_machine_cpu_ms += (c1.tv_sec - c0.tv_sec) * 1e3 + (c1.tv_nsec - c0.tv_nsec) / 1e6;
       acc_machine_n++;
       pthread_mutex_unlock(&st_mtx);
    }
@@ -521,6 +541,10 @@ static unsigned msg_iface_version;
 #define GEOMETRY_MAX_W 704            /* Saturn native maximum */
 #define GEOMETRY_MAX_H 512
 
+/* Set when the front end prefers a Vulkan context: the engine then runs the
+   Vulkan renderer (yabause/src/vulkan) instead of the GL one. */
+static int hw_is_vulkan;
+
 void *LibretroFrontFbo(void);
 
 static int game_width  = 320;         /* size the engine was last reconciled to */
@@ -582,6 +606,21 @@ static void core_apply_resolution(void)
       return;
    g_mode_pending = 0;
 
+   if (hw_is_vulkan) {
+      /* The Vulkan renderer owns its targets: Resize() reaches
+         VIDVulkanResize -> VIDVulkan::resize -> Window::resize, which rebuilds
+         the renderer's offscreen targets and the images handed to the front end
+         at the new extent.  Nothing here is GL state, so the _Ygl part below is
+         skipped.  on = 1 / aspect = FULL are the values the GL path has always
+         used: the engine must not letterbox its own frame, the front end scales.
+         A mode change is applied before this field's draw, so it shows one field
+         later -- the same rule the GL path follows. */
+      VIDCore->Resize(0, 0, (unsigned)nw, (unsigned)nh, 1, FULL);
+      game_width  = nw;
+      game_height = nh;
+      return;
+   }
+
    /* on = 1, aspect = FULL: the engine must not letterbox its own frame (the
       front end scales), and screen_width/height follow the frame so that
       SetSaturnResolution() keeps GlWidth/GlHeight at the frame size. */
@@ -614,9 +653,17 @@ static unsigned drained_total, drained_none;
 /* Called by the platform layer (yui_libretro.c) at the engine's present point. */
 void LibretroPresentFrame(void)
 {
-   /* Called from YuiSwapBuffers(), i.e. inside the engine's YglRender stack.
-      Only record it here: video_cb must run outside the engine stack, where the
-      frontend can safely draw its own present/HUD/swap on this context. */
+   /* Called from YuiSwapBuffers(), i.e. inside the engine's render stack.  The
+      Vulkan renderer hands its picture over here -- the present point every host
+      of this renderer uses (the standalone and the Android port present from the
+      same hook) -- and video_cb still runs outside the engine stack, where the
+      frontend can safely draw its own present/HUD/swap. */
+   if (hw_is_vulkan) {
+#ifdef HAVE_VULKAN
+      extern int yabLibretroVkPresentFrame(void);
+      yabLibretroVkPresentFrame();
+#endif
+   }
    frame_ready++;
 }
 
@@ -658,6 +705,8 @@ void *LibretroFrontFbo(void)
 static void bind_frontend_fbo(void)
 {
    GLuint fb;
+   if (hw_is_vulkan)
+      return;   /* the Vulkan renderer binds its own per-slot images */
    if (_Ygl == NULL)
       return;
    fb = (GLuint)(uintptr_t)LibretroFrontFbo();
@@ -824,7 +873,7 @@ static int  opt_stv_eeprom_save;                /* write <save>/<game>.nv on exi
 static int  opt_stv_service;                  /* Test/Service/Pause keys */
 
 /* Engine-side hooks without a header of their own. */
-extern int  g_interlace_half_menu;      /* vidogl.c:3619, read per draw          */
+extern void Vdp2SetInterlaceHalf(int on);   /* vidogl.c, read via InterlaceHalfActive() */
 extern void ScspSetCddaVolume(int v);   /* scsp.c:1962, read per mix             */
 extern void ScspSetCddaMute(int on_val); /* scsp.c:5707, read per sample          */
 extern void ScspSetSfxVolume(int v);    /* scsp.c:1963, read per mix             */
@@ -1017,17 +1066,17 @@ static void yab_options_apply(void)
 {
    if (opt_texcache_persist != applied_texcache) {
       applied_texcache = opt_texcache_persist;
-      g_texcache_persist = opt_texcache_persist;
+      YabSetTexcachePersist(opt_texcache_persist);
       LOG_INFO("option: texture cache persist %s", opt_texcache_persist ? "on" : "off");
    }
    if (opt_interlace_half != applied_interlace) {
       applied_interlace = opt_interlace_half;
-      g_interlace_half_menu = opt_interlace_half;
+      Vdp2SetInterlaceHalf(opt_interlace_half);
       LOG_INFO("option: interlace backgrounds %s", opt_interlace_half ? "on" : "off");
    }
    if (opt_scsp_dsp != applied_dsp) {
       applied_dsp = opt_scsp_dsp;
-      g_scsp_dsp_off = opt_scsp_dsp ? 0 : 1;
+      ScspSetDspEnabled(opt_scsp_dsp);
       LOG_INFO("option: SCSP DSP %s", opt_scsp_dsp ? "on" : "off");
    }
    if (opt_mute_cdda != applied_mute_cdda) {
@@ -1147,26 +1196,55 @@ static void yab_osd(int level, unsigned priority, unsigned duration_ms,
 
 void LibretroEngineContextReset(void)
 {
-   /* The front end's context is current here, and its callback is the only
-      thing that knows where this context's entry points live: fill the table
-      before the first GL call, which is log_gl_state() right below.  Nothing
-      here links a GL library, so an unresolved name is a log line and a failed
-      draw instead of a load-time "undefined symbol" for the whole core. */
-   int gl_missing = YglGlProcResolve(hw.get_proc_address);
-   if (gl_missing != 0)
-      LOG_WARN("engine: %d GL entry point(s) unresolved, drawing will fail",
-               gl_missing);
+   if (hw_is_vulkan) {
+#ifdef HAVE_VULKAN
+      /* The front end created the device and the queue: hand them to the
+         renderer's Window and stop there.  The renderer's own init runs from
+         VideoInit() -> CVIDVulkan.Init() inside YabauseInit() below, exactly
+         where the GL core's does. */
+      extern int yabLibretroVkAttachRenderer(unsigned width, unsigned height);
+      const struct retro_hw_render_interface *iface = NULL;
+      if (environ_cb != NULL &&
+          environ_cb(RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE, &iface) &&
+          iface != NULL && iface->interface_type == RETRO_HW_RENDER_INTERFACE_VULKAN) {
+         extern void yabLibretroVkSetInterface(void *iface);
+         yabLibretroVkSetInterface((void *)iface);
+         if (yabLibretroVkAttachRenderer(320, 224) != 0) {
+            LOG_WARN("engine: the Vulkan render interface was not usable");
+            return;
+         }
+      } else {
+         LOG_WARN("engine: the front end gave no Vulkan render interface");
+         return;
+      }
+#endif
+   } else {
+      /* The front end's context is current here, and its callback is the only
+         thing that knows where this context's entry points live: fill the table
+         before the first GL call, which is log_gl_state() right below.  Nothing
+         here links a GL library, so an unresolved name is a log line and a failed
+         draw instead of a load-time "undefined symbol" for the whole core. */
+      int gl_missing = YglGlProcResolve(hw.get_proc_address);
+      if (gl_missing != 0)
+         LOG_WARN("engine: %d GL entry point(s) unresolved, drawing will fail",
+                  gl_missing);
+   }
    if (engine_up) return;
    LOG_INFO("engine: YabauseInit (frontend consumer)");
    LOG_INFO("option: polygon mode %d (0 perspective+subdiv, 1 CPU tess, 2 GPU tess, 3 plain perspective)", opt_polygon_mode);
-   log_gl_state("before-init");
+   if (!hw_is_vulkan)
+      log_gl_state("before-init");
 
    Vdp2SetFrontendConsumer(1);
    {
       static yabauseinit_struct yinit;
       memset(&yinit, 0, sizeof(yinit));
       yinit.sh2coretype     = opt_sh2coretype;   /* core option "SH2 Core" */
+#ifdef HAVE_VULKAN
+      yinit.vidcoretype     = hw_is_vulkan ? VIDCORE_VULKAN : VIDCORE_OGL;
+#else
       yinit.vidcoretype     = VIDCORE_OGL;
+#endif
       yinit.sndcoretype     = SNDCORE_LIBRETRO;   /* SCSP thread -> retro_run -> audio_batch_cb */
       yinit.m68kcoretype    = M68KCORE_MUSASHI;
       yinit.percoretype     = PERCORE_LIBRETRO;   /* pad on port 1, see PERLIBRETROJoy */
@@ -1185,8 +1263,16 @@ void LibretroEngineContextReset(void)
          divergence (e.g. scsp_main_mode 0 = CpuTime changes the SCSP thread and
          makes SyncCPUtoSCSP wait every field).  See CONFIG-ALIGN-20261109.md. */
       /* Upstream timing: the SCSP thread paces the 68k on the wall clock (the
-         value the standalone and the upstream libretro front end pass). */
-      yinit.scsp_main_mode  = SCSP_MAIN_MODE_REALTIME;
+         value the standalone and the upstream libretro front end pass).
+         YAB_SCSP_CPUTIME=1 pins it to the emulated clock instead: on the wall
+         clock two runs of the same build differ by a field now and then, so a
+         field-by-field GL-against-Vulkan comparison has to be done with this
+         set (a test knob only; the default stays upstream's). */
+      {
+         const char *scsp_cpu_time = getenv("YAB_SCSP_CPUTIME");
+         yinit.scsp_main_mode = (scsp_cpu_time != NULL && scsp_cpu_time[0] == '1')
+                                ? SCSP_MAIN_MODE_CPUTIME : SCSP_MAIN_MODE_REALTIME;
+      }
       yinit.scsp_sync_count_per_frame = 1;    /* g_scsp_sync */
       yinit.rotate_screen   = 0;
       yinit.rbg_resolution_mode = opt_rbg_resolution_mode;
@@ -1256,16 +1342,18 @@ void LibretroEngineContextReset(void)
          (2026-11-16: DoA heavy 36.4 -> 55.4 fps, VF2 heavyB 40.1 -> 56.2,
          Sega Rally 56.1 -> 58.9, GA/Daytona equal with ~3 ms less draw).
          YAB_TEXCACHE_PERSIST=0/1 still overrides it for A/B runs. */
-      g_scsp_dsp_off = opt_scsp_dsp ? 0 : 1;   /* core option "SCSP DSP" */
+      ScspSetDspEnabled(opt_scsp_dsp);   /* core option "SCSP DSP" */
+      YabSetTexcachePersist(opt_texcache_persist);
       {
          /* The env override exists for A/B runs only; say so loudly when it
             wins, otherwise an option seems to be ignored. */
          const char *tp = getenv("YAB_TEXCACHE_PERSIST");
-         g_texcache_persist = (tp != NULL) ? atoi(tp) : opt_texcache_persist;
-         if (tp != NULL)
+         if (tp != NULL) {
+            YabSetTexcachePersist(atoi(tp));
             LOG_WARN("option: texture cache persist = %d OVERRIDDEN by "
                      "YAB_TEXCACHE_PERSIST=%s (option wanted %d)",
-                     g_texcache_persist, tp, opt_texcache_persist);
+                     YabGetTexcachePersist(), tp, opt_texcache_persist);
+         }
       }
       if (YabauseInit(&yinit) != 0) {
          yab_osd(LOG_LVL_ERROR, 3, 5000, "YabauseInit failed");
@@ -1283,14 +1371,14 @@ void LibretroEngineContextReset(void)
       }
       /* Options that are plain engine state rather than init-time fields: set
          them once the engine exists (SCSP/SMPC objects are alive now). */
-      g_interlace_half_menu = opt_interlace_half;
+      Vdp2SetInterlaceHalf(opt_interlace_half);
       ScspSetCddaVolume(opt_cd_volume);
       ScspSetSfxVolume(opt_sfx_volume);
       SmpcSetSystemLanguage(opt_system_language);
       yab_options_seed();
       LOG_INFO("option: initial state dsp=%d cd=%d sfx=%d language=%d interlace=%d texcache=%d",
                opt_scsp_dsp, opt_cd_volume, opt_sfx_volume, opt_system_language,
-               opt_interlace_half, g_texcache_persist);
+               opt_interlace_half, YabGetTexcachePersist());
       /* Audio: the SCSP thread produces at its own wall-clock rate.  With env 22
          the front end's audio thread pulls 512-frame periods from the ring and
          submits them from inside its own callback; without it, the consumer
@@ -1359,12 +1447,13 @@ void LibretroEngineContextReset(void)
    }
    /* Render target: the FBO the frontend handed us.  ygles.c sets
       _Ygl->default_fbo = 0 when it initialises, which in a libretro hw core is
-      not the surface the frontend presents. */
-   {
+      not the surface the frontend presents.  The Vulkan renderer owns its own
+      images (one pair per front-end sync slot) and has no _Ygl state at all. */
+   if (!hw_is_vulkan) {
       extern void *LibretroFrontFbo(void);
       _Ygl->default_fbo = (GLuint)(uintptr_t)LibretroFrontFbo();
+      reset_gl_state_for_frontend("after-init");
    }
-   reset_gl_state_for_frontend("after-init");
    }
    /* Apply what the front end staged before the engine existed (see
       cheat_commit()); CheatInit() has run, so the table is there now. */
@@ -1461,6 +1550,20 @@ static void core_log_sink(int level, const char *line)
    it is configured), so they are resolved again at every load instead of being
    cached from retro_set_environment.  The core never creates a directory: it
    writes into the save directory it was given. */
+
+/* The driver pipeline cache blob lives next to the rest of what this core
+   persists for a title.  The path is rebuilt from the save directory resolved
+   for this load; when the front end gave none, the renderer keeps the cache in
+   memory only. */
+const char *yabLibretroVkCachePath(void)
+{
+   static char path[sizeof(libretro_save_dir) + 32];
+   if (libretro_save_dir[0] == '\0')
+      return NULL;
+   snprintf(path, sizeof(path), "%s/yabasanshiro.vkpipe", libretro_save_dir);
+   return path;
+}
+
 static void resolve_frontend_paths(retro_environment_t cb, int log)
 {
    const char *save_dir = NULL;
@@ -1509,7 +1612,10 @@ static struct retro_hw_render_callback hw;
 
 
 /* Crash evidence: a segfault here otherwise leaves nothing but a dead process.
-   The backtrace goes to stderr, which the frontend redirects into its log. */
+   The backtrace goes to stderr, which the frontend redirects into its log.
+   Android has its own crash reporting (see retro_set_environment), so none of
+   this is compiled for it. */
+#if !defined(__ANDROID__)
 static void crash_handler(int sig)
 {
    void *bt[32];
@@ -1519,6 +1625,7 @@ static void crash_handler(int sig)
    backtrace_symbols_fd(bt, n, 2);
    _exit(128 + sig);
 }
+#endif
 
 RETRO_API void retro_set_environment(retro_environment_t cb)
 {
@@ -1529,14 +1636,20 @@ RETRO_API void retro_set_environment(retro_environment_t cb)
    {
       static int installed;
       if (!installed) {
+         /* Android: fatal signals are left to the platform's crash reporter
+            (debuggerd).  A handler installed by the app hides the crash from it
+            (no tombstone), and the platform's unwinder is the one that can walk
+            the thread that actually faulted. */
+#if !defined(__ANDROID__)
          struct sigaction sa;
-         installed = 1;
          memset(&sa, 0, sizeof(sa));
          sa.sa_handler = crash_handler;
          sa.sa_flags = SA_RESETHAND;
          sigaction(SIGSEGV, &sa, NULL);
          sigaction(SIGABRT, &sa, NULL);
          sigaction(SIGBUS, &sa, NULL);
+#endif
+         installed = 1;
       }
    }
 
@@ -2180,6 +2293,11 @@ RETRO_API void retro_run(void)
       the field loop below (and once here for the no-engine path).  No audio
       heartbeat: the SCSP runs on the machine's clock, so a front end that stops
       calling us stops production by itself (sndlibretro.c). */
+   struct timespec rr_in;
+   clock_gettime(CLOCK_MONOTONIC, &rr_in);
+   if (rr_have_prev) {
+      acc_gap_ms += (rr_in.tv_sec - rr_prev_out.tv_sec) * 1e3 + (rr_in.tv_nsec - rr_prev_out.tv_nsec) / 1e6;
+   }
    yab_in_run = 1;
 
    /* Diagnostic only (RAX_SAVETEST): drive the savestate path a menu resume
@@ -2283,8 +2401,10 @@ RETRO_API void retro_run(void)
                vertex attributes in render_finish, and it rebinds the texture
                it needs at the start of every draw, so only the texture unit
                is left to clear here. */
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, 0);
+            if (!hw_is_vulkan) {
+               glActiveTexture(GL_TEXTURE0);
+               glBindTexture(GL_TEXTURE_2D, 0);
+            }
             clock_gettime(CLOCK_MONOTONIC, &t1);
             frame_sent = frame_ready;
             video_cb(RETRO_HW_FRAME_BUFFER_VALID,
@@ -2293,7 +2413,11 @@ RETRO_API void retro_run(void)
             clock_gettime(CLOCK_MONOTONIC, &t2);
             acc_present_ms += (t2.tv_sec - t1.tv_sec) * 1e3 + (t2.tv_nsec - t1.tv_nsec) / 1e6;
          }
-         Vdp2FinishField();   /* limiter (clock + skip decision + sleep), Sync, VIN token */
+         { struct timespec f0, f1;
+           clock_gettime(CLOCK_MONOTONIC, &f0);
+           Vdp2FinishField();   /* limiter (clock + skip decision + sleep), Sync, VIN token */
+           clock_gettime(CLOCK_MONOTONIC, &f1);
+           acc_finish_ms += (f1.tv_sec - f0.tv_sec) * 1e3 + (f1.tv_nsec - f0.tv_nsec) / 1e6; }
          if (drew)
             break;
       }
@@ -2355,10 +2479,12 @@ RETRO_API void retro_run(void)
                /* draw/wait/swap are per retro_run call; machine is per field.
                   swap = time inside video_cb, i.e. the front end's present
                   including its vsync wait (not core work). */
-               LOG_INFO("segment: calls/s=%.0f draw_ms=%.2f wait_ms=%.2f machine_ms=%.2f (n=%u) swap_ms=%.2f",
+               LOG_INFO("segment: calls/s=%.0f draw_ms=%.2f wait_ms=%.2f machine_ms=%.2f (n=%u) swap_ms=%.2f machine_cpu_ms=%.2f call_ms=%.2f gap_ms=%.2f finish_ms=%.2f",
                         acc_calls / dt, acc_draw_ms / c, acc_wait_ms / c, acc_machine_ms / mc,
-                        acc_machine_n, acc_present_ms / c);
-               acc_draw_ms = acc_present_ms = acc_wait_ms = acc_machine_ms = 0.0;
+                        acc_machine_n, acc_present_ms / c, acc_machine_cpu_ms / mc,
+                        acc_call_ms / c, acc_gap_ms / c, acc_finish_ms / c);
+               acc_draw_ms = acc_present_ms = acc_wait_ms = acc_machine_ms = acc_machine_cpu_ms = 0.0;
+               acc_call_ms = acc_gap_ms = acc_finish_ms = 0.0;
                acc_calls = acc_machine_n = 0;
             }
             {
@@ -2422,6 +2548,11 @@ RETRO_API void retro_run(void)
    if (frame_count % FRAME_LOG_INTERVAL == 0)
       LOG_DEBUG("run=%u ready=%u sent=%u drained=%u none=%u vin=%u",
                 frame_count, frame_ready, frame_sent, drained_total, drained_none, engine_up);
+   { struct timespec rr_out;
+     clock_gettime(CLOCK_MONOTONIC, &rr_out);
+     acc_call_ms += (rr_out.tv_sec - rr_in.tv_sec) * 1e3 + (rr_out.tv_nsec - rr_in.tv_nsec) / 1e6;
+     rr_prev_out = rr_out;
+     rr_have_prev = 1; }
    yab_in_run = 0;
 }
 
@@ -2432,13 +2563,13 @@ RETRO_API size_t retro_serialize_size(void)
 {
    if (!engine_up)
       return 0;
-   if (state_size == 0) {
-      if (yab_cmd_wait(YAB_CMD_SAVE, NULL, 0) && cmd_save_buf != NULL)
-         state_size = cmd_save_size + (2u << 20);
-      free(cmd_save_buf);
-      cmd_save_buf = NULL;
-      cmd_save_size = 0;
-   }
+   /* Probing a save here under-measures badly: the front end asks this while
+      the machine is still initialising (the first probe measured 48 bytes for
+      a state that is 4.9 MB once the game runs), and the front end then holds
+      a buffer far too small for the real state.  Report the buffer the saver
+      can write instead; a state that fills it fails the save on both sides. */
+   if (state_size == 0)
+      state_size = YabSaveStateBufferMax();
    return state_size;
 }
 
@@ -2463,13 +2594,10 @@ RETRO_API bool retro_serialize(void *data, size_t size)
    memcpy(data, cmd_save_buf, cmd_save_size);
    if (size > cmd_save_size)
       memset((uint8_t *)data + cmd_save_size, 0, size - cmd_save_size);
-   /* YabLoadStateStream() requires header.size == (bytes - 0x14); the frontend
-      allocated exactly the size we reported, so rewrite that field for the
-      padded buffer (the engine's own value is the unpadded payload size). */
-   {
-      uint32_t payload = (uint32_t)(size - 0x14);
-      memcpy((uint8_t *)data + 8, &payload, sizeof(payload));
-   }
+   /* The engine's header keeps the size of the state it actually wrote; the
+      tail of the front end's buffer stays zero.  (Rewriting it to the padded
+      length made loading depend on the front end handing back exactly that
+      many bytes, which RetroArch's RZIP container does not.) */
    free(cmd_save_buf);
    cmd_save_buf = NULL;
    cmd_save_size = 0;
@@ -2478,8 +2606,11 @@ RETRO_API bool retro_serialize(void *data, size_t size)
 
 RETRO_API bool retro_unserialize(const void *data, size_t size)
 {
-   if (!engine_up || data == NULL || size == 0)
+   if (!engine_up || data == NULL || size == 0) {
+      LOG_INFO("engine: retro_unserialize refused (engine_up=%d data=%d size=%u)",
+               engine_up ? 1 : 0, data != NULL ? 1 : 0, (unsigned)size);
       return false;
+   }
    return yab_cmd_wait(YAB_CMD_LOAD, data, size) ? true : false;
 }
 
@@ -2974,22 +3105,86 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
       set_environment: the front end creates the context only once the content
       is accepted, and a front end that refuses GLES3 has to fail the load
       here -- this core has no software frame path to fall back to. */
+#ifdef HAVE_VULKAN
+   /* A front end that prefers Vulkan gets a Vulkan context and the Vulkan
+      renderer; every other front end keeps the GLES3 path unchanged. */
+   {
+      unsigned pref = RETRO_HW_CONTEXT_NONE;
+      if (environ_cb != NULL)
+         environ_cb(RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, &pref);
+      /* The front end's hint (6 = Vulkan); it is what decides here. */
+      LOG_INFO("engine: preferred hw render hint = %u", pref);
+      if (pref == RETRO_HW_CONTEXT_VULKAN) {
+         /* Tell the front end which instance version the shaders need before it
+            creates the instance, and before SET_HW_RENDER asks for the context.
+            The callbacks live in the Vulkan window TU because they need Vulkan
+            types; this file only passes the block through. */
+         {
+            extern const void * yabLibretroVkNegotiationInterface(void);
+            const void *neg = yabLibretroVkNegotiationInterface();
+            if (environ_cb != NULL && neg != NULL) {
+               if (!environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE,
+                               (void *)neg))
+                  LOG_INFO("engine: front end has no Vulkan context negotiation; "
+                           "asking for Vulkan 1.1 through SET_HW_RENDER anyway");
+            }
+         }
+         memset(&hw, 0, sizeof(hw));
+         hw.context_type    = RETRO_HW_CONTEXT_VULKAN;
+         hw.version_major   = 1;
+         hw.version_minor   = 1;
+         hw.context_reset   = LibretroEngineContextReset;
+         hw.context_destroy = LibretroEngineContextDestroy;
+         if (environ_cb == NULL || !environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw)) {
+            yab_osd(LOG_LVL_ERROR, 3, 5000,
+                    "front end refused SET_HW_RENDER(Vulkan); failing the load");
+            return false;
+         }
+         hw_is_vulkan = 1;
+         LOG_INFO("engine: Vulkan context requested");
+         goto hw_ready;
+      }
+   }
+#endif
    memset(&hw, 0, sizeof(hw));
+#if defined(YAB_GL_DESKTOP)
+   /* Host build.  The renderer draws from client memory (glVertexAttribPointer
+      with no buffer object bound) and reads glGetString(GL_EXTENSIONS), so it
+      needs a compatibility profile: a GL 3.2+ core profile rejects both.
+      RETRO_HW_CONTEXT_OPENGL is documented as "driver can choose to use latest
+      compatibility context", and RetroArch turns any request of 3.2 or newer
+      into a core profile unconditionally, so 2.0 is the version that yields the
+      newest compatibility context (the host's driver answers 4.6, which the
+      desktop shader variants need). */
+   hw.context_type       = RETRO_HW_CONTEXT_OPENGL;
+   hw.version_major      = 2;
+   hw.version_minor      = 0;
+#else
    hw.context_type       = RETRO_HW_CONTEXT_OPENGLES3;
    hw.version_major      = 3;
    hw.version_minor      = 0;
+#endif
    hw.depth              = true;
    hw.stencil            = true;
    hw.bottom_left_origin = true;
    hw.context_reset      = LibretroEngineContextReset;
    hw.context_destroy    = LibretroEngineContextDestroy;
    if (environ_cb == NULL || !environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw)) {
+#if defined(YAB_GL_DESKTOP)
+      yab_osd(LOG_LVL_ERROR, 3, 5000,
+              "front end refused SET_HW_RENDER(desktop GL); no software path, "
+              "failing the load");
+#else
       yab_osd(LOG_LVL_ERROR, 3, 5000,
               "front end refused SET_HW_RENDER(GLES3); no software path, "
               "failing the load");
+#endif
       return false;
    }
 
+#ifdef HAVE_VULKAN
+hw_ready:
+#endif
    /* The front end owns these two directories and may have changed them for
       this content: ask again before anything builds a path from them. */
    resolve_frontend_paths(environ_cb, 1);

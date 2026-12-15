@@ -19,6 +19,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 */
 
 #include "VIDVulkan.h"
+#include "VkShaderAot.h"
 #include "VIDVulkanCInterface.h"
 #include "Window.h"
 #include <iostream>
@@ -37,8 +38,125 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "Shared.h"
 #include "RBGGeneratorVulkan.h"
 
+/* TEMPORARY probe (YAB_BLOCK_PROBE=1): wall time per VDP2 layer build path, so a
+   slow scene can be attributed to one code path instead of a whole layer. */
+namespace {
+struct VkSplitProbe {
+  static const int N = 5;
+  double ms[N];
+  unsigned n[N];
+  int on;
+  VkSplitProbe() : on(-1) { for (int i = 0; i < N; i++) { ms[i] = 0.0; n[i] = 0; } }
+  static double nowMs() {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+  }
+  void add(int i, double t0) {
+    if (on < 0) { const char *e = getenv("YAB_BLOCK_PROBE"); on = (e != NULL && e[0] != 0 && e[0] != '0'); }
+    if (!on) return;
+    ms[i] += nowMs() - t0;
+    n[i]++;
+  }
+  void reset() { for (int i = 0; i < N; i++) { ms[i] = 0.0; n[i] = 0; } }
+};
+VkSplitProbe g_vk_split;
+
+/* TEMPORARY probe (YAB_VK_BLOCK_PROBE=1): how many draws the main pass makes and
+   how much screen area they cover per field -- i.e. the overdraw factor.  The
+   frame's GPU time is dominated by the VDP2 layer draws, and this tells whether
+   that is many full-screen layers or a heavy per-fragment shader. */
+struct VkAreaProbe {
+  int on;
+  unsigned fields;
+  double draws, quads, area;
+  /* Render passes a field is split into (main + one end/resume pair and one
+     offscreen pass per effect layer).  Each split stores and reloads the whole
+     colour and depth attachment, so this count is the field's DRAM traffic in
+     units of one full attachment. */
+  double passes, effects;
+  double wins, blends;
+  double byid[256];
+  /* Same table split by the VDP2 layer that contributed the quads, so it can
+     be matched against the GL renderer's per-program id. */
+  double byidL[8][256];
+  double fb;
+  VkAreaProbe() : on(-1), fields(0), draws(0.0), quads(0.0), area(0.0), passes(0.0), effects(0.0),
+                  wins(0.0), blends(0.0), fb(0.0) {
+    for (int i = 0; i < 256; i++) byid[i] = 0.0;
+    for (int l = 0; l < 8; l++) for (int i = 0; i < 256; i++) byidL[l][i] = 0.0;
+  }
+};
+VkAreaProbe g_vk_area;
+static inline bool vk_area_on(void) {
+  if (g_vk_area.on < 0) {
+    const char *e = getenv("YAB_VK_BLOCK_PROBE");
+    g_vk_area.on = (e != NULL && e[0] != 0 && e[0] != '0');
+  }
+  return g_vk_area.on != 0;
+}
+
+/* TEMPORARY probe (YAB_BLOCK_PROBE=1): where the per-cell VDP2 polygon work
+   goes.  Two buckets per call -- picking the program and filling the layer's
+   state, then everything after it (vertex positions, the atlas lookup, texture
+   coordinates, the quad append) -- plus how often the program changes, which
+   throws the pipeline object away and takes a new one. */
+static double g_gp_ms[2];
+static unsigned g_gp_calls, g_gp_switches;
+static inline int gp_probe_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("YAB_BLOCK_PROBE");
+    on = (e != NULL && e[0] != 0 && e[0] != '0');
+  }
+  return on;
+}
+static inline double gp_now(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
+}
+/* TEMPORARY probe (YAB_BLOCK_PROBE=1): which per-line path the map rasterisers
+   take -- the word run, or the generic per-pixel fetch -- and the layer settings
+   that decide it, so a slow phase can be attributed to a path instead of a guess. */
+static unsigned g_pl_word_lines, g_pl_pixel_lines, g_pl_pixel_px, g_pl_mid_lines;
+static int g_pl_mode[6];
+static inline void pl_note_mode(const vdp2draw_struct *i) {
+  g_pl_mode[0] = i->colornumber;
+  g_pl_mode[1] = i->patternwh;
+  g_pl_mode[2] = (int)i->cellw;
+  g_pl_mode[3] = (int)(i->charaddr & 0x7);
+  g_pl_mode[4] = i->specialprimode;
+  g_pl_mode[5] = i->islinescroll;
+}
+/* TEMPORARY probe (YAB_VK_MID_CMP=1): the word run and the middle rung are run
+   over the same input and their outputs compared, line by line and, once a
+   second, over every flip/start column/run length.  Comparing two runs through
+   a dumped image needs a field number both runs reach in the same emulated
+   state, and that is not reproducible here; this is. */
+static unsigned g_cmp_pairs, g_cmp_bad, g_cmp_logged;
+static unsigned g_cmp_sweeps;
+static int g_cmp_sweep_go;
+static inline int pl_cmp_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("YAB_VK_MID_CMP");
+    on = (e != NULL && e[0] == '1');
+  }
+  return on;
+}
+struct VkSplitScope {
+  int i;
+  double t0;
+  explicit VkSplitScope(int i_) : i(i_), t0(VkSplitProbe::nowMs()) {}
+  ~VkSplitScope() { g_vk_split.add(i, t0); }
+};
+}
+
 #include "VulkanInitializers.hpp"
 #include "VulkanTools.h"
+#include "VkGpuProf.h"
+#include "../yab_probe.h"
 
 #if defined(__ANDROID__)
 #define VK_CHECK_RESULT(f)																				\
@@ -78,6 +196,26 @@ extern "C" {
 #include "ygl.h"
 #include "yui.h"
 #include "frameprofile.h"
+
+  /* The `interlace backgrounds` core option, owned by the GLES renderer
+     (vidogl.c): the same switch, so both backends render the option the same
+     way.  Its state is written by Vdp2SetInterlaceHalf() from the front end. */
+  int InterlaceHalfActive(void);
+
+  /* vdp2.cpp: TVMD as of VBlank-IN, before the game's VBlank routine.  With the
+     decoupled VBlank-IN the renderer runs after ScuSendVBlankIN, so the live
+     TVMD can already be the next scene's.  The GLES path (ygles.c YglRender)
+     takes its display on/off decision from this latch; the Vulkan path used the
+     live register and therefore rendered one field the GL path blanks (a
+     stale layer list composited with the next scene's palette). */
+  u16 Vdp2TvmdForRender(void);
+
+  /* Window_libretro.cpp: submit on the front end's queue and hand the image
+     over.  Declared here (not in the function) because a linkage
+     specification is only allowed at namespace scope. */
+  /* The frame is recorded here and handed over in YuiSwapBuffers(). */
+  void yabLibretroVkFrameRecorded(VkCommandBuffer cmd, unsigned slot);
+  extern "C" VkSemaphore yabLibretroVkSlotSemaphore(unsigned slot);
 
   int VIDVulkanInit(void) { return VIDVulkan::getInstance()->init(); }
   void VIDVulkanDeInit(void) { VIDVulkan::getInstance()->deInit(); }
@@ -172,8 +310,14 @@ extern "C" {
   extern Vdp2 * fixVdp2Regs;
 
 
-  PFN_vkCmdSetStencilTestEnableEXT vkCmdSetStencilTestEnable = 0;
-  PFN_vkCmdSetStencilOpEXT vkCmdSetStencilOp = 0;
+  // Do not name these after the entry points: vkCmdSetStencilTestEnable and
+  // vkCmdSetStencilOp are Vulkan 1.3 core functions exported by libvulkan, and a
+  // default-visibility global of that name is interposed by the loader as soon
+  // as the renderer lives in a shared object (the core).  The assignment below
+  // would then write into the loader's read-only text and fault.  Internal
+  // linkage plus a pfn- name keeps the storage private.
+  static PFN_vkCmdSetStencilTestEnableEXT pfnCmdSetStencilTestEnableEXT = 0;
+  static PFN_vkCmdSetStencilOpEXT pfnCmdSetStencilOpEXT = 0;
 
 }
 
@@ -191,6 +335,7 @@ VIDVulkan::VIDVulkan()
   pipleLineRBG0 = NULL;
   frameCount = 0;
   pipleLineFactory = NULL;
+  polygonMode = PERSPECTIVE_CORRECTION;
   layers.reserve(10);
 }
 
@@ -232,9 +377,14 @@ int VIDVulkan::init(void)
   tm->init(512, 1024);
 
   vm = new VertexManager(this);
-  vm->init(1024 * 128, 1024 * 128);
+  vm->init(1024 * 128);
 
   vdp1 = new Vdp1Renderer(_device_width, _device_height, this);
+  /* Apply the configured mode now: the setting handler only propagates a
+     *change*, and a renderer created while the mode already equals the default
+     used to keep whatever was in the field (uninitialised). */
+  vdp1->setPolygonMode(polygonMode);
+  Vdp1GroundShading::polygonMode = polygonMode;
   vdp1->setUp();
 
   windowRenderer = new WindowRenderer(vdp2width, vdp2height, this);
@@ -251,12 +401,29 @@ int VIDVulkan::init(void)
   backPiepline = new VdpBack(this, tm, vm);
   backPiepline->setRenderPass(getRenderPass());
   backPiepline->createGraphicsPipeline();
+  if (getenv("YAB_VK_SHADERDUMP_ALL") != NULL) {
+    /* Enumerate every shader this renderer can ask for, not only the ones a
+       test game happened to reach: every pipeline id the factory knows (in both
+       VDP1 polygon modes, because the tessellation texts are chosen in the
+       constructor), the back pipeline and the VDP1 clear pass.  The framebuffer
+       and RBG generators dump their own texts from their setups (both run above
+       this point), and the summary reports how many of the dumped texts the
+       built table does not contain. */
+    backPiepline->dumpShaderTexts();
+    pipleLineFactory->dumpAllShaderTexts(this, tm, vm);
+    const int saved_polygon_mode = Vdp1GroundShading::polygonMode;
+    Vdp1GroundShading::polygonMode = GPU_TESSERATION;
+    pipleLineFactory->dumpAllShaderTexts(this, tm, vm);
+    Vdp1GroundShading::polygonMode = saved_polygon_mode;
+    vdp1->dumpShaderTexts();
+    VkShaderAotVerifySummary();
+  }
 
   std::set<std::string> exts = get_supported_extensions();
 
   const VkDevice device = _renderer->GetVulkanDevice();
-  vkCmdSetStencilTestEnable = (PFN_vkCmdSetStencilTestEnableEXT)vkGetDeviceProcAddr(device, "vkCmdSetStencilTestEnableEXT");
-  vkCmdSetStencilOp = (PFN_vkCmdSetStencilOpEXT)vkGetDeviceProcAddr(device, "vkCmdSetStencilOpEXT");
+  pfnCmdSetStencilTestEnableEXT = (PFN_vkCmdSetStencilTestEnableEXT)vkGetDeviceProcAddr(device, "vkCmdSetStencilTestEnableEXT");
+  pfnCmdSetStencilOpEXT = (PFN_vkCmdSetStencilOpEXT)vkGetDeviceProcAddr(device, "vkCmdSetStencilOpEXT");
 
   generateOffscreenRenderer();
 
@@ -278,6 +445,14 @@ int VIDVulkan::init(void)
 
 void VIDVulkan::deInit(void)
 {
+#ifdef __LIBRETRO__
+  /* Everything below destroys objects a submitted command buffer may still be
+     using.  The front end does not fence the core's submissions for it, so wait
+     for the device once, through the helper that holds lock_queue, before the
+     first destroy.  The per-object waits this path used to have are gone. */
+  yabLibretroVkDeviceWaitIdle(getDevice());
+#endif
+
   if (vdp1 != nullptr) {
     delete vdp1;
     vdp1 = nullptr;
@@ -300,6 +475,32 @@ void VIDVulkan::deInit(void)
 
   deleteOfscreenPath();
   freeSubRenderTarget();
+  /* The effect programs: the layer and blit pipelines are owned by the factory,
+     these four are the renderer's own (see generateOffscreenRenderer). */
+  for (int b = 0; b < BLIT_BLEND_COUNT; b++) {
+    if (offscreenRenderer.mosaic[b] != nullptr) {
+      delete offscreenRenderer.mosaic[b];
+      offscreenRenderer.mosaic[b] = nullptr;
+    }
+  }
+  if (offscreenRenderer.perline != nullptr) {
+    delete offscreenRenderer.perline;
+    offscreenRenderer.perline = nullptr;
+  }
+  if (offscreenRenderer.perlineDestination != nullptr) {
+    delete offscreenRenderer.perlineDestination;
+    offscreenRenderer.perlineDestination = nullptr;
+  }
+  for (int b = 0; b < BLIT_BLEND_COUNT; b++) {
+    if (offscreenRenderer.blur[b] != nullptr) {
+      delete offscreenRenderer.blur[b];
+      offscreenRenderer.blur[b] = nullptr;
+    }
+  }
+  if (field_resume_pass != VK_NULL_HANDLE) {
+    vkDestroyRenderPass(getDevice(), field_resume_pass, nullptr);
+    field_resume_pass = VK_NULL_HANDLE;
+  }
 
   if (vm != nullptr) {
     delete vm;
@@ -360,9 +561,12 @@ void VIDVulkan::resize(int originx, int originy, unsigned int w, unsigned int h,
   _device_height = h;
 
   isFullScreen = on;
-  originx = originx;
-  originy = originy;
-  aspect_rate_mode = aspect_rate_mode;
+  /* These three were parameter-to-itself (the parameters shadow the members),
+     so the caller's values never reached the object: originx/originy kept
+     whatever they had and aspect_rate_mode stayed at its default. */
+  this->originx = originx;
+  this->originy = originy;
+  this->aspect_rate_mode = (ASPECT_RATE_MODE)aspect_rate_mode;
 
   int tmpw = vdp2width;
   int tmph = vdp2height;
@@ -385,8 +589,19 @@ void VIDVulkan::Vdp1DrawStart(void)
 {
   if (rebuildPipelines == 1) {
     pipleLineFactory->dicardAllPielines();
+#ifdef __LIBRETRO__
+    /* The VDP1 objects built by the port share one pipeline per id, so a new
+       object would keep borrowing the pipeline built for the previous polygon
+       mode; the standalone does not share and keeps its old path. */
+    vdp1->discardPipelines();
+#endif
     vdp1->setPolygonMode(polygonMode);
     Vdp1GroundShading::polygonMode = polygonMode;
+    /* One-shot.  The flag used to stay set, so every VDP1 frame discarded the
+       pipeline sets again -- and dicardAllPielines() drops them without deleting
+       (they may still be referenced by a submission in flight), i.e. the whole
+       free list leaked once per frame. */
+    rebuildPipelines = 0;
   }
 
   vdp1->drawStart();
@@ -447,15 +662,27 @@ int VIDVulkan::Vdp2Reset(void)
   return 0;
 }
 
+/* Per-field tick for the slot raster skip; defined with that state below. */
+static void VkRsField(void);
+
 void VIDVulkan::Vdp2DrawStart(void)
 {
-  fixVdp2Regs = Vdp2RestoreRegs(0, Vdp2Lines);
+  VkRsField();
+  fixVdp2Regs = Vdp2RestoreRegs(0, Vdp2LinesRender);
   if (fixVdp2Regs == NULL) fixVdp2Regs = Vdp2Regs;
   memcpy(&_baseVdp2Regs, fixVdp2Regs, sizeof(Vdp2));
   fixVdp2Regs = &_baseVdp2Regs;
   ::fixVdp2Regs = &_baseVdp2Regs;
+  /* Test hook: YAB_VDP2_FORCE=mz:0x3301,cc:0xA (see Vdp2ApplyDebugOverrides). */
+  Vdp2ApplyDebugOverrides(&_baseVdp2Regs);
   Vdp2SetResolution(fixVdp2Regs->TVMD);
   if (rebuildFrameBuffer) {
+    /* A Saturn mode change rebuilds the command pool, the offscreen targets and
+       the sub-render-target.  Both this field's predecessors may still be on the
+       GPU -- the front end does not fence our submits for us -- and freeing or
+       resetting pending objects is what "vkFreeCommandBuffers: ... is in use"
+       catches.  Once per mode change, not per frame. */
+    yabLibretroVkDeviceWaitIdle(getDevice());
     createCommandPool();
     vdp1->changeResolution(renderWidth, renderHeight);
     vdp1->setVdp2Resolution(vdp2width, vdp2height);
@@ -470,11 +697,22 @@ void VIDVulkan::Vdp2DrawStart(void)
     }
     rebuildFrameBuffer = 0;
   }
+#ifndef __LIBRETRO__
+  /* Standalone: the swapchain acquire paces this, and one pool holds every
+     slot's buffer.  A libretro core must not reset buffers it cannot prove are
+     finished (Window::BeginRender waits the slot's own fence first), so there
+     only the slot that is about to be recorded is reset, in Vdp2DrawEnd. */
   vkResetCommandPool(getDevice(), this->_command_pool, 0);
+#endif
+  /* reset() already drops the cache when persistence is off; with it on the cache
+     and the atlas positions survive the field (that is the whole point). */
   tm->reset();
-  tm->resetCache();
   vm->reset();
 }
+
+/* TEMPORARY probe: how many layer draws carry a window this field set, so a
+   log says whether the content reaches the per-fragment window test at all. */
+static unsigned s_win_draws;
 
 void VIDVulkan::Vdp2DrawEnd(void)
 {
@@ -482,12 +720,42 @@ void VIDVulkan::Vdp2DrawEnd(void)
   const VkDevice device = _renderer->GetVulkanDevice();
   if (device == VK_NULL_HANDLE) return;
 
-  backPiepline->moveToVertexBuffer(backPiepline->vertices, backPiepline->indices);
+  VkGpuProf::init(device, getPhysicalDevice());
+  const double t0_ = VkGpuProf::nowMs();
+
+  /* TEMPORARY probe (skipfb / skipshadow / skiplayers / skipback): drop one
+     draw group of the main pass to attribute the GPU time it costs; the picture
+     is wrong on purpose.  The same four names work in the GLES renderer, so a
+     bucket can be dropped on either side and the two numbers compared. */
+  const int skip_fb     = yab_probe_flag("skipfb");
+  const int skip_shadow = yab_probe_flag("skipshadow");
+  const int skip_layers = yab_probe_flag("skiplayers");
+  const int skip_one_layer = yab_probe_int("skipL", -1);
+
+  /* TEMPORARY probe (YAB_VK_MID_CMP=1): report the last 60 fields of run
+     comparisons and arm the next sweep. */
+  if (pl_cmp_on()) {
+    static unsigned cmp_fields;
+    if (++cmp_fields % 60 == 0) {
+      LOG_INFO("vkcmp: pairs=%u mismatches=%u sweeps=%u (last 60 fields)",
+               g_cmp_pairs, g_cmp_bad, g_cmp_sweeps);
+      g_cmp_pairs = g_cmp_bad = 0;
+      g_cmp_sweeps = 0;
+      g_cmp_sweep_go = 1;
+    }
+  }
+
+  /* Fill the per-line buffer before the upload command buffer below: its
+     flush() uploads what prepareFrame() wrote, and the render pass must not
+     contain a vkCmdCopyBufferToImage. */
+  fbRender->prepareFrame(fixVdp2Regs);
+
+  backPiepline->moveToVertexBuffer();
   backPiepline->setSampler(VdpPipeline::bindIdTexture, backColor.imageView, backColor.sampler);
 
   for (uint32_t i = 0; i < layers.size(); i++) {
     for (uint32_t j = 0; j < layers[i].size(); j++) {
-      layers[i][j]->moveToVertexBuffer(layers[i][j]->vertices, layers[i][j]->indices);
+      layers[i][j]->moveToVertexBuffer();
 
       if (layers[i][j]->interuput_texture != VK_NULL_HANDLE) {
         layers[i][j]->setSampler(VdpPipeline::bindIdTexture, layers[i][j]->interuput_texture, tm->getTextureSampler());
@@ -500,28 +768,35 @@ void VIDVulkan::Vdp2DrawEnd(void)
       layers[i][j]->setSampler(VdpPipeline::bindIdColorRam, getCramImageView(), getCramSampler());
 
 
-      layers[i][j]->setSampler(VdpPipeline::bindIdWindow, windowRenderer->getImageView(), windowRenderer->getSampler());
-
     }
   }
 
+  VkGpuProf::cpuAdd(0, VkGpuProf::nowMs() - t0_);
+  const double t1_ = VkGpuProf::nowMs();
+  /* TEMPORARY probe (YAB_VK_UPSKIP=cram|line|back|vm|window|fbperline|perline):
+     drop one flush call so its share of the upload segment becomes visible.  The
+     picture goes wrong on purpose; the upload span is unaffected by that. */
+  static const char *upskip = getenv("YAB_VK_UPSKIP");
+  auto sk_ = [](const char *n) { return upskip != NULL && strstr(upskip, n) != NULL; };
   tm->updateTextureImage([&](VkCommandBuffer commandBuffer)
   {
-    updateColorRam(commandBuffer);
-    lineColor.update(this, commandBuffer);
-    backColor.update(this, commandBuffer);
-    vm->flush(commandBuffer);
-    windowRenderer->flush(commandBuffer);
-    fbRender->flush(commandBuffer);
+    if (!sk_("cram")) updateColorRam(commandBuffer);
+    if (!sk_("line")) lineColor.update(this, commandBuffer);
+    if (!sk_("back")) backColor.update(this, commandBuffer);
+    if (!sk_("vm")) vm->flush(commandBuffer);
+    if (!sk_("window")) windowRenderer->upload(commandBuffer);
+    if (!sk_("fbperline")) fbRender->flush(commandBuffer);
 
-    for (uint32_t i = 0; i < layers.size(); i++) {
-      for (uint32_t j = 0; j < layers[i].size(); j++) {
-        if (layers[i][j]->lineTexture != 0) {
-          if (perline[0].imageView == layers[i][j]->lineTexture) perline[0].update(this, commandBuffer);
-          if (perline[1].imageView == layers[i][j]->lineTexture) perline[1].update(this, commandBuffer);
-          if (perline[2].imageView == layers[i][j]->lineTexture) perline[2].update(this, commandBuffer);
-          if (perline[3].imageView == layers[i][j]->lineTexture) perline[3].update(this, commandBuffer);
-          if (perline[4].imageView == layers[i][j]->lineTexture) perline[4].update(this, commandBuffer);
+    if (!sk_("perline")) {
+      for (uint32_t i = 0; i < layers.size(); i++) {
+        for (uint32_t j = 0; j < layers[i].size(); j++) {
+          if (layers[i][j]->lineTexture != 0) {
+            if (perline[0].imageView == layers[i][j]->lineTexture) perline[0].update(this, commandBuffer);
+            if (perline[1].imageView == layers[i][j]->lineTexture) perline[1].update(this, commandBuffer);
+            if (perline[2].imageView == layers[i][j]->lineTexture) perline[2].update(this, commandBuffer);
+            if (perline[3].imageView == layers[i][j]->lineTexture) perline[3].update(this, commandBuffer);
+            if (perline[4].imageView == layers[i][j]->lineTexture) perline[4].update(this, commandBuffer);
+          }
         }
       }
     }
@@ -531,13 +806,17 @@ void VIDVulkan::Vdp2DrawEnd(void)
   fbRender->setFrameBuffer(vdp1->getFrameBufferImage());
   fbRender->setColorRam(cram.imageView);
   fbRender->setLineColor(lineColor.imageView);
+  VkGpuProf::cpuAdd(1, VkGpuProf::nowMs() - t1_);
+  const double t2_ = VkGpuProf::nowMs();
 
   static auto startTime = std::chrono::high_resolution_clock::now();
   auto currentTime = std::chrono::high_resolution_clock::now();
   float time = std::chrono::duration<float, std::chrono::seconds::period>(currentTime - startTime).count();
 
 
+  const double tw_ = VkGpuProf::nowMs();
   int fi = _renderer->getWindow()->BeginRender();
+  VkGpuProf::cpuAdd(4, VkGpuProf::nowMs() - tw_);
 
 
   VkCommandBufferBeginInfo command_buffer_begin_info{};
@@ -548,6 +827,13 @@ void VIDVulkan::Vdp2DrawEnd(void)
   render_area.offset.x = 0;
   render_area.offset.y = 0;
   render_area.extent = _renderer->getWindow()->GetVulkanSurfaceSize();
+  /* TEMPORARY probe (tinyarea): shrink the pass's render area, to see whether
+     what a pass costs outside its draws follows the pixel count or is a fixed
+     per-pass price.  The picture is wrong on purpose. */
+  if (yab_probe_flag("tinyarea")) {
+    render_area.extent.width = 8;
+    render_area.extent.height = 8;
+  }
 
   std::array<VkClearValue, 2> clear_values{};
   clear_values[1].depthStencil.depth = 0.0f;
@@ -557,18 +843,90 @@ void VIDVulkan::Vdp2DrawEnd(void)
   clear_values[0].color.float32[2] = 0.0;
   clear_values[0].color.float32[3] = 0.0f;
 
+  /* A VDP2 effect layer ends this pass in the middle of the field and resumes
+     it with a pass that loads the depth (that is how the priority staircase
+     crosses an effect), so only such a field needs the depth stored.  Every
+     other field renders through the same pass with depth storeOp = DONT_CARE:
+     same attachments, same subpass, so the pipelines stay compatible. */
+  bool field_needs_depth_store = false;
+  for (size_t bi = 0; bi < layers.size() && !field_needs_depth_store; bi++)
+    for (size_t li = 0; li < layers[bi].size(); li++)
+      if (layers[bi][li] != NULL && layers[bi][li]->effect != VdpPipeline::LAYER_EFFECT_NONE) {
+        field_needs_depth_store = true;
+        break;
+      }
+
+  /* TEMPORARY probe: which pass a field takes, so a test disc can tell whether
+     its content reaches the effect-layer path at all.  One line per 240 fields. */
+  {
+    static unsigned eff_n, eff_fields, eff_prev;
+#ifdef YAB_VK_LOG_PASSES
+    static unsigned pass_n;
+    pass_n++;
+#endif
+    eff_fields++;
+    if (field_needs_depth_store) eff_n++;
+    if ((eff_fields % 240) == 0) {
+      if (eff_n != eff_prev) {
+        LOG_INFO("vkr: effect fields %u/%u of the last 240", eff_n, 240u);
+        eff_prev = eff_n;
+      }
+#ifdef YAB_VK_LOG_PASSES
+      LOG_INFO("vkr: composite passes %u of the last 240 fields", pass_n);
+      pass_n = 0;
+#endif
+      LOG_INFO("vkr: window layers %u of the last 240 fields, pass variant %d",
+               s_win_draws, _renderer->getWindow()->GetVulkanPassVariant(false));
+      /* TEMPORARY probe: cumulative pipeline-creation cost, so two launches can
+         be compared (does the driver cache pipelines across launches?). */
+      {
+        static int pipe_prev = -1;
+        if (yab_pipe_n != pipe_prev) {
+          LOG_INFO("vkr: %d pipelines created, %.1f ms spent creating them",
+                   yab_pipe_n, yab_pipe_ms);
+          pipe_prev = yab_pipe_n;
+          /* Persist here as well as at close: a front end that ends the process
+             with a signal (or an app that gets force-stopped) never runs the
+             destructor, and the whole point of the blob is the next launch. */
+          yabVkPipelineCacheSave(device);
+        }
+      }
+      s_win_draws = 0;
+      eff_n = 0;
+    }
+  }
+
   VkRenderPassBeginInfo render_pass_begin_info{};
   render_pass_begin_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-  render_pass_begin_info.renderPass = _renderer->getWindow()->GetVulkanRenderPass();
-  render_pass_begin_info.framebuffer = _renderer->getWindow()->GetVulkanActiveFramebuffer();
+  {
+    /* One pass per depth variant (see Window::GetVulkanPassVariant); the
+       pipelines are compatible with all of them. */
+    int variant = _renderer->getWindow()->GetVulkanPassVariant(field_needs_depth_store);
+    render_pass_begin_info.renderPass = _renderer->getWindow()->GetVulkanRenderPassVariant(variant);
+    render_pass_begin_info.framebuffer = _renderer->getWindow()->GetVulkanFramebufferVariant(variant);
+  }
   render_pass_begin_info.renderArea = render_area;
   render_pass_begin_info.clearValueCount = clear_values.size();
   render_pass_begin_info.pClearValues = clear_values.data();
 
 
+#ifdef __LIBRETRO__
+  /* This slot's buffer was handed to the front end, and the front end hands a
+     slot back only once the frame that used it is done -- so it is finished and
+     can be re-recorded on its own.  No pool-wide reset: it would touch the other
+     two slots, which may still be in flight. */
+  vkResetCommandBuffer(_command_buffers[fi], 0);
+#endif
   vkBeginCommandBuffer(_command_buffers[fi], &command_buffer_begin_info);
+  VkGpuProf::frameBegin(_command_buffers[fi]);
 
-  if ((Vdp2Regs->TVMD & 0x8000) == 0) {
+  /* Display on/off for this field comes from the VBlank-IN latch, not the live
+     register: with the decoupled VBlank-IN the game's own VBlank routine runs
+     before the renderer, so the live TVMD can already be the next scene's.
+     Reading it live rendered one field with the previous scene's layer list and
+     the new scene's palette (a one-frame flash at scene changes); the GLES path
+     takes the same decision from Vdp2TvmdForRender() in YglRender. */
+  if ((Vdp2TvmdForRender() & 0x8000) == 0) {
 
     VkRenderPassBeginInfo render_pass_begin_info{};
     render_pass_begin_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -578,15 +936,27 @@ void VIDVulkan::Vdp2DrawEnd(void)
     render_pass_begin_info.clearValueCount = clear_values.size();
     render_pass_begin_info.pClearValues = clear_values.data();
     vkCmdBeginRenderPass(_command_buffers[fi], &render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
+#ifndef __LIBRETRO__
+    /* Standalone OSD only: the libretro port reports messages through the front
+       end and never initialises OSD. */
     NanovgVulkanSetDevices(device, this->getPhysicalDevice(), _renderer->getWindow()->GetVulkanRenderPass(), _command_buffers[fi]);
     OSDDisplayMessages(NULL, 0, 0);
+#endif
     vkCmdEndRenderPass(_command_buffers[fi]);
 
   }
   else {
 
-    windowRenderer->draw(_command_buffers[fi]);
-
+    VkGpuProf::mark(_command_buffers[fi], VkGpuProf::SEG_SETUP_END);
+#ifdef YAB_VK_MARKCOST
+    /* TEMPORARY probe: eight timestamps with nothing between them, to measure
+       what a mark costs by itself.  Outside any render pass, like every other
+       mark, so the driver keeps them. */
+    for (int i = 0; i < 8; i++)
+      VkGpuProf::mark(_command_buffers[fi], VkGpuProf::SEG_MK0 + i);
+#endif
+    VkRenderPass field_pass = _renderer->getWindow()->GetVulkanRenderPassVariant(
+        _renderer->getWindow()->GetVulkanPassVariant(field_needs_depth_store));
     if (resolutionMode != RES_NATIVE) {
       VkRect2D tmp_render_area{};
       tmp_render_area.offset.x = 0;
@@ -602,15 +972,20 @@ void VIDVulkan::Vdp2DrawEnd(void)
       tmp_render_pass_begin_info.clearValueCount = clear_values.size();
       tmp_render_pass_begin_info.pClearValues = clear_values.data();
       vkCmdBeginRenderPass(_command_buffers[fi], &tmp_render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
+      field_pass = subRenderTarget.renderPass;
 
     }
     else {
       vkCmdBeginRenderPass(_command_buffers[fi], &render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
     }
+    if (vk_area_on()) g_vk_area.passes += 1.0;
+    VkGpuProf::mark(_command_buffers[fi], VkGpuProf::SEG_PASS_BEGIN);
 
     auto c = vk::CommandBuffer(_command_buffers[fi]);
-    vk::Viewport viewport;
-    vk::Rect2D scissor;
+    /* Plain Vulkan structs: an effect layer hands them to its helper, which
+       re-applies them to the pass that resumes the field. */
+    VkViewport viewport = {};
+    VkRect2D scissor = {};
     if (resolutionMode != RES_NATIVE) {
       viewport.width = renderWidth;
       viewport.height = renderHeight;
@@ -618,13 +993,13 @@ void VIDVulkan::Vdp2DrawEnd(void)
       viewport.y = 0;
       viewport.minDepth = 0.0f;
       viewport.maxDepth = 1.0f;
-      c.setViewport(0, 1, &viewport);
+      vkCmdSetViewport(_command_buffers[fi], 0, 1, &viewport);
 
       scissor.extent.width = renderWidth;
       scissor.extent.height = renderHeight;
       scissor.offset.x = 0;
       scissor.offset.y = 0;
-      c.setScissor(0, 1, &scissor);
+      vkCmdSetScissor(_command_buffers[fi], 0, 1, &scissor);
 
     }
     else {
@@ -634,15 +1009,27 @@ void VIDVulkan::Vdp2DrawEnd(void)
       viewport.y = originy;
       viewport.minDepth = 0.0f;
       viewport.maxDepth = 1.0f;
-      c.setViewport(0, 1, &viewport);
+      vkCmdSetViewport(_command_buffers[fi], 0, 1, &viewport);
 
       scissor.extent.width = renderWidth;
       scissor.extent.height = renderHeight;
       scissor.offset.x = originx;
       scissor.offset.y = originy;
-      c.setScissor(0, 1, &scissor);
+      vkCmdSetScissor(_command_buffers[fi], 0, 1, &scissor);
     }
 
+
+    /* TEMPORARY probe (YAB_VK_HALF_RES=1): rasterise at half width and height
+       (a quarter of the fragments) in the same target, to test whether the pass
+       cost follows the rasterised area.  The picture is wrong on purpose. */
+    { static int on = -1;
+      if (on < 0) { const char *e = getenv("YAB_VK_HALF_RES"); on = (e != NULL && e[0] == '1'); }
+      if (on) {
+        viewport.width *= 0.5f; viewport.height *= 0.5f;
+        scissor.extent.width /= 2; scissor.extent.height /= 2;
+        vkCmdSetViewport(_command_buffers[fi], 0, 1, &viewport);
+        vkCmdSetScissor(_command_buffers[fi], 0, 1, &scissor);
+      } }
 
     UniformBufferObject ubo = {};
     ubo.emu_height = (float)vdp2height / (float)renderHeight;
@@ -657,15 +1044,20 @@ void VIDVulkan::Vdp2DrawEnd(void)
     bool fbRendered = false;
     bool isDestinationAlpha = (((Vdp2Regs->CCCTL >> 9) & 0x01) == 0x01);
 
-    vector<VdpPipeline*> onFramePipelines;
-
     glm::mat4 m4(1.0f);
     glm::mat4 model = m4;
     glm::mat4 proj = glm::ortho(0.0f, (float)vdp2width, 0.0f, (float)vdp2height, 10.0f, 0.0f);
     model = glm::translate(model, glm::vec3(0.0f, 0.0f, -1.0));
 
+    /* The VDP2 window masks, before anything reads them: the pass cleared its
+       stencil plane, so they are rasterised here every field, exactly where the
+       GLES renderer runs YglSetVdp2Window (after the VDP1 picture, before the
+       layers).  Nothing samples a window texture any more; the layers test the
+       plane in the fixed-function stage (see VdpWindowTest). */
+    windowRenderer->drawMask(_command_buffers[fi], field_pass);
+
     // Draw Back Color 
-    if (backPiepline->vertices.size() > 0) {
+    if (backPiepline->getQuadCount() > 0) {
       glm::mat4 MVP = model * proj;
       ubo.mvp = MVP;
       ubo.blendmode = backPiepline->blendmode;
@@ -681,11 +1073,11 @@ void VIDVulkan::Vdp2DrawEnd(void)
 
       vkCmdBindVertexBuffers(_command_buffers[fi], 0, 1, vertexBuffers, offsets);
 
-      vkCmdBindIndexBuffer(_command_buffers[fi],
-        vm->getIndexBuffer(backPiepline->vectexBlock),
-        backPiepline->indexOffset, VK_INDEX_TYPE_UINT16);
+      uint32_t quads = backPiepline->getQuadCount();
+      vkCmdBindIndexBuffer(_command_buffers[fi], vm->getQuadIndexBuffer(quads),
+                           0, VK_INDEX_TYPE_UINT16);
 
-      vkCmdDrawIndexed(_command_buffers[fi], backPiepline->indexSize, 1, 0, 0, 0);
+      vkCmdDrawIndexed(_command_buffers[fi], quads * 6, 1, 0, 0, 0);
     }
 
 
@@ -701,16 +1093,18 @@ void VIDVulkan::Vdp2DrawEnd(void)
 
       fbRendered = false;
       for (uint32_t j = 0; j < layers[i].size(); j++) {
-        if (layers[i][j]->vertexSize > 0) {
+        if (layers[i][j]->getVertexCount() > 0) {
 
           if (layers[i][j]->blendmode != 0 && fbRendered == false) {
             to = i;
-            if (Vdp1External.disptoggle & 0x01) {
+            /* The band is only worth compositing when this field's sprites can
+               reach it (the composite program discards everything outside). */
+            if (!skip_fb && (Vdp1External.disptoggle & 0x01) && vdp1->hasSpritePriorityIn(from, to)) {
               if (isDestinationAlpha) {
-                fbRender->drawWithDestAlphaMode(fixVdp2Regs, _command_buffers[fi], from, to);
+{ if (vk_area_on()) { g_vk_area.draws += 1.0; g_vk_area.fb += (double)renderWidth * renderHeight; } fbRender->drawWithDestAlphaMode(fixVdp2Regs, _command_buffers[fi], from, to); }
               }
               else {
-                fbRender->draw(fixVdp2Regs, _command_buffers[fi], from, to);
+{ if (vk_area_on()) { g_vk_area.draws += 1.0; g_vk_area.fb += (double)renderWidth * renderHeight; } fbRender->draw(fixVdp2Regs, _command_buffers[fi], from, to); }
               }
             }
             from = to;
@@ -729,147 +1123,93 @@ void VIDVulkan::Vdp2DrawEnd(void)
           ubo.blendmode = prg->blendmode;
 
 
-          if (prg->bwin0 || prg->bwin1 || prg->bwinsp)
-          {
-            u8 bwin1 = prg->bwin1 << 1;
-            u8 logwin1 = prg->logwin1 << 1;
-            u8 bwinsp = prg->bwinsp << 2;
-            u8 logwinsp = prg->logwinsp << 2;
+          /* The layer's window test, expressed the way the GLES renderer does
+             with glStencilFunc: which stencil pattern this layer keeps (see
+             VdpWindowTest).  The window masks are in the field's stencil plane,
+             so a layer with no window is drawn with the test off.  (The sprite
+             window is not rasterised by this renderer yet.) */
+          int layer_window_test = VDP_WINDOW_TEST_NONE;
+          if (prg->bwin0 || prg->bwin1) {
+            const u8 bwin1 = prg->bwin1 << 1;
+            const u8 logwin1 = prg->logwin1 << 1;
 
-            int winmask = (prg->bwin0 | bwin1 | bwinsp);
+            const int winmask = (prg->bwin0 | bwin1);
             int winflag = 0;
             if (prg->winmode == 0) { // and
-              if (prg->bwin0)  winflag = prg->logwin0;
-              if (prg->bwin1)  winflag |= logwin1;
-              if (prg->bwinsp) winflag |= logwinsp;
+              if (prg->bwin0) winflag = prg->logwin0;
+              if (prg->bwin1) winflag |= logwin1;
             }
             else { // or
               winflag = winmask;
-              if (prg->bwin0)  winflag &= ~prg->logwin0;
-              if (prg->bwin1)  winflag &= ~logwin1;
-              if (prg->bwinsp) winflag &= ~logwinsp;
+              if (prg->bwin0) winflag &= ~prg->logwin0;
+              if (prg->bwin1) winflag &= ~logwin1;
             }
-            ubo.winmode = prg->winmode;
-            ubo.winmask = winmask;
-            ubo.winflag = winflag;
-            ubo.offsetx = viewport.x;
-            ubo.offsety = viewport.y;
-            ubo.windowWidth = viewport.width;
-            ubo.windowHeight = viewport.height;
-
+            layer_window_test = (prg->winmode == 0) ? VDP_WINDOW_TEST_ALL
+                                                    : VDP_WINDOW_TEST_ANY;
+            vkCmdSetStencilCompareMask(_command_buffers[fi],
+                                       VK_STENCIL_FACE_FRONT_AND_BACK, (uint32_t)winmask);
+            vkCmdSetStencilReference(_command_buffers[fi],
+                                     VK_STENCIL_FACE_FRONT_AND_BACK, (uint32_t)winflag);
+            s_win_draws++;
           }
-          else {
-            ubo.winmode = -1;
-            ubo.winmask = -1;
-            ubo.winflag = -1;
-            ubo.windowWidth = -1;
-            ubo.windowHeight = -1;
-
+          if (vk_area_on()) {
+            if (layer_window_test != VDP_WINDOW_TEST_NONE) g_vk_area.wins += 1.0;
+            if (prg->blendmode != 0) g_vk_area.blends += 1.0;
           }
 
-          // Goto Mosaic render pass 
-          if (layers[i][j]->mosaic[0] != 1 || layers[i][j]->mosaic[1] != 1) {
-
-            UniformBufferObject ubomini = ubo;
-            ubomini.offsetx = 0;
-            ubomini.offsety = 0;
-            ubomini.windowWidth = offscreenPass.width;
-            ubomini.windowHeight = offscreenPass.height;
-            layers[i][j]->setUBO(&ubomini, sizeof(ubomini));
-            layers[i][j]->updateDescriptorSets();
-            renderToOffecreenTarget(_command_buffers[fi], layers[i][j]);
-
-            ubo.u_tw = vdp2width;
-            ubo.u_th = vdp2height;
-            ubo.vheight = (i / 10.0f);
-            ubo.u_mosaic_x = layers[i][j]->mosaic[0];
-            ubo.u_mosaic_y = layers[i][j]->mosaic[1];
-            renderEffectToMainTarget(_command_buffers[fi], ubo, 1);
+          /* GLES's two-step effect (Ygl_useTmpBuffer + YglBlit*) for mosaic,
+             per-line colour calculation and blur; every other layer is drawn
+             straight into the field. */
+          if (skip_layers) {
+            /* skipped by the YAB_VK_SKIP probe */
           }
-
-          // per line color calculation mode
-          else if (layers[i][j]->lineTexture != VK_NULL_HANDLE && layers[i][j]->specialPriority == 0) {
-
-            UniformBufferObject ubomini = ubo;
-            ubomini.offsetx = 0;
-            ubomini.offsety = 0;
-            ubomini.windowWidth = offscreenPass.width;
-            ubomini.windowHeight = offscreenPass.height;
-            layers[i][j]->setUBO(&ubomini, sizeof(ubomini));
-            layers[i][j]->updateDescriptorSets();
-            renderToOffecreenTarget(_command_buffers[fi], layers[i][j]);
-
-            ubo.u_tw = vdp2width;
-            ubo.u_th = vdp2height;
-            ubo.vheight = (i / 10.0f);
-            ubo.u_specialColorFunc = prg->specialcolormode;
-
-            VdpPipeline * p;
-            if (isDestinationAlpha) {
-              p = pipleLineFactory->getPipeline(PG_VDP2_PER_LINE_ALPHA_DST, this, this->tm, this->vm);
-            }
-            else {
-              p = pipleLineFactory->getPipeline(PG_VDP2_PER_LINE_ALPHA, this, this->tm, this->vm);
-            }
-            renderWithLineEffectToMainTarget(p, _command_buffers[fi], ubo, layers[i][j]->lineTexture);
-            onFramePipelines.push_back(p);
-
+          else if (prg->effect != VdpPipeline::LAYER_EFFECT_NONE) {
+            drawLayerWithEffect(_command_buffers[fi], prg, ubo, (i / 10.0f),
+                                layer_window_test, isDestinationAlpha,
+                                render_area, viewport, scissor);
           }
 
           // Normal mode
           else {
 
-            if (layers[i][j]->lineTexture != VK_NULL_HANDLE) {
-              layers[i][j]->setSampler(VdpPipeline::bindIdLine, layers[i][j]->lineTexture, lineColor.sampler);
+            if (prg->lineTexture != VK_NULL_HANDLE) {
+              prg->setSampler(VdpPipeline::bindIdLine, prg->lineTexture, lineColor.sampler);
             }
 
-            layers[i][j]->setUBO(&ubo, sizeof(ubo));
-            layers[i][j]->updateDescriptorSets();
-
-            vkCmdBindDescriptorSets(_command_buffers[fi], VK_PIPELINE_BIND_POINT_GRAPHICS,
-              layers[i][j]->getPipelineLayout(), 0, 1, &layers[i][j]->_descriptorSet, 0, nullptr);
-
-            vkCmdBindPipeline(_command_buffers[fi], VK_PIPELINE_BIND_POINT_GRAPHICS, layers[i][j]->getGraphicsPipeline());
-
-            VkBuffer vertexBuffers[] = { vm->getVertexBuffer(layers[i][j]->vectexBlock) };
-            VkDeviceSize offsets[] = { layers[i][j]->vertexOffset };
-
-            vkCmdBindVertexBuffers(_command_buffers[fi], 0, 1, vertexBuffers, offsets);
-
-            vkCmdBindIndexBuffer(_command_buffers[fi],
-              vm->getIndexBuffer(layers[i][j]->vectexBlock),
-              layers[i][j]->indexOffset, VK_INDEX_TYPE_UINT16);
-
-            vkCmdDrawIndexed(_command_buffers[fi], layers[i][j]->indexSize, 1, 0, 0, 0);
+            prg->setUBO(&ubo, sizeof(ubo));
+            prg->updateDescriptorSets();
+            /* TEMPORARY probe (skipL=<0..4>): drop one VDP2 layer's draws, so
+               the layer program's cost can be attributed per layer. */
+            if (!skip_layers && prg->probeLayer != skip_one_layer)
+              bindAndDraw(_command_buffers[fi], prg, layer_window_test);
           }
         }
       }
       model = glm::translate(model, glm::vec3(0.0f, 0.0f, 0.1));
 
     }
-    if (Vdp1External.disptoggle & 0x01) {
+    if (!skip_fb && (Vdp1External.disptoggle & 0x01) && vdp1->hasSpritePriorityIn(from, 10)) {
       if (isDestinationAlpha) {
-        fbRender->drawWithDestAlphaMode(fixVdp2Regs, _command_buffers[fi], from, 10);
+{ if (vk_area_on()) { g_vk_area.draws += 1.0; g_vk_area.fb += (double)renderWidth * renderHeight; } fbRender->drawWithDestAlphaMode(fixVdp2Regs, _command_buffers[fi], from, 10); }
       }
       else {
-        fbRender->draw(fixVdp2Regs, _command_buffers[fi], from, 10);
+{ if (vk_area_on()) { g_vk_area.draws += 1.0; g_vk_area.fb += (double)renderWidth * renderHeight; } fbRender->draw(fixVdp2Regs, _command_buffers[fi], from, 10); }
       }
     }
 
-    for (int i = 0; i < onFramePipelines.size(); i++) {
-      this->pipleLineFactory->garbage(onFramePipelines[i]);
-    }
-
-    if ((fixVdp2Regs->SDCTL & 0xFF) != 0 || this->vdp1->getMsbShadowCount() != 0) {
+    if (!skip_shadow && ((fixVdp2Regs->SDCTL & 0xFF) != 0 || this->vdp1->getMsbShadowCount() != 0)) {
       fbRender->drawShadow(fixVdp2Regs, _command_buffers[fi], 0, 10);
     }
 
+#ifndef __LIBRETRO__
     if (resolutionMode == RES_NATIVE) {
       NanovgVulkanSetDevices(device, this->getPhysicalDevice(), _renderer->getWindow()->GetVulkanRenderPass(), _command_buffers[fi]);
       OSDDisplayMessages(NULL, 0, 0);
     }
+#endif
 
     vkCmdEndRenderPass(_command_buffers[fi]);
+    VkGpuProf::mark(_command_buffers[fi], VkGpuProf::SEG_MAIN_END);
 
     if (resolutionMode != RES_NATIVE) {
       vkCmdBeginRenderPass(_command_buffers[fi], &render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
@@ -890,15 +1230,132 @@ void VIDVulkan::Vdp2DrawEnd(void)
       c.setScissor(0, 1, &scissor);
       vkCmdEndRenderPass(_command_buffers[fi]);
       blitSubRenderTarget(_command_buffers[fi]);
+#ifndef __LIBRETRO__
       NanovgVulkanSetDevices(device, this->getPhysicalDevice(), _renderer->getWindow()->GetVulkanRenderPass(), _command_buffers[fi]);
       OSDDisplayMessages(NULL, 0, 0);
+#endif
     }
   }
 
+  VkGpuProf::mark(_command_buffers[fi], VkGpuProf::SEG_PRESENT_END);
+  VkGpuProf::mark(_command_buffers[fi], VkGpuProf::SEG_FRAME_END);
+  /* TEMPORARY probe (YAB_VK_DUMPFIELD=<field> + YAB_VK_DUMPPATH=<file>): copy
+     this field's finished image out, so two builds can be compared byte for
+     byte on the same field instead of through the front end's framebuffer (the
+     polling granularity there is several fields, which is more than the
+     content moves).  One queue wait, only on the dump field. */
+  bool do_dump = false;
+  VkBuffer dump_buf = VK_NULL_HANDLE;
+  VkDeviceMemory dump_mem = VK_NULL_HANDLE;
+  VkDeviceSize dump_size = 0;
+  {
+    static long dump_field = -2;
+    static const char *dump_path = NULL;
+    static long field_no = 0;
+    if (dump_field == -2) {
+      const char *f = getenv("YAB_VK_DUMPFIELD");
+      dump_field = (f != NULL) ? atol(f) : -1;
+      dump_path = getenv("YAB_VK_DUMPPATH");
+    }
+    field_no++;
+    if (dump_field >= 0 && field_no == dump_field && dump_path != NULL) {
+      const VkExtent2D ext = _renderer->getWindow()->GetVulkanSurfaceSize();
+      dump_size = (VkDeviceSize)ext.width * (VkDeviceSize)ext.height * 4u;
+      createBuffer(dump_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                   dump_buf, dump_mem);
+      if (dump_buf != VK_NULL_HANDLE) {
+        do_dump = true;
+        VkImage img = _renderer->getWindow()->GetVulkanActiveImage();
+        VkImageMemoryBarrier to_src{};
+        to_src.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        to_src.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        to_src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        to_src.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_src.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_src.image = img;
+        to_src.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        to_src.subresourceRange.levelCount = 1;
+        to_src.subresourceRange.layerCount = 1;
+        to_src.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        to_src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(_command_buffers[fi], VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_src);
+        VkBufferImageCopy region{};
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        region.imageSubresource.layerCount = 1;
+        region.imageExtent.width = ext.width;
+        region.imageExtent.height = ext.height;
+        region.imageExtent.depth = 1;
+        vkCmdCopyImageToBuffer(_command_buffers[fi], img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               dump_buf, 1, &region);
+        VkImageMemoryBarrier back = to_src;
+        back.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        back.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        back.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        back.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        vkCmdPipelineBarrier(_command_buffers[fi], VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &back);
+        LOG_INFO("vkr: dumping field %ld to %s", field_no, dump_path);
+      }
+    }
+  }
 
   vkEndCommandBuffer(_command_buffers[fi]);
 
+#ifdef __LIBRETRO__
+  /* libretro: the renderer submits the field itself, here, and signals the
+     slot's completion semaphore; the front end is handed only the finished image
+     plus that semaphore at the present point.  Submitting at present time
+     instead (handing the command buffer over) made the front end's swap carry
+     this field's whole workload and put the VDP1 and VDP2 submissions in an
+     order nobody guarantees. */
+  {
+    vector<VkSemaphore> waitSem;
+    VkSemaphore texSem = tm->getCompleteSemaphore();
+    if (texSem != VK_NULL_HANDLE)
+      waitSem.push_back(texSem);
+    for (int i = 0; i < 2; i++) {
+      VkSemaphore rbgSem = rbgGenerator->getCompleteSemaphore(i);
+      if (rbgSem != VK_NULL_HANDLE)
+        waitSem.push_back(rbgSem);
+    }
 
+    VkSemaphore doneSem = yabLibretroVkSlotSemaphore((unsigned)fi);
+    VkSubmitInfo submit_info{};
+    submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit_info.waitSemaphoreCount = (uint32_t)waitSem.size();
+    submit_info.pWaitSemaphores = waitSem.empty() ? nullptr : waitSem.data();
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    submit_info.pWaitDstStageMask = waitSem.empty() ? nullptr : &wait_stage;
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &_command_buffers[fi];
+    submit_info.signalSemaphoreCount = doneSem != VK_NULL_HANDLE ? 1u : 0u;
+    submit_info.pSignalSemaphores = doneSem != VK_NULL_HANDLE ? &doneSem : nullptr;
+    yabLibretroVkQueueSubmit(getVulkanQueue(), 1, &submit_info, VK_NULL_HANDLE);
+  }
+  yabLibretroVkFrameRecorded(_command_buffers[fi], (unsigned)fi);
+  if (do_dump) {
+    /* The dump field only: wait for this submission, then read the copy back. */
+    yabLibretroVkDeviceWaitIdle(getDevice());
+    void *p = nullptr;
+    if (vkMapMemory(getDevice(), dump_mem, 0, dump_size, 0, &p) == VK_SUCCESS && p != nullptr) {
+      const char *dump_path = getenv("YAB_VK_DUMPPATH");
+      FILE *fp = (dump_path != NULL) ? fopen(dump_path, "wb") : NULL;
+      if (fp != NULL) {
+        fwrite(p, 1, (size_t)dump_size, fp);
+        fclose(fp);
+        LOG_INFO("vkr: dumped %llu bytes to %s", (unsigned long long)dump_size, dump_path);
+      }
+      vkUnmapMemory(getDevice(), dump_mem);
+    }
+    vkDestroyBuffer(getDevice(), dump_buf, nullptr);
+    vkFreeMemory(getDevice(), dump_mem, nullptr);
+  }
+
+  VkGpuProf::cpuAdd(2, VkGpuProf::nowMs() - t2_);
+  VkGpuProf::afterSubmit();
+#else
   vector<VkSemaphore> waitSem;
 
   VkSemaphore texSem = tm->getCompleteSemaphore();
@@ -906,31 +1363,26 @@ void VIDVulkan::Vdp2DrawEnd(void)
     waitSem.push_back(texSem);
   }
 
-  VkSemaphore rbgSem = rbgGenerator->getCompleteSemaphore();
-  if (rbgSem != VK_NULL_HANDLE) {
-    waitSem.push_back(rbgSem);
+  for (int i = 0; i < 2; i++) {
+    VkSemaphore rbgSem = rbgGenerator->getCompleteSemaphore(i);
+    if (rbgSem != VK_NULL_HANDLE) {
+      waitSem.push_back(rbgSem);
+    }
   }
 
-  /*
-    VkSemaphore fbSem = vdp1->getFrameBufferSem();
-    if (fbSem != VK_NULL_HANDLE) {
-      waitSem.push_back(fbSem);
-    }
-  */
-  VkPipelineStageFlags graphicsWaitStageMasks[] = { VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT };
-  VkSemaphore graphicsWaitSemaphores[] = { rbgGenerator->getCompleteSemaphore() };
-
   // Submit command buffer
+  vector<VkPipelineStageFlags> waitMasks(waitSem.size(),
+      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
   VkSubmitInfo submit_info{};
   submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-  submit_info.waitSemaphoreCount = waitSem.size();
-  submit_info.pWaitSemaphores = waitSem.data();
-  submit_info.pWaitDstStageMask = graphicsWaitStageMasks;
+  submit_info.waitSemaphoreCount = (uint32_t)waitSem.size();
+  submit_info.pWaitSemaphores = waitSem.empty() ? nullptr : waitSem.data();
+  submit_info.pWaitDstStageMask = waitMasks.empty() ? nullptr : waitMasks.data();
   submit_info.commandBufferCount = 1;
   submit_info.pCommandBuffers = &_command_buffers[fi];
   submit_info.signalSemaphoreCount = 1;
   submit_info.pSignalSemaphores = &_render_complete_semaphore;
-  ErrorCheck(vkQueueSubmit(_renderer->GetVulkanQueue(), 1, &submit_info, VK_NULL_HANDLE));
+  ErrorCheck(yabLibretroVkQueueSubmit(_renderer->GetVulkanQueue(), 1, &submit_info, VK_NULL_HANDLE));
 
   //vkQueueWaitIdle(getVulkanQueue());
   //vkDeviceWaitIdle(device);
@@ -977,13 +1429,42 @@ void VIDVulkan::Vdp2DrawEnd(void)
     VkFence fence;
     VK_CHECK_RESULT(vkCreateFence(device, &fenceInfo, nullptr, &fence));
     // Submit to the queue
-    VK_CHECK_RESULT(vkQueueSubmit(getVulkanQueue(), 1, &submitInfo, fence));
+    VK_CHECK_RESULT(yabLibretroVkQueueSubmit(getVulkanQueue(), 1, &submitInfo, fence));
     // Wait for the fence to signal that command buffer has finished executing
     VK_CHECK_RESULT(vkWaitForFences(device, 1, &fence, VK_TRUE, DEFAULT_FENCE_TIMEOUT));
     vkDestroyFence(device, fence, nullptr);
     vkFreeCommandBuffers(device, _command_pool, 1, &cmdBuffer);
   }
-#endif
+#endif /* 0 */
+
+  (void)submit_info;
+#endif /* !__LIBRETRO__ */
+
+  if (vk_area_on() && ++g_vk_area.fields % 60 == 0) {
+    const double px = (double)renderWidth * (double)renderHeight;
+    fprintf(stderr, "vkarea: n=%u draws=%.1f quads=%.0f area=%.2f screens fb=%.2f passes=%.1f effects=%.1f (%.0fx%.0f)\n",
+            g_vk_area.fields, g_vk_area.draws / 60.0, g_vk_area.quads / 60.0,
+            g_vk_area.area / 60.0 / px, g_vk_area.fb / 60.0 / px,
+            g_vk_area.passes / 60.0, g_vk_area.effects / 60.0,
+            (double)renderWidth, (double)renderHeight);
+    fprintf(stderr, "vkarea2: n=%u wins=%.1f blends=%.1f vdp2=%dx%d render=%dx%d tm=%dx%d\n",
+            g_vk_area.fields, g_vk_area.wins / 60.0, g_vk_area.blends / 60.0,
+            vdp2width, vdp2height, (int)renderWidth, (int)renderHeight,
+            tm ? (int)tm->getWidth() : 0, tm ? (int)tm->getHeight() : 0);
+    g_vk_area.draws = g_vk_area.quads = g_vk_area.area = 0.0;
+    g_vk_area.passes = g_vk_area.effects = 0.0;
+    g_vk_area.wins = g_vk_area.blends = 0.0;
+    g_vk_area.fb = 0.0;
+    { fprintf(stderr, "vkdraw:");
+      for (int lay_ = 0; lay_ < 8; lay_++)
+        for (int i_ = 0; i_ < 256; i_++)
+          if (px > 0.0 && g_vk_area.byidL[lay_][i_] > px * 0.005)
+            fprintf(stderr, " L%d:%d=%.2f", lay_, i_, g_vk_area.byidL[lay_][i_] / 60.0 / px);
+      fprintf(stderr, "\n");
+      for (int lay_ = 0; lay_ < 8; lay_++)
+        for (int i_ = 0; i_ < 256; i_++) g_vk_area.byidL[lay_][i_] = 0.0;
+      for (int i_ = 0; i_ < 256; i_++) g_vk_area.byid[i_] = 0.0; }
+  }
 
   YuiSwapBuffers();
   fbRender->onEndFrame();
@@ -1055,7 +1536,7 @@ void VIDVulkan::updateBackColor() {
     scrAddr = (((fixVdp2Regs->BKTAU & 0x3) << 16) | fixVdp2Regs->BKTAL) * 2;
 
   readVdp2ColorOffset(fixVdp2Regs, &info, 0x20);
-  dot = T1ReadWord(Vdp2Ram, scrAddr);
+  dot = T1ReadWord(Vdp2RamRender, scrAddr);
   u32* back_pixel_data = backColor.dynamicBuf;
   int lineCount = 1;
   if ((fixVdp2Regs->BKTAU & 0x8000) != 0) {
@@ -1064,7 +1545,10 @@ void VIDVulkan::updateBackColor() {
 
   for (int i = 0; i < lineCount; i++) {
     u8 r, g, b, a;
-    dot = T1ReadWord(Vdp2Ram, (scrAddr + 2 * i));
+    /* Double-density interlace: the background colour table has one entry per
+       field line, which the two screen lines of that field share. The address
+       also wraps inside the 512 KB of VDP2 VRAM, as in the GLES path. */
+    dot = T1ReadWord(Vdp2RamRender, (scrAddr + 2 * (_vdp2_interlace ? (i >> 1) : i)) & 0x7FFFF);
     r = Y_MAX(((dot & 0x1F) << 3) + info.cor, 0);
     g = Y_MAX((((dot & 0x3E0) >> 5) << 3) + info.cog, 0);
     b = Y_MAX((((dot & 0x7C00) >> 10) << 3) + info.cob, 0);
@@ -1076,7 +1560,8 @@ void VIDVulkan::updateBackColor() {
     }
     *back_pixel_data++ = (a << 24) | ((b & 0xFF) << 16) | ((g & 0xFF) << 8) | (r & 0xFF);
   }
-  genPolygonBack();
+  /* TEMPORARY probe (skipback): drop the back screen's quad. */
+  if (!yab_probe_flag("skipback")) genPolygonBack();
 }
 
 
@@ -1111,10 +1596,12 @@ void VIDVulkan::updateLineColor(void) {
 
   addr = (fixVdp2Regs->LCTA.all & 0x7FFFF) * 0x2;
   for (i = 0; i < line_cnt; i++) {
-    u16 LineColorRamAdress = T1ReadWord(Vdp2Ram, addr);
+    u16 LineColorRamAdress = T1ReadWord(Vdp2RamRender, addr & 0x7FFFF);
     *(line_pixel_data) = Vdp2ColorRamGetColor(LineColorRamAdress, alpha);
     line_pixel_data++;
-    addr += inc;
+    /* Double-density interlace: one table entry per field line, shared by the two
+       screen lines of that field; the address wraps inside VDP2 VRAM. */
+    if (!_vdp2_interlace || (i & 1)) addr += inc;
   }
 
 }
@@ -1134,12 +1621,32 @@ void VIDVulkan::Vdp2DrawScreens(void)
   else
     scrAddr = (((fixVdp2Regs->BKTAU & 0x3) << 16) | fixVdp2Regs->BKTAL) * 2;
 
-  dot = T1ReadWord(Vdp2Ram, scrAddr);
+  dot = T1ReadWord(Vdp2RamRender, scrAddr);
   setClearColor(
     (float)(((dot & 0x1F) << 3) + info.cor) / (float)(0xFF),
     (float)((((dot & 0x3E0) >> 5) << 3) + info.cog) / (float)(0xFF),
     (float)((((dot & 0x7C00) >> 10) << 3) + info.cob) / (float)(0xFF));
 #endif
+
+  /* TEMPORARY probe (YAB_BLOCK_PROBE=1): where the VDP2 layer build spends its
+     CPU, and whether its wall time is work or a wait. */
+  static int vb_on = -1;
+  static double vb_wall, vb_cpu, vb_seg[6]; static unsigned vb_n;
+  static double vb_m[7];
+  if (vb_on < 0) {
+#ifdef YAB_CPU_SPLIT
+    vb_on = 1;   /* build-time form: an Android app cannot set the environment */
+#else
+    const char *e = getenv("YAB_BLOCK_PROBE"); vb_on = (e != NULL && e[0] != 0 && e[0] != '0');
+#endif
+  }
+  struct timespec w0_, c0_;
+  if (vb_on) {
+    clock_gettime(CLOCK_MONOTONIC, &w0_); clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0_);
+    vb_m[0] = w0_.tv_sec * 1e3 + w0_.tv_nsec / 1e6;
+  }
+#define VB_MARK(i) do { if (vb_on) { struct timespec t_; clock_gettime(CLOCK_MONOTONIC, &t_); \
+    vb_m[i] = t_.tv_sec * 1e3 + t_.tv_nsec / 1e6; } } while (0)
 
   layers.clear();
   layers.resize(10);
@@ -1147,11 +1654,54 @@ void VIDVulkan::Vdp2DrawScreens(void)
   windowRenderer->generateWindowInfo(fixVdp2Regs, 1);
   updateLineColor();
   updateBackColor();
+  VB_MARK(1);
   drawNBG3();
+  VB_MARK(2);
   drawNBG2();
+  VB_MARK(3);
   drawNBG1();
+  VB_MARK(4);
   drawNBG0();
+  VB_MARK(5);
   drawRBG0();
+  VB_MARK(6);
+#undef VB_MARK
+
+  if (vb_on) {
+    struct timespec w1_, c1_;
+    clock_gettime(CLOCK_MONOTONIC, &w1_); clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1_);
+    vb_wall += (w1_.tv_sec - w0_.tv_sec) * 1e3 + (w1_.tv_nsec - w0_.tv_nsec) / 1e6;
+    vb_cpu  += (c1_.tv_sec - c0_.tv_sec) * 1e3 + (c1_.tv_nsec - c0_.tv_nsec) / 1e6;
+    for (int i_ = 0; i_ < 6; i_++) vb_seg[i_] += vb_m[i_ + 1] - vb_m[i_];
+    if (++vb_n % 60 == 0) {
+      LOG_INFO("vkscreens: n=%u wall=%.2f cpu=%.2f | pre=%.2f nbg3=%.2f nbg2=%.2f nbg1=%.2f nbg0=%.2f rbg0=%.2f",
+              vb_n, vb_wall / 60.0, vb_cpu / 60.0,
+              vb_seg[0] / 60.0, vb_seg[1] / 60.0, vb_seg[2] / 60.0, vb_seg[3] / 60.0,
+              vb_seg[4] / 60.0, vb_seg[5] / 60.0);
+      LOG_INFO("vksplit: map=%.2f(%u) mapline=%.2f(%u) bmpscroll=%.2f(%u) bmpzoom=%.2f(%u) rotate=%.2f(%u)",
+              g_vk_split.ms[0] / 60.0, g_vk_split.n[0] / 60,
+              g_vk_split.ms[1] / 60.0, g_vk_split.n[1] / 60,
+              g_vk_split.ms[2] / 60.0, g_vk_split.n[2] / 60,
+              g_vk_split.ms[3] / 60.0, g_vk_split.n[3] / 60,
+              g_vk_split.ms[4] / 60.0, g_vk_split.n[4] / 60);
+      g_vk_split.reset();
+      if (gp_probe_on()) {
+        LOG_INFO("vkpline: word_lines=%.0f pixel_lines=%.0f mid_lines=%.0f pixel_px=%.0f | colornum=%d ptw=%d cellw=%d ca&7=%d spmode=%d lscroll=%d",
+                 (double)g_pl_word_lines / 60.0, (double)g_pl_pixel_lines / 60.0,
+                 (double)g_pl_mid_lines / 60.0, (double)g_pl_pixel_px / 60.0,
+                 g_pl_mode[0], g_pl_mode[1], g_pl_mode[2],
+                 g_pl_mode[3], g_pl_mode[4], g_pl_mode[5]);
+        g_pl_word_lines = g_pl_pixel_lines = g_pl_pixel_px = g_pl_mid_lines = 0;
+        LOG_INFO("vkgp: calls=%.0f sel=%.2f rest=%.2f switches=%.1f (ms/field)",
+                 (double)g_gp_calls / 60.0, g_gp_ms[0] / 60.0, g_gp_ms[1] / 60.0,
+                 (double)g_gp_switches / 60.0);
+        g_gp_ms[0] = g_gp_ms[1] = 0.0;
+        g_gp_calls = g_gp_switches = 0;
+      }
+      vb_wall = vb_cpu = 0.0;
+      for (int i_ = 0; i_ < 6; i_++) vb_seg[i_] = 0.0;
+    }
+  }
 }
 
 void VIDVulkan::Vdp2SetResolution(u16 TVMD)
@@ -1206,10 +1756,17 @@ void VIDVulkan::Vdp2SetResolution(u16 TVMD)
     break;
   case 2: height = 256;
     break;
-  default: break;
+  default:
+    /* Bits 4-5 have four values but only three are assigned. A fixed 256 is what
+       the GLES path uses: a height of 0 would build a framebuffer with no rows (an
+       incomplete attachment), and reading back vdp2height would be doubled again
+       by the double-density interlace case below. */
+    height = 256;
+    break;
   }
 
   hratio = 1;
+  _mode_known = true;
 
   // Check for interlace
   switch ((TVMD >> 6) & 0x3)
@@ -1227,6 +1784,26 @@ void VIDVulkan::Vdp2SetResolution(u16 TVMD)
   }
 
   SetSaturnResolution(width, height);
+#ifdef __LIBRETRO__
+  /* Same hook the GL core fires at this point (vidogl.c: Vdp2SetResolution):
+     the port records this field's mode, publishes it with SET_GEOMETRY and
+     reconfigures the renderer's targets.  The weak symbol keeps the standalone
+     linkable -- only the libretro build defines it. */
+  {
+    extern void Vdp2ModeChanged(int w, int h) __attribute__((weak));
+    if (Vdp2ModeChanged)
+      Vdp2ModeChanged(width, height);
+  }
+#endif
+  /* VDP1 double interlace: FBCR bit 3 enables it and bit 2 selects the field.
+     The bitmap background path (drawBitmapCoordinateInc) then draws every second
+     line of that field.  Read from the same source as the GLES path
+     (Vdp1SetTextureRatio): the render-time snapshot of the registers, so a mid
+     frame write cannot move the geometry. */
+  {
+    const u16 fbcr = Vdp1RenderRegsValid ? Vdp1RenderFBCR : Vdp1Regs->FBCR;
+    vdp1_interlace = (fbcr & 0x8) ? ((fbcr & 0x4) ? 2 : 1) : 0;
+  }
   vdp1->setTextureRatio(wratio, hratio);
 }
 
@@ -1247,6 +1824,66 @@ void VIDVulkan::SetFilterMode(int type)
 
 void VIDVulkan::Sync()
 {
+#ifdef __LIBRETRO__
+  /* Field boundary.  Both texture managers record this field's uploads into one
+     command buffer and remap their staging buffers straight after submitting it
+     (TextureManager::updateTextureImage), so by the time the engine calls Sync()
+     -- after present, before the next field touches those buffers -- the GPU
+     must have executed those copies.  Without this wait the next field's CPU
+     writes race the pending copies and the command buffer is re-begun while
+     still pending (the validation layer reports both as VUID violations).
+
+     This is the same rule the GLES path keeps in VIDOGLSync(): it waits for its
+     atlas upload fence before the atlas may be mapped again.  It waits that one
+     submission only -- not the frame, which under a libretro front end is the
+     front end's to submit and fence. */
+  { const double t_ = VkGpuProf::nowMs();
+    if (vdp1 != nullptr) vdp1->waitUploads();
+    if (tm != nullptr) tm->waitUploads();
+    VkGpuProf::cpuAdd(3, VkGpuProf::nowMs() - t_); }
+
+  /* TEMPORARY probe (YAB_VK_DRAIN=1): after the upload fences, how much GPU work
+     is still queued for this field?  An empty submit with a fence waits for the
+     rest of the queue.  It serialises the pipeline, so it measures, not optimises. */
+  { static int on_ = -1; static double acc_; static unsigned n_;
+    static VkCommandBuffer cb_ = VK_NULL_HANDLE; static VkFence fe_ = VK_NULL_HANDLE;
+    if (on_ < 0) { const char *e = getenv("YAB_VK_DRAIN"); on_ = (e != NULL && e[0] == '1'); }
+    if (on_) {
+      const double t0_ = VkGpuProf::nowMs();
+      const VkDevice device = _renderer->GetVulkanDevice();
+      if (cb_ == VK_NULL_HANDLE) {
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = _command_pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        vkAllocateCommandBuffers(device, &ai, &cb_);
+        VkFenceCreateInfo fi{};
+        fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        vkCreateFence(device, &fi, nullptr, &fe_);
+      }
+      VkCommandBufferBeginInfo bi{};
+      bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+      bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+      vkResetCommandBuffer(cb_, 0);
+      vkBeginCommandBuffer(cb_, &bi);
+      vkEndCommandBuffer(cb_);
+      VkSubmitInfo si{};
+      si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+      si.commandBufferCount = 1;
+      si.pCommandBuffers = &cb_;
+      yabLibretroVkQueueSubmit(getVulkanQueue(), 1, &si, fe_);
+      vkWaitForFences(device, 1, &fe_, VK_TRUE, UINT64_MAX);
+      vkResetFences(device, 1, &fe_);
+      acc_ += VkGpuProf::nowMs() - t0_;
+      if (++n_ % 60 == 0) {
+        fprintf(stderr, "vkdrain: n=%u drain_ms=%.2f\n", n_, acc_ / 60.0);
+        acc_ = 0.0;
+      }
+    }
+  }
+
+#endif
 }
 
 void VIDVulkan::Vdp1WriteFrameBuffer(u32 type, u32 addr, u32 val)
@@ -1272,6 +1909,15 @@ void VIDVulkan::SetSettingValue(int type, int value)
     //_Ygl->aamode = value; ToDo
     break;
   case VDP_SETTING_RESOLUTION_MODE:
+#ifdef __LIBRETRO__
+    /* libretro: "original" (RES_ORIGINAL) used to render the scene into an
+       intermediate target and blit it into the front end's image every field.
+       The front end's image is already at the display size, so render the scene
+       straight into it (RES_NATIVE), which removes that target and the blit.
+       2x/4x keep the intermediate target: they are supersampling modes and
+       need a target larger than the front end's image. */
+    if (value == RES_ORIGINAL) value = RES_NATIVE;
+#endif
     if (resolutionMode != value) {
       resolutionMode = value;
       rebuildFrameBuffer = 1; // rebuild frame buffers at the top of frame
@@ -1311,6 +1957,21 @@ void VIDVulkan::SetSettingValue(int type, int value)
 
 void VIDVulkan::GetNativeResolution(int * width, int * height, int * interlace)
 {
+  /* The port polls this once per field to decide whether the front end's
+     geometry has to change (it is the GL core's contract, see
+     VIDOGLGetNativeResolution).  It used to be an empty stub, so a mode change
+     never reached either the front end or VIDVulkan::resize(). */
+  if (!_mode_known) {
+     /* Nothing has been drawn yet; the GL core reports the same (its vdp2width
+        starts at 0), and the port then keeps its base geometry for this field. */
+     if (width != NULL) *width = 0;
+     if (height != NULL) *height = 0;
+     if (interlace != NULL) *interlace = 0;
+     return;
+  }
+  if (width != NULL) *width = vdp2width;
+  if (height != NULL) *height = vdp2height;
+  if (interlace != NULL) *interlace = _vdp2_interlace;
 }
 
 void VIDVulkan::Vdp2DispOff(void)
@@ -1343,7 +2004,18 @@ void VIDVulkan::SetSaturnResolution(int width, int height) {
       originx = 0;
       originy = 0;
 
-      if (aspect_rate_mode != FULL) {
+#ifdef __LIBRETRO__
+      /* libretro: the front end owns the aspect ratio and the scaling, the core
+         only reports the frame size (SET_GEOMETRY).  The standalone's centring
+         math below must never run here: it derives originx from the device and
+         VDP2 sizes, and for some mode combinations that value is negative, which
+         Vulkan rejects (vkCmdSetScissor / vkCmdBlitImage), and the driver then
+         drops the device. */
+      const int use_aspect = 0;
+#else
+      const int use_aspect = (aspect_rate_mode != FULL);
+#endif
+      if (use_aspect) {
 
         float hrate;
         float wrate;
@@ -1462,7 +2134,239 @@ void VIDVulkan::SetSaturnResolution(int width, int height) {
 // float * colors ���_���Ƃ̐F VDP2�ł͎g��Ȃ�
 // TextureCache * c �L���b�V�����W
 // int cash_flg 1�̏ꍇ c�̃L���b�V�����W���X�V����
+/* Port of YglQuadSlot (ygles.c): full-frame content that is rewritten every field
+   (bitmaps with zoom/line scroll, the per-line raster) gets a fixed atlas position
+   instead of a new one each field, so it does not push the whole atlas into a
+   flush and take the cached tiles with it. The caller always rasters again; on a
+   hit *texture is rebuilt to point at the stored position. */
+/* One key per call site, same scheme as YglQuadSlot's (ygles.c). */
+#define SLOT_KEY_BASE 0xC0000000CADull
+#define SLOT_KEY(site) (SLOT_KEY_BASE ^ ((uint64_t)((site) + 1) << 44))
+#define SLOT_KEY_NBG0_ZOOM    SLOT_KEY(1)
+#define SLOT_KEY_NBG0_LINE    SLOT_KEY(2)
+#define SLOT_KEY_NBG0_PERLINE SLOT_KEY(3)
+#define SLOT_KEY_NBG1_ZOOM    SLOT_KEY(4)
+#define SLOT_KEY_NBG1_LINE    SLOT_KEY(5)
+#define SLOT_KEY_NBG1_PERLINE SLOT_KEY(6)
+#define SLOT_KEY_NBG2         SLOT_KEY(7)
+#define SLOT_KEY_NBG3         SLOT_KEY(8)
+
+/* ---- Per-line raster skip (port of the GLES fast path) ---------------------
+   The GLES renderer skips the per-line background raster when nothing that the
+   last raster read has changed (ygles.c YglQuadSlot + vidogl.c OnewayQuad).
+   The fixed slot keeps its content, the quad is still emitted from it, but the
+   CPU raster, the dirty rect and the upload are dropped.  Ported here for the
+   same two sites, NBG0 and NBG1 per-line (3 and 6).
+
+   What the cached content depends on: the draw struct, the VDP2 registers the
+   raster reads, the line-scroll table, the colour RAM (when the special colour
+   mode resolves colours on the CPU) and the atlas geometry, all folded into one
+   signature; and the VRAM pages the raster actually read, compared by content
+   (FNV over each 4 KB page) so that rewriting the same data does not count as a
+   change.  The pages are re-hashed only when v2_page_seq says they were written.
+   The raster reads the per-field snapshot (Vdp2RamRender), like the OpenGL raster: the
+   render thread runs while the emulation thread writes the next field's data into the live
+   Vdp2Ram.  The page hashes here stay on the live buffer, the one the v2_page_seq stamps
+   below come from; hashing the snapshot made the change land one dispatch late and the
+   decathlt mosaic test then drew an outdated atlas slot (146 of 204 fields differed). */
+#define VK_RS_MARK(a) do { const u32 rp_ = ((u32)(a) & 0x7FFFF) >> 12; s_vk_rs_mask[rp_ >> 6] |= 1ULL << (rp_ & 63); } while (0)
+
+static int s_vk_rs_mask_on = 0;
+static u64 s_vk_rs_mask[2];
+static unsigned int s_vk_rs_frame = 1;
+static unsigned int s_vk_rs_last[8];
+static void VkRsField(void) { s_vk_rs_frame++; }
+static struct {
+  int valid;
+  u64 sig;
+  unsigned int skips;
+  u64 mask[2];
+  u64 gh;          /* hash of the pages read by the last raster */
+} s_vk_rs[8];
+
+static u64 VkRsFnv(const void *p, size_t n, u64 f) {
+  const unsigned char *b = (const unsigned char *)p;
+  size_t i;
+  for (i = 0; i < n; i++) { f ^= b[i]; f *= 1099511628211ULL; }
+  return f;
+}
+
+static u32 s_vk_rs_pseq[128];
+static u64 s_vk_rs_phash[128];
+static u32 s_vk_rs_pgen[128];
+static int s_vk_rs_pinit = 0;
+
+/* Re-hash the pages whose stamp changed since the last call.  A page whose
+   content hash did not change does not bump its generation, so a game that
+   rewrites the same tile data leaves the signature alone. */
+static void VkRsPages(void) {
+  int p;
+  for (p = 0; p < 128; p++) {
+    const u32 q = v2_page_seq[p];
+    if (!s_vk_rs_pinit || q != s_vk_rs_pseq[p]) {
+      const u64 hh = VkRsFnv(Vdp2Ram + (p << 12), 4096, 1469598103934665603ULL);
+      s_vk_rs_pseq[p] = q;
+      if (!s_vk_rs_pinit || hh != s_vk_rs_phash[p]) { s_vk_rs_phash[p] = hh; s_vk_rs_pgen[p]++; }
+    }
+  }
+  s_vk_rs_pinit = 1;
+}
+
+static u64 VkRsGenHash(const u64 *m) {
+  u64 f = 1469598103934665603ULL;
+  int p;
+  for (p = 0; p < 128; p++) if (m[p >> 6] & (1ULL << (p & 63))) {
+    f = VkRsFnv(&p, sizeof(p), f);
+    f = VkRsFnv(&s_vk_rs_pgen[p], 4, f);
+  }
+  return f;
+}
+
+/* Inputs of the per-line raster other than the VRAM content.  The field list is
+   the GLES one (vidogl.c, RsSig) minus the values only the GLES path reads
+   (vdp1_interlace, the GL atlas generation); the atlas geometry is included
+   instead so a reallocation forces one fresh raster, and the interlace half
+   option is now a raster input on this side too. */
+static u64 VkRsSig(const vdp2draw_struct *it, int v2w, int v2h,
+                   unsigned int atlas_w, unsigned int atlas_h) {
+  u64 f = 1469598103934665603ULL;
+#define VK_RSF(x) f = VkRsFnv(&it->x, sizeof(it->x), f)
+  VK_RSF(flipfunction); VK_RSF(supplementdata); VK_RSF(cellw); VK_RSF(cellh);
+  VK_RSF(pagewh); VK_RSF(patternwh); VK_RSF(colornumber); VK_RSF(coordincx);
+  VK_RSF(transparencyenable); VK_RSF(specialcolormode); VK_RSF(planew); VK_RSF(planeh);
+  VK_RSF(islinescroll); VK_RSF(coloroffset); VK_RSF(specialcode); VK_RSF(sv); VK_RSF(sh);
+  VK_RSF(lineinc); VK_RSF(coordincy); VK_RSF(alpha); VK_RSF(char_bank);
+  VK_RSF(specialprimode); VK_RSF(bEnWin0); VK_RSF(bEnWin1); VK_RSF(priority);
+  VK_RSF(patterndatasize); VK_RSF(mapwh); VK_RSF(auxmode); VK_RSF(PlaneAddr);
+  VK_RSF(maxzoom); VK_RSF(isverticalscroll); VK_RSF(id); VK_RSF(cor); VK_RSF(cog);
+  VK_RSF(cob); VK_RSF(WindowArea0); VK_RSF(WindowArea1); VK_RSF(mosaicymask);
+  VK_RSF(mosaicxmask); VK_RSF(linescreen); VK_RSF(lineTexture); VK_RSF(blendmode);
+  VK_RSF(bEnSpriteWin); VK_RSF(WindowAreaSprite); VK_RSF(LogicWin);
+  VK_RSF(linescrolltbl); VK_RSF(isbitmap);
+  if (it->isverticalscroll) { VK_RSF(verticalscrolltbl); VK_RSF(verticalscrollinc); }
+#undef VK_RSF
+#define VK_RSR(x) f = VkRsFnv(&fixVdp2Regs->x, sizeof(fixVdp2Regs->x), f)
+  VK_RSR(CHCTLA); VK_RSR(CHCTLB); VK_RSR(BMPNA); VK_RSR(BMPNB); VK_RSR(MPOFN);
+  VK_RSR(PLSZ); VK_RSR(SCRCTL); VK_RSR(ZMCTL); VK_RSR(PRINA); VK_RSR(PRINB);
+  VK_RSR(SFPRMD); VK_RSR(SFCCMD); VK_RSR(CRAOFA); VK_RSR(BGON); VK_RSR(CCCTL);
+  VK_RSR(SFSEL); VK_RSR(SFCODE); VK_RSR(PNCN0); VK_RSR(PNCN1); VK_RSR(MPABN0);
+  VK_RSR(MPCDN0); VK_RSR(MPABN1); VK_RSR(MPCDN1); VK_RSR(RAMCTL);
+  VK_RSR(VCSTA.all); VK_RSR(LSTA0.all); VK_RSR(LSTA1.all); VK_RSR(VRSIZE);
+#undef VK_RSR
+  if (it->specialcolormode == 3) f = VkRsFnv(Vdp2ColorRam, 0x1000, f);
+  if (it->lineinfo && it->islinescroll && it->lineinc) {
+    const int linemask = (it->lineinc == 2) ? 1 : (it->lineinc == 4) ? 3 : (it->lineinc == 8) ? 7 : 0;
+    int n = v2h / (linemask + 1) + 1;
+    if (n > 512) n = 512;
+    f = VkRsFnv(it->lineinfo, (size_t)n * sizeof(vdp2Lineinfo), f);
+  }
+  {
+    u32 live[5];
+    live[0] = Vdp2Regs->VRSIZE; live[1] = fixVdp2Regs->CCCTL;
+    live[2] = (u32)Vdp2Internal.ColorMode; live[3] = v2_flush_seq;
+    live[4] = (u32)InterlaceHalfActive();
+    f = VkRsFnv(live, sizeof(live), f);
+  }
+  f = VkRsFnv(&v2w, sizeof(v2w), f);
+  f = VkRsFnv(&v2h, sizeof(v2h), f);
+  f = VkRsFnv(&atlas_w, sizeof(atlas_w), f);
+  f = VkRsFnv(&atlas_h, sizeof(atlas_h), f);
+  return f;
+}
+
+static void VkRsBefore(void) { s_vk_rs_mask[0] = s_vk_rs_mask[1] = 0; s_vk_rs_mask_on = 1; }
+
+static void VkRsAfter(int site, const vdp2draw_struct *info) {
+  s_vk_rs_mask_on = 0;
+  /* the vertical scroll table is read once per cell, outside getPalAndCharAddr */
+  if (info->isverticalscroll) { VK_RS_MARK(info->verticalscrolltbl); VK_RS_MARK(info->verticalscrolltbl + 3); }
+  s_vk_rs[site].mask[0] = s_vk_rs_mask[0];
+  s_vk_rs[site].mask[1] = s_vk_rs_mask[1];
+  s_vk_rs[site].gh = VkRsGenHash(s_vk_rs_mask);
+}
+
+/* Returns 1 when the caller has to raster into *texture, 0 when the stored slot
+   content is still valid and only the quad had to be emitted (quad_only, see
+   genSlotPerLine). */
+int VIDVulkan::genSlotPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, CharTexture * texture, uint64_t key, int quad_only) {
+  TextureCache c;
+  unsigned int sx = 0, sy = 0;
+  /* A slot texture already holds the whole layer as it is displayed: the raster
+     sampled it through the layer's coordinate increment (the vertical and
+     horizontal zoom, and the per-line zoom of a line scroll layer).  The quad
+     therefore covers the layer rectangle 1:1, exactly like the GLES slot path,
+     which emits YglQuad_in()'s raw vertices.  genPolygon() applies the coordinate
+     increment for tiles, where every cell is its own quad; applying it to the
+     full-layer quad as well scales the layer a second time.  A double-density
+     interlaced line scroll background sets the vertical zoom to an increment of 2
+     (ZMYN = 0x8000), and with the double application it was drawn twice as high,
+     its bottom half pushed off the screen. */
+  vdp2draw_struct quad = *input;
+  quad.coordincx = 1.0f;
+  quad.coordincy = 1.0f;
+  quad.cx = 0;
+  quad.cy = 0;
+  const int slot = tm->slotLookup(key, (unsigned int)input->cellw, (unsigned int)input->cellh, &sx, &sy,
+                                  quad_only ? 0 : 1);
+  if (slot == 1) {
+    c.x = (float)sx;
+    c.y = (float)sy;
+    genPolygon(pipleLine, &quad, NULL, NULL, &c, 0);
+    if (quad_only) {
+      /* content unchanged: the quad was emitted from the stored position; no
+         raster, no dirty rows, no upload */
+      texture->textdata = NULL;
+      texture->w = 0;
+      return 0;
+    }
+    texture->w = (int)tm->getWidth() - (int)input->cellw;
+    texture->textdata = (uint32_t *)tm->data() + (size_t)sy * tm->getWidth() + sx;
+    return 1;
+  }
+  if (slot == 0) {
+    genPolygon(pipleLine, &quad, texture, NULL, &c, 1);
+    tm->addSlot(key, (unsigned int)c.x, (unsigned int)c.y);
+    return 1;
+  }
+  /* persistence off: the original call, unchanged */
+  genPolygon(pipleLine, &quad, texture, NULL, &c, 0);
+  return 1;
+}
+
+/* NBG0/NBG1 per-line sites: decide whether this field's raster can be skipped,
+   emit the quad, and run the raster when it is needed, recording what it read.
+   site is 3 (NBG0) or 6 (NBG1), matching the GLES pos_val. */
+int VIDVulkan::genSlotPerLine(VdpPipeline ** pipleLine, vdp2draw_struct * slot_info,
+                              vdp2draw_struct * raster_info, CharTexture * texture,
+                              uint64_t key, int site) {
+  int quad_only;
+  u64 sig;
+  const int twice = (s_vk_rs_last[site] == s_vk_rs_frame);
+
+  s_vk_rs_last[site] = s_vk_rs_frame;
+  VkRsPages();
+  sig = VkRsSig(raster_info, vdp2width, vdp2height, tm->getWidth(), tm->getHeight());
+  /* A site needed twice in one field overwrites its own slot with the second
+     raster, so the stored content is only good for the first use. */
+  quad_only = !twice && s_vk_rs[site].valid && s_vk_rs[site].sig == sig &&
+              s_vk_rs[site].skips < 60 && VkRsGenHash(s_vk_rs[site].mask) == s_vk_rs[site].gh;
+
+  if (genSlotPolygon(pipleLine, slot_info, texture, key, quad_only) == 0) {
+    s_vk_rs[site].skips++;
+    return 0;
+  }
+  VkRsBefore();
+  drawMapPerLine(raster_info, texture);
+  VkRsAfter(site, raster_info);
+  s_vk_rs[site].sig = sig;
+  s_vk_rs[site].valid = (texture->textdata != NULL);
+  s_vk_rs[site].skips = 0;
+  return 1;
+}
+
 int VIDVulkan::genPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, CharTexture * output, float * colors, TextureCache * c, int cash_flg) {
+  const int gp_on = gp_probe_on();
+  double gp_t = gp_on ? gp_now() : 0.0;
   unsigned int x, y;
   VdpPipeline *program;
   //texturecoordinate_struct *tmp;
@@ -1491,26 +2395,10 @@ int VIDVulkan::genPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, Cha
       }
     }
 
-    if (input->mosaicxmask != 1 || input->mosaicymask != 1) {
-      prg = PG_VDP2_MOSAIC;
-    }
-    /*
-        if ((input->blendmode & VDP2_CC_BLUR) != 0) {
-          prg = PG_VDP2_BLUR;
-        }
-    */
     if (input->linescreen == 1) {
       prg = PG_LINECOLOR_INSERT;
       if (((Vdp2Regs->CCCTL >> 9) & 0x01)) {
         prg = PG_LINECOLOR_INSERT_DESTALPHA;
-      }
-    }
-    else if (input->linescreen == 2) { // per line operation by HBLANK
-      if (input->specialprimode == 2) {
-        prg = PG_VDP2_NORMAL_CRAM_SPECIAL_PRIORITY_COLOROFFSET; // Assault Leynos 2
-      }
-      else {
-        prg = PG_VDP2_PER_LINE_ALPHA_CRAM;
       }
     }
 
@@ -1532,13 +2420,6 @@ int VIDVulkan::genPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, Cha
 
     }
 
-    if (input->mosaicxmask != 1 || input->mosaicymask != 1) {
-    }
-    /*
-        if (((input->blendmode & VDP2_CC_BLUR) != 0)) {
-          prg = PG_VDP2_BLUR_CRAM;
-        }
-    */
     if (input->linescreen == 1) {
       prg = PG_LINECOLOR_INSERT_CRAM;
       if (((Vdp2Regs->CCCTL >> 9) & 0x01)) {
@@ -1546,21 +2427,54 @@ int VIDVulkan::genPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, Cha
       }
     }
     else if (input->linescreen == 2) { // per line operation by HBLANK
-      prg = PG_VDP2_NOBLEND_CRAM;
-      //if (input->specialprimode == 2) {
-      //  prg = PG_VDP2_NORMAL_CRAM_SPECIAL_PRIORITY_COLOROFFSET; // Assault Leynos 2
-      //}
-      //else {
-      //     prg = PG_VDP2_PER_LINE_ALPHA_CRAM;
-      //}
+      if (input->specialprimode == 2) {
+        prg = PG_VDP2_NORMAL_CRAM_SPECIAL_PRIORITY_COLOROFFSET; // Assault Leynos 2
+      }
+      else {
+        /* The per-line colour calculation is the effect pass below, and the
+           layer itself is drawn into the offscreen target without blending. */
+        prg = PG_VDP2_NOBLEND_CRAM;
+      }
     }
 
+    /* Special-priority mode 2 takes the per-tile priority out of the pattern
+       byte and writes it as the fragment's depth, which needs a program that
+       writes gl_FragDepth.  The common layer program deliberately has no depth
+       write so it keeps early-Z; the GLES renderer selects a separate program
+       for this case as well. */
+    if (input->specialprimode == 2 && prg == PG_VDP2_NORMAL_CRAM)
+      prg = PG_VDP2_CRAM_SPECIAL_PRIORITY;
   }
+
+  /* GLES's precedence in YglQuad_in: the line colour insert runs inside the
+     pass and overrides everything, then the per-line colour calculation, then
+     blur, then mosaic.  A CRAM layer with special priority keeps its in-pass
+     program instead of the per-line effect (that is the branch GLES takes). */
+  VdpPipeline::LayerEffect effect = VdpPipeline::LAYER_EFFECT_NONE;
+  if (input->linescreen != 1) {
+    if (input->linescreen == 2) {
+      if (!(input->colornumber < 3 && input->specialprimode == 2)) {
+        effect = VdpPipeline::LAYER_EFFECT_PER_LINE;
+      }
+    }
+    else if ((input->blendmode & VDP2_CC_BLUR) != 0) {
+      effect = VdpPipeline::LAYER_EFFECT_BLUR;
+    }
+    else if (input->mosaicxmask != 1 || input->mosaicymask != 1) {
+      effect = VdpPipeline::LAYER_EFFECT_MOSAIC;
+    }
+  }
+#ifdef YAB_VK_FORCE_EFFECT
+  /* TEMPORARY probe: hand a layer the effect path so the "does an effect layer
+     keep its depth across the resume" case can be exercised on any content. */
+  if (effect == VdpPipeline::LAYER_EFFECT_NONE) effect = VdpPipeline::LAYER_EFFECT_MOSAIC;
+#endif
 
   if (*pipleLine == NULL) {
     *pipleLine = pipleLineFactory->getPipeline(prg, this, this->tm, this->vm);
   }
   else if ((*pipleLine)->prgid != prg) {
+    if (gp_on) g_gp_switches++;
     pipleLineFactory->garbage(*pipleLine);
     *pipleLine = pipleLineFactory->getPipeline(prg, this, this->tm, this->vm);
   }
@@ -1573,8 +2487,6 @@ int VIDVulkan::genPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, Cha
   program->logwin0 = input->WindowArea0;
   program->bwin1 = input->bEnWin1;
   program->logwin1 = input->WindowArea1;
-  program->bwinsp = 0;
-  program->logwinsp = 0;
   program->blendmode = input->blendmode;
   program->winmode = input->LogicWin;
   program->mosaic[0] = input->mosaicxmask;
@@ -1583,7 +2495,9 @@ int VIDVulkan::genPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, Cha
   program->interuput_texture = VK_NULL_HANDLE;
   program->lineTexture = (VkImageView)input->lineTexture;
   program->specialcolormode = input->specialcolormode;
+  program->effect = effect;
 
+  if (gp_on) { const double t = gp_now(); g_gp_ms[0] += t - gp_t; gp_t = t; }
 
   Vertex tmp[4];
   tmp[0].pos[0] = (input->vertices[0] - input->cx) * input->coordincx;
@@ -1677,19 +2591,9 @@ int VIDVulkan::genPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, Cha
   program->color_offset_val[2] = (float)(input->cob) / 255.0f;
   program->color_offset_val[3] = 0;
 
-  int lastVertex = program->vertices.size();
+  if (gp_on) { const double t = gp_now(); g_gp_ms[1] += t - gp_t; g_gp_calls++; }
 
-  program->indices.push_back(lastVertex + 0);
-  program->indices.push_back(lastVertex + 1);
-  program->indices.push_back(lastVertex + 2);
-  program->indices.push_back(lastVertex + 2);
-  program->indices.push_back(lastVertex + 3);
-  program->indices.push_back(lastVertex + 0);
-
-  program->vertices.push_back(tmp[0]);
-  program->vertices.push_back(tmp[1]);
-  program->vertices.push_back(tmp[2]);
-  program->vertices.push_back(tmp[3]);
+  program->addQuad(tmp);
 
   return 0;
 }
@@ -1723,19 +2627,10 @@ void VIDVulkan::genPolygonBack() {
   tmp[3].pos[2] = 0;
   tmp[0].pos[3] = 1.0f;
 
-  program->indices.resize(6);
-  program->indices[0] = 0;
-  program->indices[1] = 1;
-  program->indices[2] = 2;
-  program->indices[3] = 2;
-  program->indices[4] = 3;
-  program->indices[5] = 0;
-
-  program->vertices.resize(4);
-  program->vertices[0] = tmp[0];
-  program->vertices[1] = tmp[1];
-  program->vertices[2] = tmp[2];
-  program->vertices[3] = tmp[3];
+  /* The back screen is one quad per field, overwritten: the object outlives the
+     field, so the count has to start at zero or the quad would accumulate. */
+  program->clearQuads();
+  program->addQuad(tmp);
 
   return;
 
@@ -1761,13 +2656,6 @@ int VIDVulkan::genPolygonRbg0(
 
   if (input->colornumber >= 3) {
     prg = PG_NORMAL;
-    if (input->mosaicxmask != 1 || input->mosaicymask != 1) {
-      prg = PG_VDP2_MOSAIC;
-    }
-    if ((input->blendmode & VDP2_CC_BLUR) != 0) {
-      prg = PG_VDP2_BLUR;
-    }
-
     if ((input->blendmode & 0x03) == VDP2_CC_NONE) {
       prg = PG_VDP2_NOBLEND;
     }
@@ -1793,20 +2681,35 @@ int VIDVulkan::genPolygonRbg0(
         prg = PG_LINECOLOR_INSERT_DESTALPHA;
       }
     }
-    //else if (input->linescreen == 2) { // per line operation by HBLANK
-    //  prg = PG_VDP2_PER_LINE_ALPHA;
-    //}
   }
   else {
+
+    /* The port's blend-mode variants are this layer's normal program. */
+    if ((input->blendmode & 0x03) == VDP2_CC_NONE) {
+      prg = PG_VDP2_NOBLEND_CRAM;
+    }
+    else if ((input->blendmode & 0x03) == VDP2_CC_ADD) {
+      prg = PG_VDP2_ADDCOLOR_CRAM;
+    }
+    else {
+      if (CCRTMD == 0) {
+        prg = PG_VDP2_NORMAL_CRAM;
+      }
+      else {
+        prg = PG_VDP2_NORMAL_CRAM_DSTALPHA;
+      }
+    }
 
     if (line->x != -1 && VDP2_CC_NONE != input->blendmode) {
       prg = PG_VDP2_RBG_CRAM_LINE;
     }
-    else if (input->mosaicxmask != 1 || input->mosaicymask != 1) {
-      prg = PG_VDP2_MOSAIC_CRAM;
-    }
-    else if ((input->blendmode & VDP2_CC_BLUR) != 0) {
-      prg = PG_VDP2_BLUR_CRAM;
+    else if (input->mosaicxmask != 1 || input->mosaicymask != 1 ||
+             (input->blendmode & VDP2_CC_BLUR) != 0) {
+      /* This path's chain reaches mosaic/blur before linescreen (see the effect
+         selection below), so such a layer does not insert line colours. */
+      if (input->lineTexture != 0) { // Line color blend screen blend is done in 2nd path
+        prg = PG_VDP2_NOBLEND_CRAM;
+      }
     }
     else if (input->linescreen == 1) {
       prg = PG_LINECOLOR_INSERT_CRAM;
@@ -1822,34 +2725,40 @@ int VIDVulkan::genPolygonRbg0(
         prg = PG_VDP2_NOBLEND_CRAM;
       }
     }
+  }
+
+  /* GLES's precedence, path by path: a 24-bit layer follows YglQuad_in (line
+     colour insert, then per-line, then blur, then mosaic), while the 16-bit
+     path's chain in YglQuadRbg0 is else-if, so there mosaic and blur are
+     reached before linescreen.  RBG_CRAM_LINE draws the line colours itself. */
+  VdpPipeline::LayerEffect effect = VdpPipeline::LAYER_EFFECT_NONE;
+  if (!(input->colornumber < 3 && line->x != -1 && VDP2_CC_NONE != input->blendmode)) {
+    if (input->colornumber >= 3) {
+      if (input->linescreen != 1) {
+        if (input->linescreen == 2) {
+          effect = VdpPipeline::LAYER_EFFECT_PER_LINE;
+        }
+        else if ((input->blendmode & VDP2_CC_BLUR) != 0) {
+          effect = VdpPipeline::LAYER_EFFECT_BLUR;
+        }
+        else if (input->mosaicxmask != 1 || input->mosaicymask != 1) {
+          effect = VdpPipeline::LAYER_EFFECT_MOSAIC;
+        }
+      }
+    }
     else {
-      //if (input->specialprimode == 2) {
-      //  prg = PG_VDP2_NORMAL_CRAM_SPECIAL_PRIORITY;
-      //}
-      //else {
-//        prg = PG_VDP2_NORMAL_CRAM;
-      //}
-
-      if ((input->blendmode & 0x03) == VDP2_CC_NONE) {
-        prg = PG_VDP2_NOBLEND_CRAM;
+      if (input->mosaicxmask != 1 || input->mosaicymask != 1) {
+        effect = VdpPipeline::LAYER_EFFECT_MOSAIC;
       }
-      else if ((input->blendmode & 0x03) == VDP2_CC_ADD) {
-        prg = PG_VDP2_ADDCOLOR_CRAM;
+      else if ((input->blendmode & VDP2_CC_BLUR) != 0) {
+        effect = VdpPipeline::LAYER_EFFECT_BLUR;
       }
-      else { // VDP2_CC_RATE
-        if (CCRTMD == 0) {
-          prg = PG_VDP2_NORMAL_CRAM; // src alpha
-        }
-        else {
-          prg = PG_VDP2_NORMAL_CRAM_DSTALPHA; // dst alpha
-        }
+      else if (input->linescreen == 2 && input->specialprimode != 2) {
+        effect = VdpPipeline::LAYER_EFFECT_PER_LINE;
       }
-
-      if (input->lineTexture != 0) { // Line color blend screen blend is done in 2nd path
-        prg = PG_VDP2_NOBLEND_CRAM;
-      }
-
-
+#ifdef YAB_VK_FORCE_EFFECT
+      if (effect == VdpPipeline::LAYER_EFFECT_NONE) effect = VdpPipeline::LAYER_EFFECT_MOSAIC;
+#endif
     }
   }
 
@@ -1877,6 +2786,7 @@ int VIDVulkan::genPolygonRbg0(
 
   program->mosaic[0] = input->mosaicxmask;
   program->mosaic[1] = input->mosaicymask;
+  program->effect = effect;
 
   program->color_offset_val[0] = (float)(input->cor) / 255.0f;
   program->color_offset_val[1] = (float)(input->cog) / 255.0f;
@@ -1949,19 +2859,7 @@ int VIDVulkan::genPolygonRbg0(
   }
 
 
-  int lastVertex = program->vertices.size();
-
-  program->indices.push_back(lastVertex + 0);
-  program->indices.push_back(lastVertex + 1);
-  program->indices.push_back(lastVertex + 2);
-  program->indices.push_back(lastVertex + 2);
-  program->indices.push_back(lastVertex + 3);
-  program->indices.push_back(lastVertex + 0);
-
-  program->vertices.push_back(tmp[0]);
-  program->vertices.push_back(tmp[1]);
-  program->vertices.push_back(tmp[2]);
-  program->vertices.push_back(tmp[3]);
+  program->addQuad(tmp);
 
   return 0;
 }
@@ -1986,8 +2884,7 @@ void VIDVulkan::drawNBG0() {
 
   info.pipeline = (void*)(&pipleLineNBG0);
   if (pipleLineNBG0) {
-    pipleLineNBG0->vertices.clear();
-    pipleLineNBG0->indices.clear();
+    pipleLineNBG0->clearQuads();
   }
 
   for (int i = 0; i < 4; i++) {
@@ -2012,7 +2909,7 @@ void VIDVulkan::drawNBG0() {
     if (!info.enable) return;
 
     // Read in Parameter B
-    Vdp2ReadRotationTable(1, &paraB, fixVdp2Regs, Vdp2Ram);
+    Vdp2ReadRotationTable(1, &paraB, fixVdp2Regs, Vdp2RamRender);
 
     if ((info.isbitmap = fixVdp2Regs->CHCTLA & 0x2) != 0)
     {
@@ -2276,7 +3173,7 @@ void VIDVulkan::drawNBG0() {
         infotmp.cy = 0;
         infotmp.coordincx = 1.0;
         infotmp.coordincy = 1.0;
-        genPolygon(&pipleLineNBG0, &infotmp, &texture, NULL, &tmpc, 0);
+        genSlotPolygon(&pipleLineNBG0, &infotmp, &texture, SLOT_KEY_NBG0_ZOOM);
         drawBitmapCoordinateInc(&info, &texture);
       }
       else {
@@ -2305,7 +3202,7 @@ void VIDVulkan::drawNBG0() {
           infotmp.cy = 0;
           infotmp.coordincx = 1.0;
           infotmp.coordincy = 1.0;
-          genPolygon(&pipleLineNBG0, &infotmp, &texture, NULL, NULL, 0);
+          genSlotPolygon(&pipleLineNBG0, &infotmp, &texture, SLOT_KEY_NBG0_LINE);
           drawBitmapLineScroll(&info, &texture);
         }
         else {
@@ -2347,7 +3244,14 @@ void VIDVulkan::drawNBG0() {
     }
     else
     {
-      if (info.islinescroll) {
+      /* If the line scroll table is an identity ramp (constant H, unit line zoom,
+         V[i] - V[0] == i) the tiled path computes the same picture; redirect there
+         like the GLES path does.  On redirection the constant offset of the ramp,
+         which the pixel path would fold into sh/sv, belongs to x/y. */
+      int pli_h0 = 0, pli_v0 = 0;
+      const int pli_um = (info.islinescroll &&
+                          PerLineIsIdentity(&info, vdp2height, &pli_h0, &pli_v0));
+      if (info.islinescroll && !pli_um) {
         info.sh = (fixVdp2Regs->SCXIN0 & 0x7FF);
         info.sv = (fixVdp2Regs->SCYIN0 & 0x7FF);
         info.x = 0;
@@ -2362,15 +3266,16 @@ void VIDVulkan::drawNBG0() {
         info.vertices[7] = vdp2height;
         vdp2draw_struct infotmp = info;
         infotmp.cellw = vdp2width;
-        infotmp.cellh = vdp2height;
+        /* interlace half: the raster writes every second screen line only, and the
+           quad stretches the half-height slot over the full layer (as GLES does) */
+        infotmp.cellh = (InterlaceHalfActive() && vdp2height >= 448) ? (vdp2height >> 1) : vdp2height;
 
         infotmp.flipfunction = 0;
-        genPolygon(&pipleLineNBG0, &infotmp, &texture, NULL, &tmpc, 0);
-        drawMapPerLine(&info, &texture);
+        genSlotPerLine(&pipleLineNBG0, &infotmp, &info, &texture, SLOT_KEY_NBG0_PERLINE, 3);
       }
       else {
-        info.x = fixVdp2Regs->SCXIN0 & 0x7FF;
-        info.y = fixVdp2Regs->SCYIN0 & 0x7FF;
+        info.x = (fixVdp2Regs->SCXIN0 & 0x7FF) + pli_h0;
+        info.y = (fixVdp2Regs->SCYIN0 & 0x7FF) + pli_v0;
         drawMap(&info, &texture);
       }
     }
@@ -2382,7 +3287,8 @@ void VIDVulkan::drawNBG0() {
     drawRotation(&g_rgb1, &pipleLineNBG0);
   }
 
-  if (pipleLineNBG0 != nullptr && pipleLineNBG0->vertices.size() != 0) {
+  if (pipleLineNBG0 != nullptr && pipleLineNBG0->getQuadCount() != 0) {
+    pipleLineNBG0->probeLayer = 0;
     layers[info.priority].push_back(pipleLineNBG0);
   }
 
@@ -2403,8 +3309,7 @@ void VIDVulkan::drawNBG1() {
 
   info.pipeline = (void*)(&pipleLineNBG1);
   if (pipleLineNBG1) {
-    pipleLineNBG1->vertices.clear();
-    pipleLineNBG1->indices.clear();
+    pipleLineNBG1->clearQuads();
   }
 
   info.enable = fixVdp2Regs->BGON & 0x2;
@@ -2600,7 +3505,7 @@ void VIDVulkan::drawNBG1() {
       infotmp.cy = 0;
       infotmp.coordincx = 1.0;
       infotmp.coordincy = 1.0;
-      genPolygon(&pipleLineNBG1, &infotmp, &texture, NULL, &tmpc, 0);
+      genSlotPolygon(&pipleLineNBG1, &infotmp, &texture, SLOT_KEY_NBG1_ZOOM);
       drawBitmapCoordinateInc(&info, &texture);
     }
     else {
@@ -2630,7 +3535,7 @@ void VIDVulkan::drawNBG1() {
         infotmp.cy = 0;
         infotmp.coordincx = 1.0;
         infotmp.coordincy = 1.0;
-        genPolygon(&pipleLineNBG1, &infotmp, &texture, NULL, &tmpc, 0);
+        genSlotPolygon(&pipleLineNBG1, &infotmp, &texture, SLOT_KEY_NBG1_LINE);
         drawBitmapLineScroll(&info, &texture);
 
 
@@ -2675,7 +3580,11 @@ void VIDVulkan::drawNBG1() {
     }
   }
   else {
-    if (info.islinescroll) {
+    /* identity line scroll ramp: see the NBG0 site */
+    int pli_h0 = 0, pli_v0 = 0;
+    const int pli_um = (info.islinescroll &&
+                        PerLineIsIdentity(&info, vdp2height, &pli_h0, &pli_v0));
+    if (info.islinescroll && !pli_um) {
       info.sh = (fixVdp2Regs->SCXIN1 & 0x7FF);
       info.sv = (fixVdp2Regs->SCYIN1 & 0x7FF);
       info.x = 0;
@@ -2690,20 +3599,20 @@ void VIDVulkan::drawNBG1() {
       info.vertices[7] = vdp2height;
       vdp2draw_struct infotmp = info;
       infotmp.cellw = vdp2width;
-      infotmp.cellh = vdp2height;
+      /* interlace half: see the NBG0 site */
+      infotmp.cellh = (InterlaceHalfActive() && vdp2height >= 448) ? (vdp2height >> 1) : vdp2height;
       infotmp.flipfunction = 0;
-      genPolygon(&pipleLineNBG1, &infotmp, &texture, NULL, &tmpc, 0);
-      drawMapPerLine(&info, &texture);
+      genSlotPerLine(&pipleLineNBG1, &infotmp, &info, &texture, SLOT_KEY_NBG1_PERLINE, 6);
     }
     else {
-      //Vdp2DrawMap(&info, &texture);
-      info.x = fixVdp2Regs->SCXIN1 & 0x7FF;
-      info.y = fixVdp2Regs->SCYIN1 & 0x7FF;
+      info.x = (fixVdp2Regs->SCXIN1 & 0x7FF) + pli_h0;
+      info.y = (fixVdp2Regs->SCYIN1 & 0x7FF) + pli_v0;
       drawMap(&info, &texture);
     }
   }
 
-  if (pipleLineNBG1 != nullptr && pipleLineNBG1->vertices.size() != 0) {
+  if (pipleLineNBG1 != nullptr && pipleLineNBG1->getQuadCount() != 0) {
+    pipleLineNBG1->probeLayer = 1;
     layers[info.priority].push_back(pipleLineNBG1);
   }
 
@@ -2834,8 +3743,7 @@ void VIDVulkan::drawNBG2() {
 
   info.pipeline = (void*)(&pipleLineNBG2);
   if (pipleLineNBG2) {
-    pipleLineNBG2->vertices.clear();
-    pipleLineNBG2->indices.clear();
+    pipleLineNBG2->clearQuads();
   }
 
   info.enable = fixVdp2Regs->BGON & 0x4;
@@ -2974,7 +3882,7 @@ void VIDVulkan::drawNBG2() {
     infotmp.cellw = vdp2width;
     infotmp.cellh = vdp2height;
     infotmp.flipfunction = 0;
-    genPolygon(&pipleLineNBG2, &infotmp, &texture, NULL, &tmpc, 0);
+    genSlotPolygon(&pipleLineNBG2, &infotmp, &texture, SLOT_KEY_NBG2);
     drawMapPerLineNbg23(&info, &texture, 2, xoffset);
   }
   else {
@@ -2984,7 +3892,8 @@ void VIDVulkan::drawNBG2() {
   }
 
 
-  if (pipleLineNBG2 != nullptr && pipleLineNBG2->vertices.size() != 0) {
+  if (pipleLineNBG2 != nullptr && pipleLineNBG2->getQuadCount() != 0) {
+    pipleLineNBG2->probeLayer = 2;
     layers[info.priority].push_back(pipleLineNBG2);
   }
 
@@ -3004,8 +3913,7 @@ void VIDVulkan::drawNBG3() {
 
   info.pipeline = (void*)(&pipleLineNBG3);
   if (pipleLineNBG3) {
-    pipleLineNBG3->vertices.clear();
-    pipleLineNBG3->indices.clear();
+    pipleLineNBG3->clearQuads();
   }
 
   info.enable = fixVdp2Regs->BGON & 0x8;
@@ -3137,7 +4045,7 @@ void VIDVulkan::drawNBG3() {
     infotmp.cellw = vdp2width;
     infotmp.cellh = vdp2height;
     infotmp.flipfunction = 0;
-    genPolygon(&pipleLineNBG3, &infotmp, &texture, NULL, &tmpc, 0);
+    genSlotPolygon(&pipleLineNBG3, &infotmp, &texture, SLOT_KEY_NBG3);
     drawMapPerLineNbg23(&info, &texture, 3, xoffset);
   }
   else {
@@ -3146,8 +4054,8 @@ void VIDVulkan::drawNBG3() {
     drawMap(&info, &texture);
   }
 
-  if (pipleLineNBG3 != nullptr && pipleLineNBG3->vertices.size() != 0) {
-
+  if (pipleLineNBG3 != nullptr && pipleLineNBG3->getQuadCount() != 0) {
+    pipleLineNBG3->probeLayer = 3;
     layers[info.priority].push_back(pipleLineNBG3);
   }
 
@@ -3169,8 +4077,7 @@ void VIDVulkan::drawRBG0() {
 
   info->pipeline = (void*)(&pipleLineRBG0);
   if (pipleLineRBG0) {
-    pipleLineRBG0->vertices.clear();
-    pipleLineRBG0->indices.clear();
+    pipleLineRBG0->clearQuads();
   }
 
 
@@ -3179,7 +4086,7 @@ void VIDVulkan::drawRBG0() {
   if (!(info->enable & Vdp2External.disptoggle) || (info->priority == 0)) {
 
     if (Vdp1Regs->TVMR & 0x02) {
-      Vdp2ReadRotationTable(0, &paraA, fixVdp2Regs, Vdp2Ram);
+      Vdp2ReadRotationTable(0, &paraA, fixVdp2Regs, Vdp2RamRender);
     }
     return;
   }
@@ -3210,8 +4117,8 @@ void VIDVulkan::drawRBG0() {
   info->linescrolltbl = 0;
   info->lineinc = 0;
 
-  Vdp2ReadRotationTable(0, &paraA, fixVdp2Regs, Vdp2Ram);
-  Vdp2ReadRotationTable(1, &paraB, fixVdp2Regs, Vdp2Ram);
+  Vdp2ReadRotationTable(0, &paraA, fixVdp2Regs, Vdp2RamRender);
+  Vdp2ReadRotationTable(1, &paraB, fixVdp2Regs, Vdp2RamRender);
   A0_Updated = 0;
   A1_Updated = 0;
   B0_Updated = 0;
@@ -3515,7 +4422,8 @@ void VIDVulkan::drawRBG0() {
   Vdp2SetGetColor(info);
   drawRotation(&g_rgb0, &pipleLineRBG0);
 
-  if (pipleLineRBG0 != nullptr && pipleLineRBG0->vertices.size() != 0) {
+  if (pipleLineRBG0 != nullptr && pipleLineRBG0->getQuadCount() != 0) {
+    pipleLineRBG0->probeLayer = 4;
     layers[info->priority].push_back(pipleLineRBG0);
   }
 
@@ -3523,6 +4431,7 @@ void VIDVulkan::drawRBG0() {
 
 void VIDVulkan::drawRotation(RBGDrawInfo * rbg, VdpPipeline ** pipleLine)
 {
+  VkSplitScope vk_split_scope_(4);
   vdp2draw_struct *info = &rbg->info;
   int rgb_type = rbg->rgb_type;
   CharTexture *texture = &rbg->texture;
@@ -3621,7 +4530,7 @@ void VIDVulkan::drawRotation(RBGDrawInfo * rbg, VdpPipeline ** pipleLine)
     rbg->patternshift = 0;
   }
 
-  regs = Vdp2RestoreRegs(3, Vdp2Lines);
+  regs = Vdp2RestoreRegs(3, Vdp2LinesRender);
   if (regs) readVdp2ColorOffset(regs, info, info->linecheck_mask);
 
   if (info->lineTexture != 0) {
@@ -3649,7 +4558,7 @@ void VIDVulkan::drawRotation(RBGDrawInfo * rbg, VdpPipeline ** pipleLine)
     if (info->LineColorBase != 0)
     {
       rbg->line_info.blendmode = 0;
-      rbg->LineColorRamAdress = (T1ReadWord(Vdp2Ram, info->LineColorBase) & 0x7FF);// +info->coloroffset;
+      rbg->LineColorRamAdress = (T1ReadWord(Vdp2RamRender, info->LineColorBase) & 0x7FF);// +info->coloroffset;
 
       u64 cacheaddr = 0xA0000000DAD;
       YglTMAllocate(_Ygl->texture_manager, &rbg->line_texture, rbg->vres, 1, &x, &y);
@@ -3686,10 +4595,22 @@ void VIDVulkan::drawRotation(RBGDrawInfo * rbg, VdpPipeline ** pipleLine)
 
     rbg->vdp2_sync_flg = -1;
     if (rbg_use_compute_shader == 0) {
-      tm->allocate(&rbg->texture, info->cellw, info->cellh, &x, &y);
-      rbg->c.x = x;
-      rbg->c.y = y;
-      tm->addCache(cacheaddr, &rbg->c);
+      /* Rotation backgrounds are regenerated every field, so they get a fixed
+         position too (the GLES side does the same in RbgSlotAllocate). */
+      unsigned int sx = 0, sy = 0;
+      const int slot = tm->slotLookup(cacheaddr, (unsigned int)info->cellw, (unsigned int)info->cellh, &sx, &sy);
+      if (slot == 1) {
+        rbg->c.x = (float)sx;
+        rbg->c.y = (float)sy;
+        rbg->texture.w = (int)tm->getWidth() - (int)info->cellw;
+        rbg->texture.textdata = (uint32_t *)tm->data() + (size_t)sy * tm->getWidth() + sx;
+      }
+      else {
+        tm->allocate(&rbg->texture, info->cellw, info->cellh, &x, &y);
+        rbg->c.x = x;
+        rbg->c.y = y;
+        tm->addCache(cacheaddr, &rbg->c);
+      }
     }
     info->cellw = cellw;
     info->cellh = cellh;
@@ -3698,13 +4619,23 @@ void VIDVulkan::drawRotation(RBGDrawInfo * rbg, VdpPipeline ** pipleLine)
     if (info->LineColorBase != 0)
     {
       rbg->line_info.blendmode = 0;
-      rbg->LineColorRamAdress = (T1ReadWord(Vdp2Ram, info->LineColorBase) & 0x7FF);// +info->coloroffset;
+      rbg->LineColorRamAdress = (T1ReadWord(Vdp2RamRender, info->LineColorBase) & 0x7FF);// +info->coloroffset;
 
       u64 cacheaddr = 0xA0000000DAD;
-      tm->allocate(&rbg->line_texture, rbg->vres, 1, &x, &y);
-      rbg->cline.x = x;
-      rbg->cline.y = y;
-      tm->addCache(cacheaddr, &rbg->cline);
+      unsigned int lx = 0, ly = 0;
+      const int lslot = tm->slotLookup(cacheaddr, (unsigned int)rbg->vres, 1, &lx, &ly);
+      if (lslot == 1) {
+        rbg->cline.x = (float)lx;
+        rbg->cline.y = (float)ly;
+        rbg->line_texture.w = (int)tm->getWidth() - (int)rbg->vres;
+        rbg->line_texture.textdata = (uint32_t *)tm->data() + (size_t)ly * tm->getWidth() + lx;
+      }
+      else {
+        tm->allocate(&rbg->line_texture, rbg->vres, 1, &x, &y);
+        rbg->cline.x = x;
+        rbg->cline.y = y;
+        tm->addCache(cacheaddr, &rbg->cline);
+      }
 
     }
     else {
@@ -3739,7 +4670,7 @@ static inline int vdp2rGetKValue(vdp2rotationparameter_struct * parameter, float
   int h = ceilf(parameter->KtablV + (parameter->deltaKAx * i));
   if (parameter->coefdatasize == 2) {
     if (parameter->k_mem_type == 0) { // vram
-      kdata = T1ReadWord(Vdp2Ram, (parameter->coeftbladdr + (int)(h << 1)) & 0x7FFFF);
+      kdata = T1ReadWord(Vdp2RamRender, (parameter->coeftbladdr + (int)(h << 1)) & 0x7FFFF);
     }
     else { // cram
       kdata = Vdp2ColorRamReadWord(((parameter->coeftbladdr + (int)(h << 1)) & 0x7FF) + 0x800);
@@ -3755,7 +4686,7 @@ static inline int vdp2rGetKValue(vdp2rotationparameter_struct * parameter, float
   }
   else {
     if (parameter->k_mem_type == 0) { // vram
-      kdata = T1ReadLong(Vdp2Ram, (parameter->coeftbladdr + (int)(h << 2)) & 0x7FFFF);
+      kdata = T1ReadLong(Vdp2RamRender, (parameter->coeftbladdr + (int)(h << 2)) & 0x7FFFF);
     }
     else { // cram
       kdata = Vdp2ColorRamReadLong(((parameter->coeftbladdr + (int)(h << 2)) & 0x7FF) + 0x800);
@@ -3818,7 +4749,7 @@ static inline u32 Vdp2RotationFetchPixel(vdp2draw_struct *info, int x, int y, in
   switch (info->colornumber)
   {
   case 0: // 4 BPP
-    dot = T1ReadByte(Vdp2Ram, ((info->charaddr + (((y * cellw) + x) >> 1)) & 0x7FFFF));
+    dot = T1ReadByte(Vdp2RamRender, ((info->charaddr + (((y * cellw) + x) >> 1)) & 0x7FFFF));
     if (!(x & 0x1)) dot >>= 4;
     if (!(dot & 0xF) && info->transparencyenable) return 0x00000000;
     else {
@@ -3838,7 +4769,7 @@ static inline u32 Vdp2RotationFetchPixel(vdp2draw_struct *info, int x, int y, in
       return   cramindex | alpha << 24;
     }
   case 1: // 8 BPP
-    dot = T1ReadByte(Vdp2Ram, ((info->charaddr + (y * cellw) + x) & 0x7FFFF));
+    dot = T1ReadByte(Vdp2RamRender, ((info->charaddr + (y * cellw) + x) & 0x7FFFF));
     if (!(dot & 0xFF) && info->transparencyenable) return 0x00000000;
     else {
       cramindex = info->coloroffset + ((info->paladdr << 4) | (dot & 0xFF));
@@ -3857,7 +4788,7 @@ static inline u32 Vdp2RotationFetchPixel(vdp2draw_struct *info, int x, int y, in
       return   cramindex | alpha << 24;
     }
   case 2: // 16 BPP(palette)
-    dot = T1ReadWord(Vdp2Ram, ((info->charaddr + ((y * cellw) + x) * 2) & 0x7FFFF));
+    dot = T1ReadWord(Vdp2RamRender, ((info->charaddr + ((y * cellw) + x) * 2) & 0x7FFFF));
     if ((dot == 0) && info->transparencyenable) return 0x00000000;
     else {
       cramindex = (info->coloroffset + dot);
@@ -3876,11 +4807,11 @@ static inline u32 Vdp2RotationFetchPixel(vdp2draw_struct *info, int x, int y, in
       return   cramindex | alpha << 24;
     }
   case 3: // 16 BPP(RGB)
-    dot = T1ReadWord(Vdp2Ram, ((info->charaddr + ((y * cellw) + x) * 2) & 0x7FFFF));
+    dot = T1ReadWord(Vdp2RamRender, ((info->charaddr + ((y * cellw) + x) * 2) & 0x7FFFF));
     if (!(dot & 0x8000) && info->transparencyenable) return 0x00000000;
     else return SAT2YAB1(alpha, dot);
   case 4: // 32 BPP
-    dot = T1ReadLong(Vdp2Ram, ((info->charaddr + ((y * cellw) + x) * 4) & 0x7FFFF));
+    dot = T1ReadLong(Vdp2RamRender, ((info->charaddr + ((y * cellw) + x) * 4) & 0x7FFFF));
     if (!(dot & 0x80000000) && info->transparencyenable) return 0x00000000;
     else return SAT2YAB2(alpha, (dot >> 16), dot);
   default:
@@ -3928,7 +4859,7 @@ void VIDVulkan::drawRotation_in(RBGDrawInfo * rbg) {
   hres = rbg->hres / rbg->rotate_mval_h;
   cellw = rbg->info.cellw;
   cellh = rbg->info.cellh;
-  regs = Vdp2RestoreRegs(3, Vdp2Lines);
+  regs = Vdp2RestoreRegs(3, Vdp2LinesRender);
 
   x = 0;
   y = 0;
@@ -3970,7 +4901,7 @@ void VIDVulkan::drawRotation_in(RBGDrawInfo * rbg) {
       }
       for (int jj = 0; jj < lvres; jj++) {
         if ((fixVdp2Regs->LCTA.part.U & 0x8000) != 0) {
-          rbg->LineColorRamAdress = T1ReadWord(Vdp2Ram, info->LineColorBase + lineInc * (int)(j));
+          rbg->LineColorRamAdress = T1ReadWord(Vdp2RamRender, info->LineColorBase + lineInc * (int)(j));
           *line_texture->textdata = rbg->LineColorRamAdress | (linecl << 24);
           line_texture->textdata++;
           if (vres >= 480) {
@@ -3996,7 +4927,7 @@ void VIDVulkan::drawRotation_in(RBGDrawInfo * rbg) {
   for (int jj = 0; jj < rbg->vres; jj++)
   {
 #if 0 // PERLINE
-    Vdp2 * regs = Vdp2RestoreRegs(j, Vdp2Lines);
+    Vdp2 * regs = Vdp2RestoreRegs(j, Vdp2LinesRender);
 #endif
 
     if (rgb_type == 0) {
@@ -4021,7 +4952,7 @@ void VIDVulkan::drawRotation_in(RBGDrawInfo * rbg) {
     if (rbg->useb)
     {
 #if 0 // PERLINE
-      Vdp2ReadRotationTable(1, &paraB, regs, Vdp2Ram);
+      Vdp2ReadRotationTable(1, &paraB, regs, Vdp2RamRender);
       paraB.dx = paraB.A * paraB.deltaX + paraB.B * paraB.deltaY;
       paraB.dy = paraB.D * paraB.deltaX + paraB.E * paraB.deltaY;
       paraB.Xp = paraB.A * (paraB.Px - paraB.Cx) + paraB.B * (paraB.Py - paraB.Cy)
@@ -4053,7 +4984,7 @@ void VIDVulkan::drawRotation_in(RBGDrawInfo * rbg) {
     if (info->LineColorBase != 0)
     {
       if ((fixVdp2Regs->LCTA.part.U & 0x8000) != 0) {
-        rbg->LineColorRamAdress = T1ReadWord(Vdp2Ram, info->LineColorBase + lineInc * (int)(j));
+        rbg->LineColorRamAdress = T1ReadWord(Vdp2RamRender, info->LineColorBase + lineInc * (int)(j));
         *line_texture->textdata = rbg->LineColorRamAdress | (linecl << 24);
         line_texture->textdata++;
       }
@@ -4383,7 +5314,7 @@ void VIDVulkan::genLineinfo(vdp2draw_struct *info)
     index = 0;
     if (VDPLINE_SX(info->islinescroll))
     {
-      info->lineinfo[lineindex].LineScrollValH = T1ReadWord(Vdp2Ram, info->linescrolltbl + (i / info->lineinc)*bound);
+      info->lineinfo[lineindex].LineScrollValH = T1ReadWord(Vdp2RamRender, info->linescrolltbl + (i / info->lineinc)*bound);
       if ((info->lineinfo[lineindex].LineScrollValH & 0x400)) info->lineinfo[lineindex].LineScrollValH |= 0xF800; else info->lineinfo[lineindex].LineScrollValH &= 0x07FF;
       index += 4;
     }
@@ -4393,7 +5324,7 @@ void VIDVulkan::genLineinfo(vdp2draw_struct *info)
 
     if (VDPLINE_SY(info->islinescroll))
     {
-      info->lineinfo[lineindex].LineScrollValV = T1ReadWord(Vdp2Ram, info->linescrolltbl + (i / info->lineinc)*bound + index);
+      info->lineinfo[lineindex].LineScrollValV = T1ReadWord(Vdp2RamRender, info->linescrolltbl + (i / info->lineinc)*bound + index);
       if ((info->lineinfo[lineindex].LineScrollValV & 0x400)) info->lineinfo[lineindex].LineScrollValV |= 0xF800; else info->lineinfo[lineindex].LineScrollValV &= 0x07FF;
       index += 4;
     }
@@ -4403,8 +5334,8 @@ void VIDVulkan::genLineinfo(vdp2draw_struct *info)
 
     if (VDPLINE_SZ(info->islinescroll))
     {
-      val1 = T1ReadWord(Vdp2Ram, info->linescrolltbl + (i / info->lineinc)*bound + index);
-      val2 = T1ReadWord(Vdp2Ram, info->linescrolltbl + (i / info->lineinc)*bound + index + 2);
+      val1 = T1ReadWord(Vdp2RamRender, info->linescrolltbl + (i / info->lineinc)*bound + index);
+      val2 = T1ReadWord(Vdp2RamRender, info->linescrolltbl + (i / info->lineinc)*bound + index + 2);
       info->lineinfo[lineindex].CoordinateIncH = (((int)((val1) & 0x07) << 8) | (int)((val2) >> 8));
       index += 4;
     }
@@ -4436,12 +5367,12 @@ void VIDVulkan::generatePerLineColorCalcuration(vdp2draw_struct * info, int id) 
     }
     linebuf = perline[id].dynamicBuf;
     for (line = 0; line < vdp2height; line++) {
-      if ((Vdp2Lines[line >> line_shift].BGON & bit) == 0x00) {
+      if ((Vdp2LinesRender[line >> line_shift].BGON & bit) == 0x00) {
         linebuf[line] = 0x00;
       }
       else {
         info->enable = 1;
-        if (Vdp2Lines[line >> line_shift].CCCTL & bit)
+        if (Vdp2LinesRender[line >> line_shift].CCCTL & bit)
         {
           if (fixVdp2Regs->CCCTL & 0x100) { // Add Color
             info->blendmode |= VDP2_CC_ADD;
@@ -4452,19 +5383,19 @@ void VIDVulkan::generatePerLineColorCalcuration(vdp2draw_struct * info, int id) 
 
           switch (id) {
           case NBG0:
-            linebuf[line] = (((~Vdp2Lines[line >> line_shift].CCRNA & 0x1F) << 3) + 0x7) << 24;
+            linebuf[line] = (((~Vdp2LinesRender[line >> line_shift].CCRNA & 0x1F) << 3) + 0x7) << 24;
             break;
           case NBG1:
-            linebuf[line] = (((~Vdp2Lines[line >> line_shift].CCRNA & 0x1F00) >> 5) + 0x7) << 24;
+            linebuf[line] = (((~Vdp2LinesRender[line >> line_shift].CCRNA & 0x1F00) >> 5) + 0x7) << 24;
             break;
           case NBG2:
-            linebuf[line] = (((~Vdp2Lines[line >> line_shift].CCRNB & 0x1F) << 3) + 0x7) << 24;
+            linebuf[line] = (((~Vdp2LinesRender[line >> line_shift].CCRNB & 0x1F) << 3) + 0x7) << 24;
             break;
           case NBG3:
-            linebuf[line] = (((~Vdp2Lines[line >> line_shift].CCRNB & 0x1F00) >> 5) + 0x7) << 24;
+            linebuf[line] = (((~Vdp2LinesRender[line >> line_shift].CCRNB & 0x1F00) >> 5) + 0x7) << 24;
             break;
           case RBG0:
-            linebuf[line] = (((~Vdp2Lines[line >> line_shift].CCRR & 0x1F) << 3) + 0x7) << 24;
+            linebuf[line] = (((~Vdp2LinesRender[line >> line_shift].CCRR & 0x1F) << 3) + 0x7) << 24;
             break;
           }
 
@@ -4473,8 +5404,8 @@ void VIDVulkan::generatePerLineColorCalcuration(vdp2draw_struct * info, int id) 
           linebuf[line] = 0xFF000000;
         }
 
-        if ((Vdp2Lines[line >> line_shift].CLOFEN  & bit) != 0) {
-          readVdp2ColorOffset(&Vdp2Lines[line >> line_shift], info, bit);
+        if ((Vdp2LinesRender[line >> line_shift].CLOFEN  & bit) != 0) {
+          readVdp2ColorOffset(&Vdp2LinesRender[line >> line_shift], info, bit);
           linebuf[line] |= ((int)(128.0f + (info->cor / 2.0)) & 0xFF) << 0;
           linebuf[line] |= ((int)(128.0f + (info->cog / 2.0)) & 0xFF) << 8;
           linebuf[line] |= ((int)(128.0f + (info->cob / 2.0)) & 0xFF) << 16;
@@ -4628,6 +5559,7 @@ void VIDVulkan::drawBitmap(vdp2draw_struct *info, CharTexture *texture)
 
 void VIDVulkan::drawBitmapLineScroll(vdp2draw_struct *info, CharTexture *texture)
 {
+  VkSplitScope vk_split_scope_(2);
   int i, j;
   int height = vdp2height;
 
@@ -4742,7 +5674,7 @@ void VIDVulkan::drawBitmapLineScroll(vdp2draw_struct *info, CharTexture *texture
         for (j = 0; j < vdp2width; j++)
         {
           //if (info->isverticalscroll){
-          //	sv += T1ReadLong(Vdp2Ram, info->verticalscrolltbl+(j>>3) ) >> 16;
+          //	sv += T1ReadLong(Vdp2RamRender, info->verticalscrolltbl+(j>>3) ) >> 16;
           //}
           *texture->textdata++ = getPixel32bppbmp(info, baseaddr);
           baseaddr += 4;
@@ -4756,6 +5688,7 @@ void VIDVulkan::drawBitmapLineScroll(vdp2draw_struct *info, CharTexture *texture
 
 void VIDVulkan::drawBitmapCoordinateInc(vdp2draw_struct *info, CharTexture *texture)
 {
+  VkSplitScope vk_split_scope_(3);
   u32 color;
   int i, j;
 
@@ -4812,7 +5745,7 @@ void VIDVulkan::drawBitmapCoordinateInc(vdp2draw_struct *info, CharTexture *text
           *texture->textdata++ = 0x0000;
         }
         else {
-          u8 dot = T1ReadByte(Vdp2Ram, baseaddr + addr);
+          u8 dot = T1ReadByte(Vdp2RamRender, baseaddr + addr);
           u32 alpha = info->alpha;
           if (!(h & 0x01)) dot >>= 4;
           if (!(dot & 0xF) && info->transparencyenable) *texture->textdata++ = 0x00000000;
@@ -4843,7 +5776,7 @@ void VIDVulkan::drawBitmapCoordinateInc(vdp2draw_struct *info, CharTexture *text
         int h = ((j*inch) >> 8);
         u32 alpha = info->alpha;
         u32 addr = ((sh + h)&(info->cellw - 1)) + sv * info->cellw;
-        u8 dot = T1ReadByte(Vdp2Ram, baseaddr + addr);
+        u8 dot = T1ReadByte(Vdp2RamRender, baseaddr + addr);
         if (!dot && info->transparencyenable) {
           *texture->textdata++ = 0; continue;
         }
@@ -4898,6 +5831,74 @@ void VIDVulkan::drawBitmapCoordinateInc(vdp2draw_struct *info, CharTexture *text
   }
 }
 
+/* The pixel's position inside the character pattern: the cell selection and the
+   flips, exactly as the generic per-pixel map rasteriser applies them.  Both
+   per-pixel loops use it, and the probe that compares the run rungs against the
+   per-pixel path needs the same rule in one place. */
+static inline void VkPlPixelXY(const vdp2draw_struct *info, int charx, int chary, int *px, int *py)
+{
+  int x = charx;
+  int y = chary;
+
+  if (info->patternwh == 1)
+  {
+    x &= 8 - 1;
+    y &= 8 - 1;
+
+    // vertical flip
+    if (info->flipfunction & 0x2)
+      y = 8 - 1 - y;
+
+    // horizontal flip
+    if (info->flipfunction & 0x1)
+      x = 8 - 1 - x;
+  }
+  else
+  {
+    if (info->flipfunction)
+    {
+      y &= 16 - 1;
+      if (info->flipfunction & 0x2)
+      {
+        if (!(y & 8))
+          y = 8 - 1 - y + 16;
+        else
+          y = 16 - 1 - y;
+      }
+      else if (y & 8)
+        y += 8;
+
+      if (info->flipfunction & 0x1)
+      {
+        if (!(x & 8))
+          y += 8;
+
+        x &= 8 - 1;
+        x = 8 - 1 - x;
+      }
+      else if (x & 8)
+      {
+        y += 8;
+        x &= 8 - 1;
+      }
+      else
+        x &= 8 - 1;
+    }
+    else
+    {
+      y &= 16 - 1;
+      if (y & 8)
+        y += 8;
+      if (x & 8)
+        y += 8;
+      x &= 8 - 1;
+    }
+  }
+
+  *px = x;
+  *py = y;
+}
+
 void VIDVulkan::drawMapPerLineNbg23(vdp2draw_struct *info, CharTexture *texture, int id, int xoffset) {
 
   int sx; //, sy;
@@ -4940,7 +5941,7 @@ void VIDVulkan::drawMapPerLineNbg23(vdp2draw_struct *info, CharTexture *texture,
   for (v = 0; v < vdp2height; v += 1) {
 
     int targetv = 0;
-    Vdp2 * regs = Vdp2RestoreRegs(v >> res_shift, Vdp2Lines);
+    Vdp2 * regs = Vdp2RestoreRegs(v >> res_shift, Vdp2LinesRender);
 
     if (id == 2) {
       sx = (regs->SCXN2 & 0x7FF) + xoffset;
@@ -5005,63 +6006,8 @@ void VIDVulkan::drawMapPerLineNbg23(vdp2draw_struct *info, CharTexture *texture,
         prepagey = pagey;
       }
 
-      int x = charx;
-      int y = chary;
-
-      if (info->patternwh == 1)
-      {
-        x &= 8 - 1;
-        y &= 8 - 1;
-
-        // vertical flip
-        if (info->flipfunction & 0x2)
-          y = 8 - 1 - y;
-
-        // horizontal flip	
-        if (info->flipfunction & 0x1)
-          x = 8 - 1 - x;
-      }
-      else
-      {
-        if (info->flipfunction)
-        {
-          y &= 16 - 1;
-          if (info->flipfunction & 0x2)
-          {
-            if (!(y & 8))
-              y = 8 - 1 - y + 16;
-            else
-              y = 16 - 1 - y;
-          }
-          else if (y & 8)
-            y += 8;
-
-          if (info->flipfunction & 0x1)
-          {
-            if (!(x & 8))
-              y += 8;
-
-            x &= 8 - 1;
-            x = 8 - 1 - x;
-          }
-          else if (x & 8)
-          {
-            y += 8;
-            x &= 8 - 1;
-          }
-          else
-            x &= 8 - 1;
-        }
-        else
-        {
-          y &= 16 - 1;
-          if (y & 8)
-            y += 8;
-          if (x & 8)
-            y += 8;
-          x &= 8 - 1;
-        }
-      }
+      int x, y;
+      VkPlPixelXY(info, charx, chary, &x, &y);
       *texture->textdata++ = Vdp2RotationFetchPixel(info, x, y, info->cellw);
     }
     texture->textdata += texture->w;
@@ -5071,6 +6017,7 @@ void VIDVulkan::drawMapPerLineNbg23(vdp2draw_struct *info, CharTexture *texture,
 
 
 void VIDVulkan::drawMap(vdp2draw_struct *info, CharTexture *texture) {
+  VkSplitScope vk_split_scope_(0);
   int lineindex = 0;
 
   int sx; //, sy;
@@ -5129,7 +6076,7 @@ void VIDVulkan::drawMap(vdp2draw_struct *info, CharTexture *texture) {
     for (h = -info->patternpixelwh; h < info->draww + info->patternpixelwh; h += info->patternpixelwh) {
 
       if (info->isverticalscroll) {
-        targetv = info->y + v + (T1ReadLong(Vdp2Ram, info->verticalscrolltbl + cell_count) >> 16);
+        targetv = info->y + v + (T1ReadLong(Vdp2RamRender, info->verticalscrolltbl + cell_count) >> 16);
         cell_count += info->verticalscrollinc;
         // determine which chara shoud be used.
         //mapy   = (v+sy) / (512 * info->planeh);
@@ -5176,7 +6123,277 @@ void VIDVulkan::drawMap(vdp2draw_struct *info, CharTexture *texture) {
 
 }
 
+/* Fast path for the per-line tile raster: a 4/8bpp pattern of 8-pixel cells with
+   an aligned character address is read one 32/64-bit word per cell row and
+   unpacked by shifting, instead of one byte and one Vdp2RotationFetchPixel call
+   per pixel.  The stored value is the same (cram index in the low bits, alpha in
+   the top byte), so the image is identical; the GLES renderer uses the same
+   trick in its PlWordRun. */
+static inline u32 VkPlRead32(u32 a)
+{
+  u32 w;
+  memcpy(&w, Vdp2RamRender + (a & 0x7FFFF), 4);
+#ifndef WORDS_BIGENDIAN
+  w = __builtin_bswap32(w);
+#endif
+  return w;
+}
+
+static inline u64 VkPlRead64(u32 a)
+{
+  u64 q;
+  memcpy(&q, Vdp2RamRender + (a & 0x7FFFF), 8);
+#ifndef WORDS_BIGENDIAN
+  q = __builtin_bswap64(q);
+#endif
+  return q;
+}
+
+/* Only these patterns take the word path: special priority mode 2 needs a
+   per-pixel cram index (setSpecialPriority), other bpp need more than one byte
+   per pixel, and an unaligned charaddr cannot be read as one word. */
+static inline bool VkPlWordCase(const vdp2draw_struct *i)
+{
+  return i->specialprimode != 2 && (i->colornumber == 0 || i->colornumber == 1) &&
+         i->cellw == 8 && ((i->charaddr & 0x7) == 0);
+}
+
+static inline u32 VkPlColor(u32 dot, u32 co, u32 pl, u32 a24, int te, int scm, int scf, u32 scode)
+{
+  if (!dot && te) return 0x00000000u;
+  {
+    const u32 ci = co + (pl | dot);
+    u32 a = a24;
+    switch (scm) {   /* same as Vdp2RotationFetchPixel */
+    case 1: if (scf == 0) a = 0xFFu << 24; break;
+    case 2:
+      if (scf == 0) a = 0xFFu << 24;
+      else if ((scode & (1u << ((dot & 0xF) >> 1))) == 0) a = 0xFFu << 24;
+      break;
+    case 3: if ((Vdp2ColorRamGetColorRaw(ci) & 0x8000) == 0) a = 0xFFu << 24; break;
+    }
+    return ci | a;
+  }
+}
+
+/* One run = pixels charx0 .. charx0+run_len-1 of ONE pattern (state already set
+   up by getPalAndCharAddr for this cell), written to out.  Returns the new out. */
+static inline u32 *VkPlWordRun(const vdp2draw_struct *info, int charx0, int chary, int run_len, u32 *out)
+{
+  const int cn = info->colornumber, ff = info->flipfunction, pwh = info->patternwh;
+  const u32 ca = info->charaddr, co = (u32)info->coloroffset;
+  const u32 pl = info->paladdr << 4, a24 = ((u32)info->alpha) << 24;
+  const int te = info->transparencyenable;
+  const int scm = info->specialcolormode, scf = info->specialcolorfunction;
+  const u32 scode = (u32)info->specialcode;
+  int ybasis;   /* row in the cell block, without the horizontal cell selection */
+  if (pwh == 1) {
+    ybasis = chary & 7;
+    if (ff & 0x2) ybasis = 7 - ybasis;
+  } else {
+    ybasis = chary & 15;
+    if (ff & 0x2) ybasis = (ybasis & 8) ? (15 - ybasis) : (7 - ybasis + 16);
+    else if (ybasis & 8) ybasis += 8;
+  }
+  int k = 0;
+  while (k < run_len) {
+    const int cx = charx0 + k;          /* pixel in the pattern */
+    const int xs = cx & 7;              /* start in the cell */
+    int n = 8 - xs;
+    if (n > run_len - k) n = run_len - k;
+    int yy = ybasis;
+    if (pwh != 1) {                     /* 2x2 pattern: right/left cell */
+      if (ff & 0x1) { if (!(cx & 8)) yy += 8; }
+      else if (cx & 8) yy += 8;
+    }
+    if (cn == 0) {
+      u32 w = VkPlRead32(ca + (u32)yy * 4);
+      if (ff & 0x1) {                   /* nibble reversal: pixel x <-> 7-x */
+        w = __builtin_bswap32(w);
+        w = ((w & 0x0F0F0F0Fu) << 4) | ((w >> 4) & 0x0F0F0F0Fu);
+      }
+      w <<= 4 * xs;
+      if (te && (w >> (32 - 4 * n)) == 0) {
+        for (int i = 0; i < n; i++) out[i] = 0x00000000u;
+        out += n;
+      } else {
+        if (scm == 0) {
+          for (int i = 0; i < n; i++) { const u32 d = w >> 28; *out++ = (d || !te) ? ((co + (pl | d)) | a24) : 0x00000000u; w <<= 4; }
+        } else {
+          for (int i = 0; i < n; i++) { *out++ = VkPlColor(w >> 28, co, pl, a24, te, scm, scf, scode); w <<= 4; }
+        }
+      }
+    } else {
+      u64 q = VkPlRead64(ca + (u32)yy * 8);
+      if (ff & 0x1) q = __builtin_bswap64(q);   /* byte reversal: pixel x <-> 7-x */
+      q <<= 8 * xs;
+      if (te && (q >> (64 - 8 * n)) == 0) {
+        for (int i = 0; i < n; i++) out[i] = 0x00000000u;
+        out += n;
+      } else {
+        if (scm == 0) {
+          for (int i = 0; i < n; i++) { const u32 d = (u32)(q >> 56); *out++ = (d || !te) ? ((co + (pl | d)) | a24) : 0x00000000u; q <<= 8; }
+        } else {
+          for (int i = 0; i < n; i++) { *out++ = VkPlColor((u32)(q >> 56), co, pl, a24, te, scm, scf, scode); q <<= 8; }
+        }
+      }
+    }
+    k += n;
+  }
+  return out;
+}
+
+/* The rung the GLES renderer has between the word run and the per-pixel fetch
+   (vidogl.c, PL_LINE_NEW): with no horizontal zoom, one cell row at a time is
+   still read for the whole run, but the pattern state is hoisted out of the
+   loop instead of going through Vdp2RotationFetchPixel per pixel.  It covers
+   the cases the word run cannot -- a 2x2-cell character (cellw 16) is the one
+   that actually happens -- and it is what this port was missing. */
+static inline u32 *VkPlMidRun(const vdp2draw_struct *info, int charx0, int chary,
+                              int run_len, u32 *out) {
+  const int cn = info->colornumber, ff = info->flipfunction, pwh = info->patternwh;
+  const u32 cw = info->cellw, ca = info->charaddr, co = (u32)info->coloroffset;
+  const u32 pl = info->paladdr << 4, a24 = ((u32)info->alpha) << 24;
+  const int te = info->transparencyenable;
+  const int scm = info->specialcolormode, scf = info->specialcolorfunction;
+  const u32 scode = (u32)info->specialcode;
+  for (int k = 0; k < run_len; k++) {
+    const int charx = charx0 + k;
+    int x = charx;
+    int y = chary;
+    if (pwh == 1) {
+      x &= 7;
+      y &= 7;
+      if (ff & 0x2) y = 7 - y;
+      if (ff & 0x1) x = 7 - x;
+    } else {
+      if (ff) {
+        y &= 15;
+        if (ff & 0x2) {
+          if (!(y & 8)) y = 7 - y + 16;
+          else y = 15 - y;
+        } else if (y & 8) {
+          y += 8;
+        }
+        if (ff & 0x1) {
+          if (!(x & 8)) y += 8;
+          x &= 7;
+          x = 7 - x;
+        } else if (x & 8) {
+          y += 8;
+          x &= 7;
+        } else {
+          x &= 7;
+        }
+      } else {
+        y &= 15;
+        if (y & 8) y += 8;
+        if (x & 8) y += 8;
+        x &= 7;
+      }
+    }
+    u32 dotm;
+    if (cn == 0) {
+      u32 dot = T1ReadByte(Vdp2RamRender, ((ca + (((y * cw) + x) >> 1)) & 0x7FFFF));
+      if (!(x & 0x1)) dot >>= 4;
+      dotm = dot & 0xF;
+    } else {
+      dotm = T1ReadByte(Vdp2RamRender, ((ca + (y * cw) + x) & 0x7FFFF)) & 0xFF;
+    }
+    if (!dotm && te) {
+      *out++ = 0x00000000u;
+    } else {
+      const u32 ci = co + (pl | dotm);
+      u32 a = a24;
+      switch (scm) {   /* same as Vdp2RotationFetchPixel */
+      case 1: if (scf == 0) a = 0xFFu << 24; break;
+      case 2:
+        if (scf == 0) a = 0xFFu << 24;
+        else if ((scode & (1u << ((dotm & 0xF) >> 1))) == 0) a = 0xFFu << 24;
+        break;
+      case 3: if ((Vdp2ColorRamGetColorRaw(ci) & 0x8000) == 0) a = 0xFFu << 24; break;
+      }
+      *out++ = ci | a;
+    }
+  }
+  return out;
+}
+
+/* TEMPORARY probe (YAB_VK_MID_CMP=1): two runs' outputs, pixel by pixel. */
+static void vk_pl_cmp_pairs(const u32 *a, const u32 *b, int n, const char *tag,
+                            int ff, int x0, int y0)
+{
+  g_cmp_pairs++;
+  for (int k = 0; k < n; k++) {
+    if (a[k] == b[k]) continue;
+    g_cmp_bad++;
+    if (g_cmp_logged < 12) {
+      g_cmp_logged++;
+      LOG_INFO("vkcmp: MISMATCH %s flip=%d x0=%d y0=%d k=%d/%d a=%08x b=%08x",
+               tag, ff, x0, y0, k, n, a[k], b[k]);
+    }
+    return;
+  }
+}
+
+/* TEMPORARY probe (YAB_VK_MID_CMP=1): the middle rung against the word run on
+   8-wide cells, and against the per-pixel path on 2x2-cell characters, over
+   every flip, every start column and every run length, on the layer state the
+   game is using at that moment.  Real content here never takes the 2x2 branch,
+   so that half sweeps the same character data with the 2x2 cell rule. */
+static void vk_pl_cmp_sweep(const vdp2draw_struct *base)
+{
+  vdp2draw_struct alt = *base;
+  u32 a[16], b[16];
+  static int fault = -1;
+  if (fault < 0) {
+    const char *e = getenv("YAB_VK_MID_FAULT");
+    fault = (e != NULL && e[0] == '1');
+  }
+  int inject = fault ? 2 : 0;   /* one deliberately wrong pixel per half: the probe must see it */
+
+  g_cmp_sweeps++;
+  alt.charaddr &= ~7u;                                  /* the word run needs 8-aligned data */
+  alt.specialprimode = 0;
+
+  for (int cn = 0; cn < 2; cn++) {
+    alt.colornumber = cn;                     /* 4bpp and 8bpp take different reads */
+
+    alt.patternwh = 1;
+    alt.cellw = 8;
+    for (int ff = 0; ff < 4; ff++) {
+      alt.flipfunction = ff;
+      for (int x0 = 0; x0 < 8; x0++)
+        for (int n = 1; n <= 8 - x0; n++) {
+          VkPlWordRun(&alt, x0, 0, n, a);
+          VkPlMidRun(&alt, x0, 0, n, b);
+          if (inject) { b[0] ^= 1u; inject--; }
+          vk_pl_cmp_pairs(a, b, n, "8x8", ff, x0, 0);
+        }
+    }
+
+    alt.patternwh = 2;
+    alt.cellw = 16;
+    for (int ff = 0; ff < 4; ff++) {
+      alt.flipfunction = ff;
+      for (int y0 = 0; y0 < 16; y0++)
+        for (int x0 = 0; x0 < 16; x0++)
+          for (int n = 1; n <= 16 - x0; n++) {
+            VkPlMidRun(&alt, x0, y0, n, a);
+            for (int k = 0; k < n; k++) {
+              int px, py;
+              VkPlPixelXY(&alt, x0 + k, y0, &px, &py);
+              b[k] = Vdp2RotationFetchPixel(&alt, px, py, alt.cellw);
+            }
+            if (inject) { b[0] ^= 1u; inject--; }
+            vk_pl_cmp_pairs(a, b, n, "16x16", ff, x0, y0);
+          }
+    }
+  }
+}
+
 void VIDVulkan::drawMapPerLine(vdp2draw_struct *info, CharTexture *texture) {
+  VkSplitScope vk_split_scope_(1);
 
   int lineindex = 0;
 
@@ -5233,7 +6450,9 @@ void VIDVulkan::drawMapPerLine(vdp2draw_struct *info, CharTexture *texture) {
   }
 
 
-  for (v = 0; v < vdp2height; v += 1) {  // ToDo: info->coordincy
+  const int ih_ = InterlaceHalfActive() && vdp2height >= 448;
+  for (v = 0; v < vdp2height; v += (ih_ ? 2 : 1)) {  // ToDo: info->coordincy
+    if (ih_) lineindex = v / (linemask + 1);   /* line group as with the full step size */
 
     int targetv = 0;
 
@@ -5256,7 +6475,7 @@ void VIDVulkan::drawMapPerLine(vdp2draw_struct *info, CharTexture *texture) {
       // info->verticalscrolltbl should be incremented by info->verticalscrollinc
       // each time there's a cell change and reseted at the end of the line...
       // or something like that :)
-      targetv += T1ReadLong(Vdp2Ram, info->verticalscrolltbl) >> 16;
+      targetv += T1ReadLong(Vdp2RamRender, info->verticalscrolltbl) >> 16;
     }
 
     if (VDPLINE_SZ(info->islinescroll)) {
@@ -5291,101 +6510,122 @@ void VIDVulkan::drawMapPerLine(vdp2draw_struct *info, CharTexture *texture) {
 
     int inch = 1.0 / info->coordincx*256.0;
 
-    for (int j = 0; j < info->draww; j += 1) {
+    int pl_word = (inch == 256 && VkPlWordCase(info));
+    /* GLES's middle rung (see VkPlMidRun): no horizontal zoom, the word run did
+       not apply, no special priority mode 2, palette format. */
+    int pl_mid = (inch == 256 && !pl_word && info->specialprimode != 2 &&
+                  (info->colornumber == 0 || info->colornumber == 1));
+    /* TEMPORARY probe (YAB_VK_MID_FORCE=1): send the lines the word run would
+       take through the middle rung, so the port can be run against content that
+       never reaches it otherwise.  Both paths compute the same texels. */
+    { static int force = -1;
+      if (force < 0) { const char *e = getenv("YAB_VK_MID_FORCE"); force = (e != NULL && e[0] == '1'); }
+      if (force && pl_word) { pl_word = 0; pl_mid = 1; } }
+    if (gp_probe_on()) {
+      if (pl_word) g_pl_word_lines++;
+      else if (pl_mid) g_pl_mid_lines++;
+      else g_pl_pixel_lines++;
+      pl_note_mode(info);
+    }
+    if (pl_word || pl_mid) {
+      /* No horizontal zoom: the cell of a pixel stays the same until the next
+         cell boundary (8 pixels), so one word read fills the whole run. */
+      int j = 0;
+      int hx = sx;
+      while (j < info->draww) {
+        mapx = hx >> planew_shift;
+        dot_on_planex = hx - (mapx << planew_shift);
+        mapx = mapx & 0x01;
 
-      int h = ((j*inch) >> 8);
-
-      //mapx = (h + sx) / (512 * info->planew);
-      mapx = (h + sx) >> planew_shift;
-      //int dot_on_planex = (h + sx) - mapx*(512 * info->planew);
-      dot_on_planex = (h + sx) - (mapx << planew_shift);
-      mapx = mapx & 0x01;
-
-      mapid = info->mapwh * mapy + mapx;
-      if (mapid != premapid) {
-        info->PlaneAddr(info, mapid, fixVdp2Regs);
-        premapid = mapid;
-      }
-
-      //planex = dot_on_planex / 512;
-      planex = dot_on_planex >> plane_shift;
-      //int dot_on_pagex = dot_on_planex - planex * 512;
-      dot_on_pagex = dot_on_planex & plane_mask;
-      planex = planex & (info->planew - 1);
-      //pagex = dot_on_pagex / (512 / info->pagewh);
-      pagex = dot_on_pagex >> page_shift;
-      //charx = dot_on_pagex - pagex*(512 / info->pagewh);
-      charx = dot_on_pagex & page_mask;
-      if (pagex < 0) pagex = info->pagewh - 1 + pagex;
-
-      if (planex != preplanex || pagex != prepagex || planey != preplaney || pagey != prepagey) {
-        getPalAndCharAddr(info, planex, pagex, planey, pagey);
-        preplanex = planex;
-        preplaney = planey;
-        prepagex = pagex;
-        prepagey = pagey;
-      }
-
-      int x = charx;
-      int y = chary;
-
-      if (info->patternwh == 1)
-      {
-        x &= 8 - 1;
-        y &= 8 - 1;
-
-        // vertical flip
-        if (info->flipfunction & 0x2)
-          y = 8 - 1 - y;
-
-        // horizontal flip	
-        if (info->flipfunction & 0x1)
-          x = 8 - 1 - x;
-      }
-      else
-      {
-        if (info->flipfunction)
-        {
-          y &= 16 - 1;
-          if (info->flipfunction & 0x2)
-          {
-            if (!(y & 8))
-              y = 8 - 1 - y + 16;
-            else
-              y = 16 - 1 - y;
-          }
-          else if (y & 8)
-            y += 8;
-
-          if (info->flipfunction & 0x1)
-          {
-            if (!(x & 8))
-              y += 8;
-
-            x &= 8 - 1;
-            x = 8 - 1 - x;
-          }
-          else if (x & 8)
-          {
-            y += 8;
-            x &= 8 - 1;
-          }
-          else
-            x &= 8 - 1;
+        mapid = info->mapwh * mapy + mapx;
+        if (mapid != premapid) {
+          info->PlaneAddr(info, mapid, fixVdp2Regs);
+          premapid = mapid;
         }
-        else
-        {
-          y &= 16 - 1;
-          if (y & 8)
-            y += 8;
-          if (x & 8)
-            y += 8;
-          x &= 8 - 1;
+
+        planex = dot_on_planex >> plane_shift;
+        dot_on_pagex = dot_on_planex & plane_mask;
+        planex = planex & (info->planew - 1);
+        pagex = dot_on_pagex >> page_shift;
+        const int charx0 = dot_on_pagex & page_mask;
+        if (pagex < 0) pagex = info->pagewh - 1 + pagex;
+
+        if (planex != preplanex || pagex != prepagex || planey != preplaney || pagey != prepagey) {
+          getPalAndCharAddr(info, planex, pagex, planey, pagey);
+          preplanex = planex;
+          preplaney = planey;
+          prepagex = pagex;
+          prepagey = pagey;
         }
+
+        int run_len = page_mask - charx0 + 1;
+        if (run_len > info->draww - j) run_len = info->draww - j;
+        if (pl_word) {
+          texture->textdata = VkPlWordRun(info, charx0, chary, run_len, texture->textdata);
+        } else {
+          texture->textdata = VkPlMidRun(info, charx0, chary, run_len, texture->textdata);
+        }
+        if (pl_cmp_on() && run_len <= 16) {
+          /* TEMPORARY probe (YAB_VK_MID_CMP=1): the other rung over the same
+             input.  A natural middle-rung line (2x2 cells) has no word run to
+             compare against; the sweep covers that case. */
+          if (g_cmp_sweep_go) { g_cmp_sweep_go = 0; vk_pl_cmp_sweep(info); }
+          u32 alt[16];
+          const u32 *made = texture->textdata - run_len;
+          int alt_ok = 0;
+          if (pl_word) { VkPlMidRun(info, charx0, chary, run_len, alt); alt_ok = 1; }
+          else if (VkPlWordCase(info)) { VkPlWordRun(info, charx0, chary, run_len, alt); alt_ok = 1; }
+          if (alt_ok)
+            vk_pl_cmp_pairs(made, alt, run_len, pl_word ? "run/word" : "run/mid",
+                            info->flipfunction, charx0, chary);
+        }
+        j += run_len;
+        hx += run_len;
       }
+    }
+    else {
+      /* pixel-wise: horizontal zoom, 16-wide patterns, other colour depths */
+      for (int j = 0; j < info->draww; j += 1) {
 
-      *texture->textdata++ = Vdp2RotationFetchPixel(info, x, y, info->cellw);
+        int h = ((j*inch) >> 8);
 
+        //mapx = (h + sx) / (512 * info->planew);
+        mapx = (h + sx) >> planew_shift;
+        //int dot_on_planex = (h + sx) - mapx*(512 * info->planew);
+        dot_on_planex = (h + sx) - (mapx << planew_shift);
+        mapx = mapx & 0x01;
+
+        mapid = info->mapwh * mapy + mapx;
+        if (mapid != premapid) {
+          info->PlaneAddr(info, mapid, fixVdp2Regs);
+          premapid = mapid;
+        }
+
+        //planex = dot_on_planex / 512;
+        planex = dot_on_planex >> plane_shift;
+        //int dot_on_pagex = dot_on_planex - planex * 512;
+        dot_on_pagex = dot_on_planex & plane_mask;
+        planex = planex & (info->planew - 1);
+        //pagex = dot_on_pagex / (512 / info->pagewh);
+        pagex = dot_on_pagex >> page_shift;
+        //charx = dot_on_pagex - pagex*(512 / info->pagewh);
+        charx = dot_on_pagex & page_mask;
+        if (pagex < 0) pagex = info->pagewh - 1 + pagex;
+
+        if (planex != preplanex || pagex != prepagex || planey != preplaney || pagey != prepagey) {
+          getPalAndCharAddr(info, planex, pagex, planey, pagey);
+          preplanex = planex;
+          preplaney = planey;
+          prepagex = pagex;
+          prepagey = pagey;
+        }
+
+        int x, y;
+        VkPlPixelXY(info, charx, chary, &x, &y);
+        *texture->textdata++ = Vdp2RotationFetchPixel(info, x, y, info->cellw);
+        if (gp_probe_on()) g_pl_pixel_px++;
+
+      }
     }
     if ((v & linemask) == linemask) lineindex++;
     texture->textdata += texture->w;
@@ -5454,7 +6694,7 @@ void VIDVulkan::getPatternAddr(vdp2draw_struct *info)
   {
   case 1:
   {
-    u16 tmp = T1ReadWord(Vdp2Ram, info->addr);
+    u16 tmp = T1ReadWord(Vdp2RamRender, info->addr);
 
     info->addr += 2;
     info->specialfunction = (info->supplementdata >> 9) & 0x1;
@@ -5503,8 +6743,8 @@ void VIDVulkan::getPatternAddr(vdp2draw_struct *info)
     break;
   }
   case 2: {
-    u16 tmp1 = T1ReadWord(Vdp2Ram, (info->addr & 0x7FFFF));
-    u16 tmp2 = T1ReadWord(Vdp2Ram, (info->addr & 0x7FFFF) + 2);
+    u16 tmp1 = T1ReadWord(Vdp2RamRender, (info->addr & 0x7FFFF));
+    u16 tmp2 = T1ReadWord(Vdp2RamRender, (info->addr & 0x7FFFF) + 2);
     info->addr += 4;
     info->charaddr = tmp2 & 0x7FFF;
     info->flipfunction = (tmp1 & 0xC000) >> 14;
@@ -5542,7 +6782,7 @@ void VIDVulkan::getPalAndCharAddr(vdp2draw_struct *info, int planex, int x, int 
   {
   case 1:
   {
-    u16 tmp = T1ReadWord(Vdp2Ram, addr);
+    u16 tmp = T1ReadWord(Vdp2RamRender, addr);
 
     info->specialfunction = (info->supplementdata >> 9) & 0x1;
     info->specialcolorfunction = (info->supplementdata >> 8) & 0x1;
@@ -5590,8 +6830,8 @@ void VIDVulkan::getPalAndCharAddr(vdp2draw_struct *info, int planex, int x, int 
     break;
   }
   case 2: {
-    u16 tmp1 = T1ReadWord(Vdp2Ram, addr);
-    u16 tmp2 = T1ReadWord(Vdp2Ram, addr + 2);
+    u16 tmp1 = T1ReadWord(Vdp2RamRender, addr);
+    u16 tmp2 = T1ReadWord(Vdp2RamRender, addr + 2);
     info->charaddr = tmp2 & 0x7FFF;
     info->flipfunction = (tmp1 & 0xC000) >> 14;
     switch (info->colornumber) {
@@ -5612,13 +6852,27 @@ void VIDVulkan::getPalAndCharAddr(vdp2draw_struct *info, int planex, int x, int 
     info->charaddr &= 0x3FFF;
 
   info->charaddr *= 0x20; // thanks Runik
+  if (s_vk_rs_mask_on) {   /* pages of the pattern name and of the cell data */
+    const u32 bits = (info->colornumber == 0) ? 4u : (info->colornumber == 1) ? 8u : (info->colornumber == 4) ? 32u : 16u;
+    const u32 cb = (u32)(info->patternwh * 8) * (u32)(info->patternwh * 8) * bits / 8u;
+    VK_RS_MARK(addr); VK_RS_MARK(addr + info->patterndatasize * 2 - 1);
+    VK_RS_MARK(info->charaddr); VK_RS_MARK(info->charaddr + cb - 1);
+  }
 }
 
 void VIDVulkan::drawPattern(vdp2draw_struct *info, CharTexture *texture, int x, int y, int cx, int cy)
 {
-  u64 cacheaddr = ((u32)(info->alpha >> 3) << 27) |
+  /* Tile cache key: a copy of the GLES formula (vidogl.c, Vdp2DrawPatternPos).  It has to
+     stay identical to that one -- this path used to carry a hand-rolled subset that
+     lacked the bit depth, linescreen, the special colour mode and the priority, and that
+     pushed coloroffset>>8 into bits 32-34, which are part of the alpha field. */
+  u64 cacheaddr = (((u64)(info->priority&0xF))<<35) | ((u32)(info->alpha >> 3) << 27) |
     (info->paladdr << 20) | info->charaddr | info->transparencyenable |
-    ((info->patternpixelwh >> 4) << 1) | (((u64)(info->coloroffset >> 8) & 0x07) << 32);
+    ((info->patternpixelwh >> 4) << 1) |
+    ((u64)(info->colornumber & 0x07) << 40) |
+    ((u64)(info->linescreen & 0x03) << 43) |
+    ((u64)(info->specialcolormode & 0x03) << 45) |
+    ((u64)(info->coloroffset & 0x7FF) << 47);
 
   TextureCache c;
   vdp2draw_struct tile = {};
@@ -5698,6 +6952,24 @@ void VIDVulkan::drawPattern(vdp2draw_struct *info, CharTexture *texture, int x, 
 
   //genQuadVertex(&tile, texture, &c, cx, cy, info->coordincx, info->coordincy,0);
 
+
+  /* Source range of this tile in VDP2 VRAM, and the character-bank mask it is
+     decoded with: both are inputs of the decode that write no VRAM, so the page
+     stamps alone cannot see them (same as the GLES path, vidogl.c). */
+  {
+    const u32 twh = info->patternpixelwh;
+    u32 tsrclen;
+    switch (info->colornumber) {
+    case 0:  tsrclen = (twh * twh) >> 1; break;
+    case 1:  tsrclen = twh * twh;        break;
+    case 2:
+    case 3:  tsrclen = twh * twh * 2;    break;
+    default: tsrclen = twh * twh * 4;    break;
+    }
+    tm->setCharBankMask((u32)(info->char_bank[0] | (info->char_bank[1] << 1) |
+                              (info->char_bank[2] << 2) | (info->char_bank[3] << 3)));
+    tm->setSource(info->charaddr, tsrclen, 0, 0, YGL_TEXSRC_VDP2);
+  }
 
   if (tm->isCached(cacheaddr, &c)) {
     genPolygon((VdpPipeline**)info->pipeline, &tile, NULL, NULL, &c, 0);
@@ -5820,7 +7092,7 @@ void VIDVulkan::drawCell(vdp2draw_struct *info, CharTexture *texture)
 u32 VIDVulkan::getPixel4bpp(vdp2draw_struct *info, u32 addr, CharTexture *texture) {
 
   u32 cramindex;
-  u16 dotw = T1ReadWord(Vdp2Ram, addr & 0x7FFFF);
+  u16 dotw = T1ReadWord(Vdp2RamRender, addr & 0x7FFFF);
   u8 dot;
   u32 alpha = 0xFF;
 
@@ -5877,7 +7149,7 @@ u32 VIDVulkan::getPixel4bpp(vdp2draw_struct *info, u32 addr, CharTexture *textur
 u32 VIDVulkan::getPixel8bpp(vdp2draw_struct *info, u32 addr, CharTexture *texture) {
 
   u32 cramindex;
-  u16 dotw = T1ReadWord(Vdp2Ram, addr & 0x7FFFF);
+  u16 dotw = T1ReadWord(Vdp2RamRender, addr & 0x7FFFF);
   u8 dot;
   u32 alpha = info->alpha;
 
@@ -5906,7 +7178,7 @@ u32 VIDVulkan::getPixel8bpp(vdp2draw_struct *info, u32 addr, CharTexture *textur
 u32 VIDVulkan::getPixel16bpp(vdp2draw_struct *info, u32 addr) {
   u32 cramindex;
   u8 alpha = info->alpha;
-  u16 dot = T1ReadWord(Vdp2Ram, addr & 0x7FFFF);
+  u16 dot = T1ReadWord(Vdp2RamRender, addr & 0x7FFFF);
   if ((dot == 0) && info->transparencyenable) return 0x00000000;
   else {
     cramindex = info->coloroffset + dot;
@@ -5918,7 +7190,7 @@ u32 VIDVulkan::getPixel16bpp(vdp2draw_struct *info, u32 addr) {
 
 u32 VIDVulkan::getPixel16bppbmp(vdp2draw_struct *info, u32 addr) {
   u32 color;
-  u16 dot = T1ReadWord(Vdp2Ram, addr & 0x7FFFF);
+  u16 dot = T1ReadWord(Vdp2RamRender, addr & 0x7FFFF);
   if (!(dot & 0x8000) && info->transparencyenable) color = 0x00000000;
   else color = SAT2YAB1(info->alpha, dot);
   return color;
@@ -5927,8 +7199,8 @@ u32 VIDVulkan::getPixel16bppbmp(vdp2draw_struct *info, u32 addr) {
 u32 VIDVulkan::getPixel32bppbmp(vdp2draw_struct *info, u32 addr) {
   u32 color;
   u16 dot1, dot2;
-  dot1 = T1ReadWord(Vdp2Ram, addr & 0x7FFFF);
-  dot2 = T1ReadWord(Vdp2Ram, addr + 2 & 0x7FFFF);
+  dot1 = T1ReadWord(Vdp2RamRender, addr & 0x7FFFF);
+  dot2 = T1ReadWord(Vdp2RamRender, addr + 2 & 0x7FFFF);
   if (!(dot1 & 0x8000) && info->transparencyenable) color = 0x00000000;
   else color = SAT2YAB2(info->alpha, dot1, dot2);
   return color;
@@ -5937,7 +7209,12 @@ u32 VIDVulkan::getPixel32bppbmp(vdp2draw_struct *info, u32 addr) {
 u32 VIDVulkan::getAlpha(vdp2draw_struct *info, u8 dot, u32 cramindex) {
   u32 alpha = info->alpha;
   const int CCMD = ((fixVdp2Regs->CCCTL >> 8) & 0x01);  // hard/vdp2/hon/p12_14.htm#CCMD_
-  if (CCMD == 0) {  // Calculate Rate mode
+  const int CCRTMD = ((fixVdp2Regs->CCCTL >> 9) & 0x01); // bit 9: ratio from the second image side
+  /* SFCCMD modes 1-3 are defined for the top image only; a non-top image is
+     fixed to mode 0.  With CCRTMD=1 the alpha written here is consumed by the
+     layer above as the second image's ratio, so the per-dot gates must not
+     apply; with CCRTMD=0 it is the layer's own (top image) weight. */
+  if (CCMD == 0 && CCRTMD == 0) {  // Calculate Rate mode, ratio on the top image side
     switch (info->specialcolormode)
     {
     case 1: if (info->specialcolorfunction == 0) { alpha = 0xFF; } break;
@@ -5950,7 +7227,7 @@ u32 VIDVulkan::getAlpha(vdp2draw_struct *info, u8 dot, u32 cramindex) {
       break;
     }
   }
-  else {  // Calculate Add mode
+  else if (CCRTMD == 0) {  // Calculate Add mode, ratio on the top image side
     alpha = 0xFF;
     switch (info->specialcolormode)
     {
@@ -6014,7 +7291,6 @@ void DynamicTexture::create(VIDVulkan * vulkan, int texWidth, int texHeight) {
   //vkDestroyBuffer(device, stagingBuffer, nullptr);
   //vkFreeMemory(device, stagingBufferMemory, nullptr);
   free(pixels);
-
   VkImageViewCreateInfo viewInfo = {};
   viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
   viewInfo.image = image;
@@ -6189,25 +7465,86 @@ void DynamicTexture::update(VIDVulkan * vulkan, VkCommandBuffer commandBuffer) {
 
 }
 
-/*
-struct OffscreenPass {
-  int32_t width, height;
-  VkFramebuffer frameBuffer;
-  VkImage image;
-  VkDeviceMemory mem;
-  VkImageView view;
-  VkRenderPass renderPass;
-  VkSampler sampler;
-  VkDescriptorImageInfo descriptor;
-} offscreenPass;
+void VIDVulkan::createFieldResumePass() {
 
-void generateOffscreenPath(int width, int height);
-void deleteOfscreenPath();
-*/
+  if (field_resume_pass != VK_NULL_HANDLE) return;
+
+  std::array<VkAttachmentDescription, 2> attachments{};
+  attachments[0].format         = _renderer->getWindow()->getColorFormat();
+  attachments[0].samples        = VK_SAMPLE_COUNT_1_BIT;
+  attachments[0].loadOp         = VK_ATTACHMENT_LOAD_OP_LOAD;
+  attachments[0].storeOp        = VK_ATTACHMENT_STORE_OP_STORE;
+  attachments[0].stencilLoadOp  = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+  attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+  /* The window's pass leaves the colour attachment in its own final layout and
+     this pass has to start there: a layout it is not actually in is invalid. */
+  attachments[0].initialLayout  = _renderer->getWindow()->getColorFinalLayout();
+  attachments[0].finalLayout    = _renderer->getWindow()->getColorFinalLayout();
+
+  attachments[1].format         = _renderer->getWindow()->getDepthFormat();
+  attachments[1].samples        = VK_SAMPLE_COUNT_1_BIT;
+  attachments[1].loadOp         = VK_ATTACHMENT_LOAD_OP_LOAD;
+  /* STORE: the layers drawn after the effect test against the depth the earlier
+     ones wrote (the VDP2 priority order lives in that attachment). */
+  attachments[1].storeOp        = VK_ATTACHMENT_STORE_OP_STORE;
+  /* LOAD: the window masks were rasterised into the plane before the effect
+     layer stopped the pass, and the layers still to come test them. */
+  attachments[1].stencilLoadOp  = VK_ATTACHMENT_LOAD_OP_LOAD;
+  attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+  attachments[1].initialLayout  = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+  attachments[1].finalLayout    = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+  VkAttachmentReference color_ref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+  VkAttachmentReference depth_ref = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+
+  VkSubpassDescription subpass{};
+  subpass.pipelineBindPoint       = VK_PIPELINE_BIND_POINT_GRAPHICS;
+  subpass.colorAttachmentCount    = 1;
+  subpass.pColorAttachments       = &color_ref;
+  subpass.pDepthStencilAttachment = &depth_ref;
+
+  /* One dependency, the same one the window's pass declares: render pass
+     compatibility compares the dependency count and the attachment formats, and
+     the pipelines were built against the window's pass. */
+  VkSubpassDependency dep{};
+  dep.srcSubpass    = VK_SUBPASS_EXTERNAL;
+  dep.dstSubpass    = 0;
+  dep.srcStageMask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+  dep.dstStageMask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+  dep.srcAccessMask = 0;
+  dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+  VkRenderPassCreateInfo info{};
+  info.sType           = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+  info.attachmentCount = (uint32_t)attachments.size();
+  info.pAttachments    = attachments.data();
+  info.subpassCount    = 1;
+  info.pSubpasses      = &subpass;
+  info.dependencyCount = 1;
+  info.pDependencies   = &dep;
+
+  VK_CHECK_RESULT(vkCreateRenderPass(getDevice(), &info, nullptr, &field_resume_pass));
+}
 
 void VIDVulkan::generateOffscreenPath(int width, int height) {
   VkDevice device = getDevice();
-  VkPhysicalDevice physicalDevice = getPhysicalDevice();
+  /* The window's formats, and the window's attachment structure (below): a
+     layer keeps the program it was given for the window's pass, so this target
+     has to stay compatible with that pass.  A pass with another colour format,
+     without the depth reference or with another dependency count is not, and
+     every draw into it is invalid usage (VUID-vkCmdDrawIndexed-renderPass-02684). */
+  const VkFormat color_format = _renderer->getWindow()->getColorFormat();
+  const VkFormat depth_format = _renderer->getWindow()->getDepthFormat();
+  VkImageAspectFlags depth_aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+  switch (depth_format) {
+  case VK_FORMAT_D16_UNORM_S8_UINT:
+  case VK_FORMAT_D24_UNORM_S8_UINT:
+  case VK_FORMAT_D32_SFLOAT_S8_UINT:
+    depth_aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    break;
+  default:
+    break;
+  }
 
   if (offscreenPass.width == width && offscreenPass.height == height) return;
 
@@ -6220,7 +7557,7 @@ void VIDVulkan::generateOffscreenPath(int width, int height) {
   VkImageCreateInfo image = {};
   image.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
   image.imageType = VK_IMAGE_TYPE_2D;
-  image.format = VK_FORMAT_R8G8B8A8_UNORM;
+  image.format = color_format;
   image.extent.width = offscreenPass.width;
   image.extent.height = offscreenPass.height;
   image.extent.depth = 1;
@@ -6228,7 +7565,7 @@ void VIDVulkan::generateOffscreenPath(int width, int height) {
   image.arrayLayers = 1;
   image.samples = VK_SAMPLE_COUNT_1_BIT;
   image.tiling = VK_IMAGE_TILING_OPTIMAL;
-  // We will sample directly from the color attachment
+  // The effect pass reads this target back as a texture
   image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 
   VkMemoryAllocateInfo memAlloc = {};
@@ -6246,7 +7583,7 @@ void VIDVulkan::generateOffscreenPath(int width, int height) {
   VkImageViewCreateInfo colorImageView = {};
   colorImageView.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
   colorImageView.viewType = VK_IMAGE_VIEW_TYPE_2D;
-  colorImageView.format = VK_FORMAT_R8G8B8A8_UNORM;
+  colorImageView.format = color_format;
   colorImageView.subresourceRange = {};
   colorImageView.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
   colorImageView.subresourceRange.baseMipLevel = 0;
@@ -6274,9 +7611,49 @@ void VIDVulkan::generateOffscreenPath(int width, int height) {
   VK_CHECK_RESULT(vkCreateSampler(device, &samplerInfo, nullptr, &offscreenPass.sampler));
 
 
-  std::array<VkAttachmentDescription, 1> attchmentDescriptions = {};
+  // Depth attachment: the window pass tests and writes depth, so a target
+  // without it is not compatible with the program the layer was built with.
+  VkImageCreateInfo depthImage = {};
+  depthImage.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+  depthImage.imageType = VK_IMAGE_TYPE_2D;
+  depthImage.format = depth_format;
+  depthImage.extent.width = offscreenPass.width;
+  depthImage.extent.height = offscreenPass.height;
+  depthImage.extent.depth = 1;
+  depthImage.mipLevels = 1;
+  depthImage.arrayLayers = 1;
+  depthImage.samples = VK_SAMPLE_COUNT_1_BIT;
+  depthImage.tiling = VK_IMAGE_TILING_OPTIMAL;
+  depthImage.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+
+  VK_CHECK_RESULT(vkCreateImage(device, &depthImage, nullptr, &offscreenPass.depthImage));
+  vkGetImageMemoryRequirements(device, offscreenPass.depthImage, &memReqs);
+  memAlloc.allocationSize = memReqs.size;
+  memAlloc.memoryTypeIndex = findMemoryType(memReqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  VK_CHECK_RESULT(vkAllocateMemory(device, &memAlloc, nullptr, &offscreenPass.depthMem));
+  VK_CHECK_RESULT(vkBindImageMemory(device, offscreenPass.depthImage, offscreenPass.depthMem, 0));
+
+  VkImageViewCreateInfo depthImageView = {};
+  depthImageView.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+  depthImageView.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  depthImageView.format = depth_format;
+  depthImageView.subresourceRange.aspectMask = depth_aspects;
+  depthImageView.subresourceRange.baseMipLevel = 0;
+  depthImageView.subresourceRange.levelCount = 1;
+  depthImageView.subresourceRange.baseArrayLayer = 0;
+  depthImageView.subresourceRange.layerCount = 1;
+  depthImageView.image = offscreenPass.depthImage;
+  VK_CHECK_RESULT(vkCreateImageView(device, &depthImageView, nullptr, &offscreenPass.depthView));
+
+
+  /* The window pass's attachment structure, with one difference: this target's
+     colour ends in SHADER_READ_ONLY_OPTIMAL because the effect pass samples it
+     (layouts are not compared for compatibility).  The caller orders a previous
+     sampling of this target before the pass with a barrier, not with a
+     dependency: the dependency set is part of what compatibility compares. */
+  std::array<VkAttachmentDescription, 2> attchmentDescriptions = {};
   // Color attachment
-  attchmentDescriptions[0].format = VK_FORMAT_R8G8B8A8_UNORM;
+  attchmentDescriptions[0].format = color_format;
   attchmentDescriptions[0].samples = VK_SAMPLE_COUNT_1_BIT;
   attchmentDescriptions[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
   attchmentDescriptions[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -6284,73 +7661,66 @@ void VIDVulkan::generateOffscreenPath(int width, int height) {
   attchmentDescriptions[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
   attchmentDescriptions[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   attchmentDescriptions[0].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  // Depth attachment
+  attchmentDescriptions[1].format = depth_format;
+  attchmentDescriptions[1].samples = VK_SAMPLE_COUNT_1_BIT;
+  /* CLEAR, not LOAD: the layer is drawn on its own, and 0.0 is the value the
+     field starts from (the depth test is greater-or-equal, so a fresh 0 lets
+     every fragment through, which is what the GLES tmp buffer does by having no
+     depth attachment at all).  Nothing reads this depth afterwards. */
+  attchmentDescriptions[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+  attchmentDescriptions[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+  attchmentDescriptions[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+  attchmentDescriptions[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+  attchmentDescriptions[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  attchmentDescriptions[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
   VkAttachmentReference colorReference = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+  VkAttachmentReference depthReference = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
 
   VkSubpassDescription subpassDescription = {};
   subpassDescription.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
   subpassDescription.colorAttachmentCount = 1;
   subpassDescription.pColorAttachments = &colorReference;
-  subpassDescription.pDepthStencilAttachment = nullptr;
+  subpassDescription.pDepthStencilAttachment = &depthReference;
 
-  // Use subpass dependencies for layout transitions
-  std::array<VkSubpassDependency, 2> dependencies;
-
-  dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-  dependencies[0].dstSubpass = 0;
-  dependencies[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-  dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-  dependencies[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-  dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-  dependencies[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-
-  dependencies[1].srcSubpass = 0;
-  dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-  dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-  dependencies[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-  dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-  dependencies[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-  dependencies[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-
+  /* One dependency, the one the window pass declares: compatibility compares
+     the dependency count and the corresponding src/dst subpasses, so a
+     different set would make every program built for the window pass illegal
+     here. */
+  VkSubpassDependency dependency = {};
+  dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
+  dependency.dstSubpass = 0;
+  dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+  dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+  dependency.srcAccessMask = 0;
+  dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 
   // Create the actual renderpass
   VkRenderPassCreateInfo renderPassInfo = {};
   renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
   renderPassInfo.attachmentCount = static_cast<uint32_t>(attchmentDescriptions.size());
   renderPassInfo.pAttachments = attchmentDescriptions.data();
-
-  //renderPassInfo.subpassCount = 0;
-  //renderPassInfo.pSubpasses = VK_NULL_HANDLE; // Optional
-
-
   renderPassInfo.subpassCount = 1;
   renderPassInfo.pSubpasses = &subpassDescription;
-  renderPassInfo.dependencyCount = static_cast<uint32_t>(dependencies.size());
-  renderPassInfo.pDependencies = dependencies.data();
+  renderPassInfo.dependencyCount = 1;
+  renderPassInfo.pDependencies = &dependency;
 
   VK_CHECK_RESULT(vkCreateRenderPass(device, &renderPassInfo, nullptr, &offscreenPass.renderPass));
 
-
-
-  VkImageView attachments[1];
+  VkImageView attachments[2];
   attachments[0] = offscreenPass.view;
+  attachments[1] = offscreenPass.depthView;
 
   VkFramebufferCreateInfo fbufCreateInfo = {};
   fbufCreateInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
   fbufCreateInfo.renderPass = offscreenPass.renderPass;
-  fbufCreateInfo.attachmentCount = 1;
+  fbufCreateInfo.attachmentCount = 2;
   fbufCreateInfo.pAttachments = attachments;
   fbufCreateInfo.width = offscreenPass.width;
   fbufCreateInfo.height = offscreenPass.height;
   fbufCreateInfo.layers = 1;
   VK_CHECK_RESULT(vkCreateFramebuffer(device, &fbufCreateInfo, nullptr, &offscreenPass.frameBuffer));
-
-#if 0
-  VkSemaphoreCreateInfo semaphore_create_info{};
-  semaphore_create_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-  vkCreateSemaphore(device, &semaphore_create_info, nullptr, &offscreenPass.color[0]._render_complete_semaphore);
-  vkCreateSemaphore(device, &semaphore_create_info, nullptr, &offscreenPass.color[1]._render_complete_semaphore);
-#endif
 
   // Fill a descriptor for later use in a descriptor set
   offscreenPass.descriptor.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -6431,271 +7801,284 @@ void VIDVulkan::generateOffscreenRenderer() {
   vkDestroyBuffer(device, stagingBuffer, nullptr);
   vkFreeMemory(device, stagingBufferMemory, nullptr);
 
-  offscreenRenderer.blit = new VdpPipelineBlit(this, tm, vm);
-  offscreenRenderer.blit->setRenderPass(_renderer->getWindow()->GetVulkanKeepRenderPass());
-  offscreenRenderer.blit->createGraphicsPipeline();
+  for (int b = 0; b < BLIT_BLEND_COUNT; b++) {
+    offscreenRenderer.mosaic[b] = new VdpPipelineMosaic(this, tm, vm, (BlitBlend)b);
+    offscreenRenderer.mosaic[b]->setRenderPass(_renderer->getWindow()->GetVulkanRenderPass());
+    offscreenRenderer.mosaic[b]->createGraphicsPipeline();
+  }
 
-  offscreenRenderer.mosaic = new VdpPipelineMosaic(this, tm, vm);
-  offscreenRenderer.mosaic->setRenderPass(_renderer->getWindow()->GetVulkanKeepRenderPass());
-  offscreenRenderer.mosaic->createGraphicsPipeline();
-
-#if 0
   offscreenRenderer.perline = new VdpPipelinePerLine(this, tm, vm);
-  offscreenRenderer.perline->setRenderPass(_renderer->getWindow()->GetVulkanKeepRenderPass());
+  offscreenRenderer.perline->setRenderPass(_renderer->getWindow()->GetVulkanRenderPass());
   offscreenRenderer.perline->createGraphicsPipeline();
 
   offscreenRenderer.perlineDestination = new VdpPipelinePerLineDst(this, tm, vm);
-  offscreenRenderer.perlineDestination->setRenderPass(_renderer->getWindow()->GetVulkanKeepRenderPass());
+  offscreenRenderer.perlineDestination->setRenderPass(_renderer->getWindow()->GetVulkanRenderPass());
   offscreenRenderer.perlineDestination->createGraphicsPipeline();
-#endif
+
+  for (int b = 0; b < BLIT_BLEND_COUNT; b++) {
+    offscreenRenderer.blur[b] = new VdpPipelineBlur(this, tm, vm, (BlitBlend)b);
+    offscreenRenderer.blur[b]->setRenderPass(_renderer->getWindow()->GetVulkanRenderPass());
+    offscreenRenderer.blur[b]->createGraphicsPipeline();
+  }
 
 }
 
 void VIDVulkan::deleteOfscreenPath() {
   VkDevice device = getDevice();
-  if (offscreenPass.frameBuffer != VK_NULL_HANDLE) {
-    vkDestroySampler(device, offscreenPass.sampler, nullptr);
-    offscreenPass.sampler = VK_NULL_HANDLE;
-    vkDestroyImage(device, offscreenPass.image, nullptr);
-    offscreenPass.image = VK_NULL_HANDLE;
-    vkFreeMemory(device, offscreenPass.mem, nullptr);
-    offscreenPass.mem = VK_NULL_HANDLE;
-    vkDestroyImageView(device, offscreenPass.view, nullptr);
-    offscreenPass.view = VK_NULL_HANDLE;
-    vkDestroyFramebuffer(device, offscreenPass.frameBuffer, nullptr);
-    offscreenPass.frameBuffer = VK_NULL_HANDLE;
-  }
+  if (offscreenPass.frameBuffer == VK_NULL_HANDLE) return;
+  vkDestroyFramebuffer(device, offscreenPass.frameBuffer, nullptr);
+  offscreenPass.frameBuffer = VK_NULL_HANDLE;
+  vkDestroyRenderPass(device, offscreenPass.renderPass, nullptr);
+  offscreenPass.renderPass = VK_NULL_HANDLE;
+  vkDestroySampler(device, offscreenPass.sampler, nullptr);
+  offscreenPass.sampler = VK_NULL_HANDLE;
+  vkDestroyImageView(device, offscreenPass.view, nullptr);
+  offscreenPass.view = VK_NULL_HANDLE;
+  vkDestroyImageView(device, offscreenPass.depthView, nullptr);
+  offscreenPass.depthView = VK_NULL_HANDLE;
+  vkDestroyImage(device, offscreenPass.image, nullptr);
+  offscreenPass.image = VK_NULL_HANDLE;
+  vkDestroyImage(device, offscreenPass.depthImage, nullptr);
+  offscreenPass.depthImage = VK_NULL_HANDLE;
+  vkFreeMemory(device, offscreenPass.mem, nullptr);
+  offscreenPass.mem = VK_NULL_HANDLE;
+  vkFreeMemory(device, offscreenPass.depthMem, nullptr);
+  offscreenPass.depthMem = VK_NULL_HANDLE;
 }
 
 
-void VIDVulkan::renderToOffecreenTarget(VkCommandBuffer commandBuffer, VdpPipeline * render) {
+/* Binds the program, its descriptor set and the polygon buffers, then draws.
+   The caller owns the UBO and the descriptor update, so the layer programs and
+   the effect blits share this. */
+void VIDVulkan::bindAndDraw(VkCommandBuffer commandBuffer, VdpPipeline * p, int windowTest) {
+  if (p->getVertexCount() == 0) return;
+  if (vk_area_on()) {
+    g_vk_area.draws += 1.0;
+    const Vertex * v = p->vertexData();
+    const size_t n = p->getVertexCount();
+    for (size_t q = 0; q + 3 < n; q += 4) {
+      float x0 = v[q].pos.x, x1 = x0, y0 = v[q].pos.y, y1 = y0;
+      for (int k = 1; k < 4; k++) {
+        const float x = v[q + k].pos.x, y = v[q + k].pos.y;
+        if (x < x0) x0 = x; if (x > x1) x1 = x;
+        if (y < y0) y0 = y; if (y > y1) y1 = y;
+      }
+      g_vk_area.quads += 1.0;
+      { const double a = (double)(x1 - x0) * (double)(y1 - y0);
+        g_vk_area.area += a;
+        const int id = (int)p->prgid;
+        int lay = p->probeLayer;
+        if (lay < 0 || lay > 7) lay = 7;
+        if (id >= 0 && id < 256) g_vk_area.byid[id] += a;
+        if (id >= 0 && id < 256) g_vk_area.byidL[lay][id] += a; }
+    }
+  }
+  vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+    p->getPipelineLayout(), 0, 1, &p->_descriptorSet, 0, nullptr);
 
-  std::array<VkClearValue, 1> clear_values{};
+  vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+    p->getGraphicsPipeline(VK_NULL_HANDLE, windowTest));
+
+  VkBuffer vertexBuffers[] = { vm->getVertexBuffer(p->vectexBlock) };
+  VkDeviceSize offsets[] = { p->vertexOffset };
+
+  vkCmdBindVertexBuffers(commandBuffer, 0, 1, vertexBuffers, offsets);
+
+  uint32_t quads = p->getQuadCount();
+  vkCmdBindIndexBuffer(commandBuffer, vm->getQuadIndexBuffer(quads), 0, VK_INDEX_TYPE_UINT16);
+
+  vkCmdDrawIndexed(commandBuffer, quads * 6, 1, 0, 0, 0);
+}
+
+/* One layer that needs an effect, drawn the way GLES draws it: the layer on its
+   own into the offscreen target (Ygl_useTmpBuffer clears it and rebinds the
+   viewport), then the effect quad over the field (Ygl_cleanup* rebinds the
+   target framebuffer and calls YglBlit*).
+
+   Vulkan has no glBindFramebuffer, so leaving and re-entering the field costs a
+   render pass each way; the pass that resumes the field is field_resume_pass,
+   which is compatible with the window's pass because the programs were built
+   for that one. */
+void VIDVulkan::drawLayerWithEffect(VkCommandBuffer commandBuffer, VdpPipeline * layer,
+                                    const UniformBufferObject & ubo, float layer_depth,
+                                    int window_test,
+                                    bool is_destination_alpha, const VkRect2D & render_area,
+                                    const VkViewport & viewport, const VkRect2D & scissor) {
+  /* The pass that resumes the field is built from the window's formats, on the
+     first effect layer of the run. */
+  if (field_resume_pass == VK_NULL_HANDLE) {
+    createFieldResumePass();
+  }
+  if (vk_area_on()) g_vk_area.effects += 1.0;
+
+  vkCmdEndRenderPass(commandBuffer);
+  {
+    /* The target may have been sampled by the previous effect's blit in this
+       same command buffer.  The pass below only carries the window pass's
+       single dependency (compatibility compares that set), so this barrier is
+       what keeps the old reads ahead of the new writes. */
+    VkMemoryBarrier barrier = {};
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    vkCmdPipelineBarrier(commandBuffer,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         0, 1, &barrier, 0, nullptr, 0, nullptr);
+  }
+
+  std::array<VkClearValue, 2> clear_values = {};
   clear_values[0].color.float32[0] = 0.0f;
   clear_values[0].color.float32[1] = 0.0f;
   clear_values[0].color.float32[2] = 0.0f;
   clear_values[0].color.float32[3] = 0.0f;
+  clear_values[1].depthStencil.depth = 0.0f;
+  clear_values[1].depthStencil.stencil = 0;
 
-  VkRenderPassBeginInfo renderPassBeginInfo = {};
-  renderPassBeginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-  renderPassBeginInfo.renderPass = offscreenPass.renderPass;
-  renderPassBeginInfo.framebuffer = offscreenPass.frameBuffer;
-  renderPassBeginInfo.renderArea.extent.width = offscreenPass.width;
-  renderPassBeginInfo.renderArea.extent.height = offscreenPass.height;
-  renderPassBeginInfo.clearValueCount = 1;
-  renderPassBeginInfo.pClearValues = clear_values.data();
+  VkRenderPassBeginInfo effect_begin = {};
+  effect_begin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+  effect_begin.renderPass = offscreenPass.renderPass;
+  effect_begin.framebuffer = offscreenPass.frameBuffer;
+  effect_begin.renderArea.extent.width = offscreenPass.width;
+  effect_begin.renderArea.extent.height = offscreenPass.height;
+  effect_begin.clearValueCount = (uint32_t)clear_values.size();
+  effect_begin.pClearValues = clear_values.data();
+  vkCmdBeginRenderPass(commandBuffer, &effect_begin, VK_SUBPASS_CONTENTS_INLINE);
+  if (vk_area_on()) g_vk_area.passes += 1.0;
+
+  {
+    VkViewport effect_viewport = {};
+    effect_viewport.width = offscreenPass.width;
+    effect_viewport.height = offscreenPass.height;
+    effect_viewport.x = 0;
+    effect_viewport.y = 0;
+    effect_viewport.minDepth = 0.0f;
+    effect_viewport.maxDepth = 1.0f;
+    vkCmdSetViewport(commandBuffer, 0, 1, &effect_viewport);
+
+    VkRect2D effect_scissor = {};
+    effect_scissor.extent.width = offscreenPass.width;
+    effect_scissor.extent.height = offscreenPass.height;
+    effect_scissor.offset.x = 0;
+    effect_scissor.offset.y = 0;
+    vkCmdSetScissor(commandBuffer, 0, 1, &effect_scissor);
+  }
+
+  /* The layer is drawn as it is, except that the per-line pass takes it without
+     blending (GLES zeroes blendmode in Ygl_uniformPerLineAlpha, the colour
+     calculation happens in the blit).  No window test here: GLES enables
+     GL_STENCIL_TEST for the layer but this target has no window mask in its
+     stencil plane, and the mask belongs to the field, where the layer no longer
+     is -- the blit below carries the test instead. */
+  UniformBufferObject layer_ubo = ubo;
+  if (layer->effect == VdpPipeline::LAYER_EFFECT_PER_LINE) {
+    layer_ubo.blendmode = 0;
+  }
+  layer->setUBO(&layer_ubo, sizeof(layer_ubo));
+  layer->updateDescriptorSets();
+  bindAndDraw(commandBuffer, layer, VDP_WINDOW_TEST_NONE);
 
   vkCmdEndRenderPass(commandBuffer);
 
-  vkCmdBeginRenderPass(commandBuffer, &renderPassBeginInfo, VK_SUBPASS_CONTENTS_INLINE);
+  {
+    /* The target's colour is read by the blit below, and the pass declares no
+       write-to-read dependency of its own. */
+    VkMemoryBarrier barrier = {};
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(commandBuffer,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         0, 1, &barrier, 0, nullptr, 0, nullptr);
+  }
 
-  auto c = vk::CommandBuffer(commandBuffer);
-  vk::Viewport viewport;
-  vk::Rect2D scissor;
+  VkRenderPassBeginInfo resume_begin = {};
+  resume_begin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+  resume_begin.renderPass = field_resume_pass;
+  resume_begin.framebuffer = _renderer->getWindow()->GetVulkanActiveFramebuffer();
+  resume_begin.renderArea = render_area;
+  /* loadOp = LOAD for both attachments: a clear value would be ignored, and the
+     count has to match the CLEAR attachments (there are none). */
+  resume_begin.clearValueCount = 0;
+  resume_begin.pClearValues = nullptr;
+  vkCmdBeginRenderPass(commandBuffer, &resume_begin, VK_SUBPASS_CONTENTS_INLINE);
+  if (vk_area_on()) g_vk_area.passes += 1.0;
+  /* The pass does not touch the dynamic viewport/scissor; the offscreen pass
+     left them at the target's size. */
+  vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
+  vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
 
-  viewport.width = offscreenPass.width;
-  viewport.height = offscreenPass.height;
-  viewport.x = 0;
-  viewport.y = 0;
-  viewport.minDepth = 0.0f;
-  viewport.maxDepth = 1.0f;
-  c.setViewport(0, 1, &viewport);
+  UniformBufferObject blit_ubo = ubo;
+  /* Ygl_cleanupMosaic and Ygl_cleanupBlur never test a window, so their blit is
+     not cut by the layer's mask.  Ygl_cleanupPerLineAlpha is the exception: it
+     calls YglSetupWindow() before YglBlitPerLineAlpha, and that runs against the
+     field, which does have a stencil buffer. */
+  const int blit_window_test =
+      (layer->effect == VdpPipeline::LAYER_EFFECT_PER_LINE) ? window_test
+                                                           : VDP_WINDOW_TEST_NONE;
+  blit_ubo.u_tw = (float)vdp2width;
+  blit_ubo.u_th = (float)vdp2height;
+  /* The model translation is applied in clip space (mvp = model * proj), so a
+     layer group sits at 0.1 * i and the effect quad has to sit there too: the
+     layers drawn after it compare against this depth. */
+  blit_ubo.vheight = layer_depth;
 
-  scissor.extent.width = offscreenPass.width;
-  scissor.extent.height = offscreenPass.height;
-  scissor.offset.x = 0;
-  scissor.offset.y = 0;
-  c.setScissor(0, 1, &scissor);
+  /* GLES's blit inherits the layer draw's state, and YglCleanUpWindow (run after
+     the draw when the layer has a window mask) ends with a bare
+     glEnable(GL_BLEND): that is why the blit blends even for a layer drawn with
+     blending off, with the factors of the last draw that set any. */
+  const bool cleanup_runs = layer->bwin0 || layer->bwin1 ||
+      (layer->blendmode != VDP2_CC_NONE &&
+       (((Vdp2Regs->WCTLD >> 9) & 1) || ((Vdp2Regs->WCTLD >> 11) & 1)));
+  BlitBlend blit_blend;
+  if (layer->blendmode == VDP2_CC_ADD) {
+    blit_blend = is_destination_alpha ? BLIT_BLEND_ADD_ONE : BLIT_BLEND_ADD_SRC;
+  }
+  else if (is_destination_alpha && layer->blendmode == VDP2_CC_RATE) {
+    blit_blend = BLIT_BLEND_DST;
+  }
+  else if (cleanup_runs || layer->blendmode != VDP2_CC_NONE) {
+    blit_blend = BLIT_BLEND_SRC;
+  }
+  else {
+    blit_blend = BLIT_BLEND_NONE;
+  }
 
+  VdpPipeline * blit = nullptr;
+  switch (layer->effect) {
+  case VdpPipeline::LAYER_EFFECT_MOSAIC:
+    blit_ubo.u_mosaic_x = layer->mosaic[0];
+    blit_ubo.u_mosaic_y = layer->mosaic[1];
+    blit = offscreenRenderer.mosaic[blit_blend];
+    break;
+  case VdpPipeline::LAYER_EFFECT_PER_LINE:
+    blit_ubo.u_specialColorFunc = layer->specialcolormode;
+    blit = is_destination_alpha ? offscreenRenderer.perlineDestination
+                                : offscreenRenderer.perline;
+    break;
+  case VdpPipeline::LAYER_EFFECT_BLUR:
+    blit = offscreenRenderer.blur[blit_blend];
+    break;
+  default:
+    break;
+  }
+
+  blit->setUBO(&blit_ubo, sizeof(blit_ubo));
+  blit->setSampler(VdpPipeline::bindIdTexture, offscreenPass.view, offscreenPass.sampler);
+  blit->setSampler(VdpPipeline::bindIdLine, layer->lineTexture, offscreenPass.sampler);
+  blit->updateDescriptorSets();
 
   vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-    render->getPipelineLayout(), 0, 1, &render->_descriptorSet, 0, nullptr);
+    blit->getPipelineLayout(), 0, 1, &blit->_descriptorSet, 0, nullptr);
+  vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+    blit->getGraphicsPipeline(VK_NULL_HANDLE, blit_window_test));
 
-  vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, render->getGraphicsPipeline());
-
-  VkBuffer vertexBuffers[] = { vm->getVertexBuffer(render->vectexBlock) };
-  VkDeviceSize offsets[] = { render->vertexOffset };
-
+  VkBuffer vertexBuffers[] = { offscreenRenderer.vertexBuffer };
+  VkDeviceSize offsets[] = { 0 };
   vkCmdBindVertexBuffers(commandBuffer, 0, 1, vertexBuffers, offsets);
-
-  vkCmdBindIndexBuffer(commandBuffer,
-    vm->getIndexBuffer(render->vectexBlock),
-    render->indexOffset, VK_INDEX_TYPE_UINT16);
-
-  vkCmdDrawIndexed(commandBuffer, render->indexSize, 1, 0, 0, 0);
-
-  c.endRenderPass();
-
-
-}
-
-
-void VIDVulkan::renderWithLineEffectToMainTarget(VdpPipeline *p, VkCommandBuffer commandBuffer, const UniformBufferObject & ubo, VkImageView lineinfo) {
-
-  UniformBufferObject ubomini = ubo;
-  VkRect2D render_area{};
-  render_area.offset.x = 0;
-  render_area.offset.y = 0;
-  render_area.extent = _renderer->getWindow()->GetVulkanSurfaceSize();
-
-  VkRenderPassBeginInfo render_pass_begin_info{};
-  render_pass_begin_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-  render_pass_begin_info.renderPass = _renderer->getWindow()->GetVulkanKeepRenderPass();
-  render_pass_begin_info.framebuffer = _renderer->getWindow()->GetVulkanActiveFramebuffer();
-  render_pass_begin_info.renderArea = render_area;
-  render_pass_begin_info.clearValueCount = 0;
-  render_pass_begin_info.pClearValues = nullptr;
-
-  vkCmdBeginRenderPass(commandBuffer, &render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
-
-  auto c = vk::CommandBuffer(commandBuffer);
-  vk::Viewport viewport;
-  vk::Rect2D scissor;
-  if (resolutionMode != RES_NATIVE) {
-    viewport.width = renderWidth;
-    viewport.height = renderHeight;
-    viewport.x = 0;
-    viewport.y = 0;
-    viewport.minDepth = 0.0f;
-    viewport.maxDepth = 1.0f;
-    c.setViewport(0, 1, &viewport);
-
-    scissor.extent.width = renderWidth;
-    scissor.extent.height = renderHeight;
-    scissor.offset.x = 0;
-    scissor.offset.y = 0;
-    c.setScissor(0, 1, &scissor);
-
-  }
-  else {
-    viewport.width = renderWidth;
-    viewport.height = renderHeight;
-    viewport.x = originx;
-    viewport.y = originy;
-    viewport.minDepth = 0.0f;
-    viewport.maxDepth = 1.0f;
-    c.setViewport(0, 1, &viewport);
-
-    scissor.extent.width = renderWidth;
-    scissor.extent.height = renderHeight;
-    scissor.offset.x = originx;
-    scissor.offset.y = originy;
-    c.setScissor(0, 1, &scissor);
-  }
-
-  p->setUBO(&ubomini, sizeof(ubomini));
-  p->setSampler(VdpPipeline::bindIdTexture, offscreenPass.view, offscreenPass.sampler);
-  p->setSampler(VdpPipeline::bindIdLine, lineinfo, offscreenPass.sampler);
-  p->setSampler(VdpPipeline::bindIdWindow, windowRenderer->getImageView(), windowRenderer->getSampler());
-  p->updateDescriptorSets();
-
-  vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-    p->getPipelineLayout(), 0, 1, &p->_descriptorSet, 0, nullptr);
-
-  vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, p->getGraphicsPipeline());
-
-  VkBuffer vertexBuffers[] = { offscreenRenderer.vertexBuffer };
-  VkDeviceSize offsets[] = { 0 };
-
-  vkCmdBindVertexBuffers(commandBuffer,
-    0, 1, vertexBuffers, offsets);
-
-  vkCmdBindIndexBuffer(commandBuffer,
-    offscreenRenderer.indexBuffer,
-    0, VK_INDEX_TYPE_UINT16);
-
+  vkCmdBindIndexBuffer(commandBuffer, offscreenRenderer.indexBuffer, 0, VK_INDEX_TYPE_UINT16);
   vkCmdDrawIndexed(commandBuffer, 6, 1, 0, 0, 0);
-
-}
-
-void VIDVulkan::renderEffectToMainTarget(VkCommandBuffer commandBuffer, const UniformBufferObject & ubo, int mode) {
-
-  VkRect2D render_area{};
-  render_area.offset.x = 0;
-  render_area.offset.y = 0;
-  render_area.extent = _renderer->getWindow()->GetVulkanSurfaceSize();
-
-  VkRenderPassBeginInfo render_pass_begin_info{};
-  render_pass_begin_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-  render_pass_begin_info.renderPass = _renderer->getWindow()->GetVulkanKeepRenderPass();
-  render_pass_begin_info.framebuffer = _renderer->getWindow()->GetVulkanActiveFramebuffer();
-  render_pass_begin_info.renderArea = render_area;
-  render_pass_begin_info.clearValueCount = 0;
-  render_pass_begin_info.pClearValues = nullptr;
-
-  vkCmdBeginRenderPass(commandBuffer, &render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
-
-  auto c = vk::CommandBuffer(commandBuffer);
-  vk::Viewport viewport;
-  vk::Rect2D scissor;
-  if (resolutionMode != RES_NATIVE) {
-    viewport.width = renderWidth;
-    viewport.height = renderHeight;
-    viewport.x = 0;
-    viewport.y = 0;
-    viewport.minDepth = 0.0f;
-    viewport.maxDepth = 1.0f;
-    c.setViewport(0, 1, &viewport);
-
-    scissor.extent.width = renderWidth;
-    scissor.extent.height = renderHeight;
-    scissor.offset.x = 0;
-    scissor.offset.y = 0;
-    c.setScissor(0, 1, &scissor);
-
-  }
-  else {
-    viewport.width = renderWidth;
-    viewport.height = renderHeight;
-    viewport.x = originx;
-    viewport.y = originy;
-    viewport.minDepth = 0.0f;
-    viewport.maxDepth = 1.0f;
-    c.setViewport(0, 1, &viewport);
-
-    scissor.extent.width = renderWidth;
-    scissor.extent.height = renderHeight;
-    scissor.offset.x = originx;
-    scissor.offset.y = originy;
-    c.setScissor(0, 1, &scissor);
-  }
-
-  if (mode == 0) {
-    int dmyubo = 0;
-    offscreenRenderer.blit->setUBO(&dmyubo, sizeof(dmyubo));
-    offscreenRenderer.blit->setSampler(VdpPipeline::bindIdTexture, offscreenPass.view, offscreenPass.sampler);
-
-    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-      offscreenRenderer.blit->getPipelineLayout(), 0, 1, &offscreenRenderer.blit->_descriptorSet, 0, nullptr);
-
-    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, offscreenRenderer.blit->getGraphicsPipeline());
-  }
-  else if (mode == 1) {
-
-    offscreenRenderer.mosaic->setUBO(&ubo, sizeof(ubo));
-    offscreenRenderer.mosaic->setSampler(VdpPipeline::bindIdTexture, offscreenPass.view, offscreenPass.sampler);
-    offscreenRenderer.mosaic->setSampler(VdpPipeline::bindIdWindow, windowRenderer->getImageView(), windowRenderer->getSampler());
-    offscreenRenderer.mosaic->updateDescriptorSets();
-
-    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-      offscreenRenderer.mosaic->getPipelineLayout(), 0, 1, &offscreenRenderer.mosaic->_descriptorSet, 0, nullptr);
-
-    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, offscreenRenderer.mosaic->getGraphicsPipeline());
-
-  }
-
-  VkBuffer vertexBuffers[] = { offscreenRenderer.vertexBuffer };
-  VkDeviceSize offsets[] = { 0 };
-
-  vkCmdBindVertexBuffers(commandBuffer,
-    0, 1, vertexBuffers, offsets);
-
-  vkCmdBindIndexBuffer(commandBuffer,
-    offscreenRenderer.indexBuffer,
-    0, VK_INDEX_TYPE_UINT16);
-
-  vkCmdDrawIndexed(commandBuffer, 6, 1, 0, 0, 0);
-
 }
 
 void VIDVulkan::generateSubRenderTarget(int width, int height) {
@@ -6805,8 +8188,11 @@ void VIDVulkan::generateSubRenderTarget(int width, int height) {
   attchmentDescriptions[1].samples = VK_SAMPLE_COUNT_1_BIT;
   attchmentDescriptions[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
   attchmentDescriptions[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-  attchmentDescriptions[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-  attchmentDescriptions[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+  /* The VDP2 window masks are rasterised into this plane at the top of the pass
+     and every layer tests it (see VdpWindowTest), so it is cleared like the
+     depth; nothing reads it after the field. */
+  attchmentDescriptions[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+  attchmentDescriptions[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
   attchmentDescriptions[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   attchmentDescriptions[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
@@ -6890,8 +8276,12 @@ void VIDVulkan::generateSubRenderTarget(int width, int height) {
 
 void VIDVulkan::freeSubRenderTarget() {
 
-  vkQueueWaitIdle(getVulkanQueue());
   VkDevice device = getDevice();
+#ifndef __LIBRETRO__
+  /* Standalone: wait here.  The libretro callers are the mode change in
+     Vdp2DrawStart and deInit, both of which have idled the device already. */
+  vkQueueWaitIdle(getVulkanQueue());
+#endif
 
   if (subRenderTarget.sampler != VK_NULL_HANDLE) {
     vkDestroySampler(device, subRenderTarget.sampler, nullptr); subRenderTarget.sampler = VK_NULL_HANDLE;

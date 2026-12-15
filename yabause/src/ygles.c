@@ -21,11 +21,38 @@
 #include <stdio.h>
 #include <math.h>
 #include "ygl.h"
+#include "yab_probe.h"          /* TEMPORARY probe switchboard */
+#include "vdp1_tess.h"
 #include "yui.h"
 #include "vidshared.h"
 extern u16 Vdp2TvmdForRender(void);   /* vdp2.cpp */
 #include "debug.h"
 #include "frameprofile.h"
+#ifdef __LIBRETRO__
+#include "libretro/log.h"
+#ifndef YAB_PROBE_DEFAULT_ON
+#define YAB_PROBE_DEFAULT_ON 0
+#endif
+#endif
+
+/* TEMPORARY probe: the quad area the VDP1 sprite pass asks for, per field (the
+   counterpart of the Vulkan probe in Vdp1Renderer.cpp). */
+#ifdef __LIBRETRO__
+static double g_vdp1area_q, g_vdp1area_px, g_vdp1area_fields;
+static int g_vdp1area_on = -1;
+static void ygl_vdp1area_add(int w, int h) {
+  if (g_vdp1area_on < 0) {
+    const char *e = getenv("YAB_VDP1AREA");
+    g_vdp1area_on = (e != NULL) ? (e[0] == '1') : (YAB_PROBE_DEFAULT_ON != 0);
+  }
+  if (g_vdp1area_on) {
+    g_vdp1area_q += 1.0;
+    g_vdp1area_px += (double)w * (double)h;
+  }
+}
+#else
+#define ygl_vdp1area_add(w, h) ((void)0)
+#endif
 /* The render thread reads the line registers through this pointer: live or from the snapshot (see vdp2.cpp). */
 extern Vdp2 * Vdp2LinesRender;
 
@@ -57,7 +84,11 @@ extern vdp2rotationparameter_struct paraA;
 
 #define ATLAS_BIAS (0.025f)
 
-#if defined(__ANDROID__) || defined(IOS)
+/* The Android/iOS builds have no GL loader and fetch this one entry point
+   themselves.  A libretro core resolves every entry point through the front
+   end's pointer table (ygl_glproc.c defines it), so defining it here would be a
+   duplicate symbol. */
+#if (defined(__ANDROID__) || defined(IOS)) && !defined(__LIBRETRO__)
 PFNGLPATCHPARAMETERIPROC glPatchParameteri = NULL;
 // PFNGLMEMORYBARRIERPROC glMemoryBarrier = NULL;
 #endif
@@ -1844,7 +1875,7 @@ int YglInit(int width, int height, unsigned int depth)
   glewInit();
 #endif
 
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) && !defined(__LIBRETRO__)
   glPatchParameteri = (PFNGLPATCHPARAMETERIPROC)eglGetProcAddress("glPatchParameteri");
   // glMemoryBarrier = (PFNGLPATCHPARAMETERIPROC)eglGetProcAddress("glMemoryBarrier");
 #endif
@@ -2066,98 +2097,10 @@ YglProgram *YglGetProgram(YglSprite *input, int prg)
 
 //////////////////////////////////////////////////////////////////////////////
 
-int YglCheckTriangle(const float *point)
-{
-  if ((point[2 * 0 + 0] == point[2 * 1 + 0]) && (point[2 * 0 + 1] == point[2 * 1 + 1]))
-  {
-    return 1;
-  }
-  else if ((point[2 * 1 + 0] == point[2 * 2 + 0]) && (point[2 * 1 + 1] == point[2 * 2 + 1]))
-  {
-    return 1;
-  }
-  else if ((point[2 * 2 + 0] == point[2 * 3 + 0]) && (point[2 * 2 + 1] == point[2 * 3 + 1]))
-  {
-    return 1;
-  }
-  else if ((point[2 * 3 + 0] == point[2 * 0 + 0]) && (point[2 * 3 + 1] == point[2 * 0 + 1]))
-  {
-    return 1;
-  }
-  return 0;
-}
-
 static int YglQuadGrowShading_in(YglSprite *input, YglTexture *output, float *colors, YglCache *c, int cash_flg);
 static int YglTriangleGrowShading_in(YglSprite *input, YglTexture *output, float *colors, YglCache *c, int cash_flg);
-/* Adaptive tessellation: the subdivision level depends on polygon size instead of a
-   fixed YGL_TESS_COUNT (=8). The Mali-G31 MP2 has a single shader core, and subdividing
-   every VDP1 quad eightfold is wasteful for small sprites where the perspective
-   correction is not visible. The tessellation corrects the distortion of skewed or large
-   quads; for small areas and short edges the difference is invisible, hence the area and
-   edge thresholds. */
-/* area of the quad, Gauss trapezoid formula */
-static float YglCalculatePolygonArea(const float * vertices) {
-  float area = 0.0f;
-  int j = 3;
-  for (int i = 0; i < 4; i++) {
-    area += (vertices[j * 2] + vertices[i * 2]) * (vertices[j * 2 + 1] - vertices[i * 2 + 1]);
-    j = i;
-  }
-  return fabsf(area) * 0.5f;
-}
-
-/* longest edge of the quad */
-static float YglCalculateMaxEdgeLength(const float * vertices) {
-  float maxLength = 0.0f;
-  for (int i = 0; i < 4; i++) {
-    int next = (i + 1) % 4;
-    float dx = vertices[next * 2] - vertices[i * 2];
-    float dy = vertices[next * 2 + 1] - vertices[i * 2 + 1];
-    float length = sqrtf(dx * dx + dy * dy);
-    if (length > maxLength) maxLength = length;
-  }
-  return maxLength;
-}
-
-/* 1 / 2 / 4 / 8 subdivisions depending on size */
-static int YglGetOptimalTessCount(const float * vertices) {
-  const float area    = YglCalculatePolygonArea(vertices);
-  const float maxEdge = YglCalculateMaxEdgeLength(vertices);
-
-  const float SMALL_AREA_THRESHOLD  = 100.0f;
-  const float MEDIUM_AREA_THRESHOLD = 1000.0f;
-  const float LARGE_AREA_THRESHOLD  = 10000.0f;
-  const float SMALL_EDGE_THRESHOLD  = 16.0f;
-  const float MEDIUM_EDGE_THRESHOLD = 64.0f;
-  const float LARGE_EDGE_THRESHOLD  = 256.0f;
-
-  int tessCount;
-  if (area > LARGE_AREA_THRESHOLD || maxEdge > LARGE_EDGE_THRESHOLD)
-    tessCount = YGL_TESS_COUNT;          /* 8 */
-  else if (area > MEDIUM_AREA_THRESHOLD || maxEdge > MEDIUM_EDGE_THRESHOLD)
-    tessCount = YGL_TESS_COUNT / 2;      /* 4 */
-  else if (area > SMALL_AREA_THRESHOLD || maxEdge > SMALL_EDGE_THRESHOLD)
-    tessCount = YGL_TESS_COUNT / 4;      /* 2 */
-  else
-    tessCount = 1;
-
-  if (tessCount < 1) tessCount = 1;
-  return tessCount;
-}
-/* ------------------------------------------------------------------------- */
 
 static int YglQuadGrowShading_tesselation_in(YglSprite *input, YglTexture *output, float *colors, YglCache *c, int cash_flg);
-
-/* PERSPECTIVE_CORRECTION splits quads at v0-v2, VDP1 interpolates bilinearly along A-D/B-C. For
-   non-parallelograms that's off by up to |A-B+C-D|/4 px (stripes on NFS road/walls), so distorted
-   flat-shaded sprites above TESS_FORM_PIX go through the subdivided path. Gouraud quads are fine. */
-#define TESS_FORM_PIX 2.0f
-static INLINE int TessFormNeeded(const YglSprite *s, const float *colors) {
-  if (colors != NULL || s->dst != 1 || (s->w <= 1 && s->h <= 1)) return 0;
-  { const float *v = s->vertices;
-    const float ex = v[0] - v[2] + v[4] - v[6], ey = v[1] - v[3] + v[5] - v[7];
-    return (ex * ex + ey * ey > TESS_FORM_PIX * TESS_FORM_PIX); }
-}
 
 void YglCacheQuadGrowShading(YglSprite *input, float *colors, YglCache *cache)
 {
@@ -2173,7 +2116,7 @@ void YglCacheQuadGrowShading(YglSprite *input, float *colors, YglCache *cache)
   }
   else if (_Ygl->polygonmode == PERSPECTIVE_CORRECTION)
   {
-    if (YglCheckTriangle(input->vertices) || TessFormNeeded(input, colors))
+    if (Vdp1TessIsDegenerate(input->vertices) || Vdp1TessFormNeeded(input, colors != NULL))
     {
       YglTriangleGrowShading_in(input, NULL, colors, cache, 0);
     }
@@ -2185,7 +2128,7 @@ void YglCacheQuadGrowShading(YglSprite *input, float *colors, YglCache *cache)
   else if (_Ygl->polygonmode == PERSPECTIVE_CORRECTION_PLAIN)
   {
     /* Pre-1.6.4: no distortion-driven subdivision, only degenerate quads. */
-    if (YglCheckTriangle(input->vertices))
+    if (Vdp1TessIsDegenerate(input->vertices))
     {
       YglTriangleGrowShading_in(input, NULL, colors, cache, 0);
     }
@@ -2210,7 +2153,7 @@ int YglQuadGrowShading(YglSprite *input, YglTexture *output, float *colors, YglC
   }
   else if (_Ygl->polygonmode == PERSPECTIVE_CORRECTION)
   {
-    if (YglCheckTriangle(input->vertices) || TessFormNeeded(input, colors))
+    if (Vdp1TessIsDegenerate(input->vertices) || Vdp1TessFormNeeded(input, colors != NULL))
     {
       return YglTriangleGrowShading_in(input, output, colors, c, 1);
     }
@@ -2219,7 +2162,7 @@ int YglQuadGrowShading(YglSprite *input, YglTexture *output, float *colors, YglC
   else if (_Ygl->polygonmode == PERSPECTIVE_CORRECTION_PLAIN)
   {
     /* Pre-1.6.4: no distortion-driven subdivision, only degenerate quads. */
-    if (YglCheckTriangle(input->vertices))
+    if (Vdp1TessIsDegenerate(input->vertices))
     {
       return YglTriangleGrowShading_in(input, output, colors, c, 1);
     }
@@ -2240,6 +2183,7 @@ void YglCacheTriangleGrowShading(YglSprite *input, float *colors, YglCache *cach
 
 int YglTriangleGrowShading_in(YglSprite *input, YglTexture *output, float *colors, YglCache *c, int cash_flg)
 {
+  ygl_vdp1area_add((int)input->w, (int)input->h);
   unsigned int x, y;
   YglProgram *program;
   int prg = PG_VFP1_GOURAUDSAHDING;
@@ -2359,7 +2303,7 @@ int YglTriangleGrowShading_in(YglSprite *input, YglTexture *output, float *color
     }
   }
 
-  /* With tess_count == 1 a degenerate quad (A==B, detected by YglCheckTriangle) splits
+  /* With tess_count == 1 a degenerate quad (A==B, detected by Vdp1TessIsDegenerate) splits
      into an area-less triangle A,B,C plus a valid A,C,D. The area-less one loses the upper
      right texture half including corner (1,0), and the lower left one is stretched over the
      full triangle area, giving wrong texture content rather than mere imprecision. The error
@@ -2369,32 +2313,7 @@ int YglTriangleGrowShading_in(YglSprite *input, YglTexture *output, float *color
      not affected: with a constant texture any subdivision is wasted work, so 1 (2 for
      Gouraud) is correct there. A minimum of 2 for textured polygons removes the 1<->2
      oscillation and limits the texture error to at most 12 %. */
-  int tess_count;
-  { static int ta = -1, tmin = -1;
-    if (ta < 0) { ta = 1;
-                  tmin = 2;
-                }
-    if (!ta) {
-      tess_count = YGL_TESS_COUNT;
-    } else if (input->w <= 1 && input->h <= 1) {
-      tess_count = (colors != NULL) ? 2 : 1;        /* flat color */
-    } else {
-      tess_count = YglGetOptimalTessCount(input->vertices);
-      if (tess_count < tmin) tess_count = tmin;     /* textured */
-    }
-    /* Error per cell is about |A-B+C-D|/(4 n^2) px, so n >= ceil(sqrt(|A-B+C-D|/2)) keeps it under half
-       a pixel. Capped at YGL_TESS_MAX. */
-    { const float *v = input->vertices;
-      const float ex = v[0] - v[2] + v[4] - v[6], ey = v[1] - v[3] + v[5] - v[7];
-      int nmin = (int)ceilf(sqrtf(sqrtf(ex * ex + ey * ey) * 0.5f));
-      if (nmin > YGL_TESS_MAX) nmin = YGL_TESS_MAX;
-      if (_Ygl->polygonmode == PERSPECTIVE_CORRECTION_PLAIN) {
-        /* Pre-1.6.4 grid: size-based only, no distortion floor. */
-      }
-      else if (_Ygl->polygonmode == PERSPECTIVE_CORRECTION && TessFormNeeded(input, colors))
-        tess_count = (nmin < 2) ? 2 : nmin;
-      else if (tess_count < nmin) tess_count = nmin;
-    } }
+  int tess_count = Vdp1TessGridSize(input, colors != NULL, _Ygl->polygonmode);
   float s_step = (float)(texv[2].s - texv[0].s) / (float)tess_count;
   float t_step = (float)(texv[2].t - texv[0].t) / (float)tess_count;
 
@@ -2549,6 +2468,7 @@ int YglTriangleGrowShading_in(YglSprite *input, YglTexture *output, float *color
 
 int YglQuadGrowShading_in(YglSprite *input, YglTexture *output, float *colors, YglCache *c, int cash_flg)
 {
+  ygl_vdp1area_add((int)input->w, (int)input->h);
   unsigned int x, y;
   YglProgram *program;
   texturecoordinate_struct *tmp;
@@ -3900,6 +3820,18 @@ void YglRenderVDP1(void)
   // YglUseProgramCached(); a stale cache would skip a required glUseProgram call.
   YglInvalidateProgramCache();
   FrameProfileAdd("YglRenderVDP1 start");
+  /* TEMPORARY probe state, flushed at the end of this field. */
+  static int _vdp1probe_on = -1;
+  static double _vdp1probe_draws, _vdp1probe_verts, _vdp1probe_sw, _vdp1probe_n;
+#ifdef __LIBRETRO__
+  if (_vdp1probe_on < 0) {
+    const char *_e = getenv("YAB_VDP1PROBE");
+    _vdp1probe_on = (_e != NULL) ? (_e[0] == '1') : (YAB_PROBE_DEFAULT_ON != 0);
+  }
+#else
+  _vdp1probe_on = 0;   /* probe exists for libretro runs only */
+#endif
+  _vdp1probe_draws = _vdp1probe_verts = _vdp1probe_sw = 0.0;
   YabThreadLock(_Ygl->mutex);
   _Ygl->vdp1_hasMesh = 0;
 
@@ -3962,6 +3894,7 @@ void YglRenderVDP1(void)
     {
       cprg = level->prg[j].prgid;
       YglUseProgramCached(level->prg[j].prg);
+      if (_vdp1probe_on) _vdp1probe_sw += 1.0;
     }
 
     if (level->prg[j].setupUniform)
@@ -3983,6 +3916,20 @@ void YglRenderVDP1(void)
         _Ygl->vdp1_hasMesh = 1;
       }
 
+      /* TEMPORARY probe: draws/vertices of the VDP1 pass, accumulated per field
+         (this function is called once per field) and printed every 240 fields,
+         with the same counters the Vulkan sprite pass reports. */
+      if (_vdp1probe_on) {
+        _vdp1probe_draws += 1.0;
+        _vdp1probe_verts += (double)(level->prg[j].currentQuad / 2);
+      }
+#ifdef YAB_GL_TINYSCISSOR
+      /* TEMPORARY probe: same binds, program switches and draws, fill clipped to
+         one pixel -- the counterpart of the Vulkan sprite-pass probe, so the two
+         backends' fill cost and state-change cost can be compared directly. */
+      glEnable(GL_SCISSOR_TEST);   /* YglRenderVDP1 disables it at the top */
+      glScissor(0, 0, 1, 1);
+#endif
       if (level->prg[j].prgid >= PG_VFP1_GOURAUDSAHDING_TESS)
       {
 #if defined(__XU4__)
@@ -4016,6 +3963,26 @@ void YglRenderVDP1(void)
   }
 
   _Ygl->sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+
+#ifdef __LIBRETRO__
+  if (_vdp1probe_on) {
+    _vdp1probe_n += 1.0;
+    static double ad_, av_, as_, an_;
+    ad_ += _vdp1probe_draws; av_ += _vdp1probe_verts; as_ += _vdp1probe_sw; an_ += 1.0;
+    if (((int)an_ % 240) == 0) {
+      LOG_INFO("vdp1probe: fields=%.0f draws=%.2f pipes=%.2f verts=%.0f",
+               an_, ad_ / an_, as_ / an_, av_ / an_);
+      ad_ = av_ = as_ = an_ = 0.0;
+    }
+  }
+  g_vdp1area_fields += 1.0;
+  if (g_vdp1area_on > 0 && ((int)g_vdp1area_fields % 240) == 0) {
+    LOG_INFO("vdp1area: fields=%.0f quads=%.1f px=%.0f",
+             g_vdp1area_fields, g_vdp1area_q / 240.0, g_vdp1area_px / 240.0);
+    g_vdp1area_q = 0.0;
+    g_vdp1area_px = 0.0;
+  }
+#endif
 
   glBindFramebuffer(GL_FRAMEBUFFER, _Ygl->default_fbo);
   glEnable(GL_DEPTH_TEST);
@@ -4279,6 +4246,12 @@ void YglUpdateVdp2Reg()
 }
 
 
+/* TEMPORARY probe (YAB_GL_AREA=1): full-screen VDP1 framebuffer composites,
+   counted where they are drawn so the Vulkan renderer's fb count has a
+   counterpart.  One call draws one full-screen quad (two on the cc-window
+   path that draws the surface twice). */
+static unsigned g_glarea_fbdraws;
+
 void YglRenderFrameBuffer(int from, int to)
 {
   GLint vertices[12];
@@ -4477,6 +4450,7 @@ void YglRenderFrameBuffer(int from, int to)
     glVertexAttribPointer(_Ygl->renderfb.vertexp, 2, GL_INT, GL_FALSE, 0, (GLvoid *)vertices);
     glVertexAttribPointer(_Ygl->renderfb.texcoordp, 2, GL_FLOAT, GL_FALSE, 0, (GLvoid *)texcord);
     glDrawArrays(GL_TRIANGLES, 0, 6);
+    g_glarea_fbdraws++;
 
     glDepthFunc(GL_GREATER);
     glDisable(GL_BLEND);
@@ -4520,6 +4494,7 @@ void YglRenderFrameBuffer(int from, int to)
     glVertexAttribPointer(_Ygl->renderfb.vertexp, 2, GL_INT, GL_FALSE, 0, (GLvoid *)vertices);
     glVertexAttribPointer(_Ygl->renderfb.texcoordp, 2, GL_FLOAT, GL_FALSE, 0, (GLvoid *)texcord);
     glDrawArrays(GL_TRIANGLES, 0, 6);
+    g_glarea_fbdraws++;
 
     glDepthFunc(GL_GEQUAL);
     glEnable(GL_BLEND);
@@ -4565,6 +4540,7 @@ void YglRenderFrameBuffer(int from, int to)
   glVertexAttribPointer(_Ygl->renderfb.vertexp, 2, GL_INT, GL_FALSE, 0, (GLvoid *)vertices);
   glVertexAttribPointer(_Ygl->renderfb.texcoordp, 2, GL_FLOAT, GL_FALSE, 0, (GLvoid *)texcord);
   glDrawArrays(GL_TRIANGLES, 0, 6);
+  g_glarea_fbdraws++;
 
 #if 0
    if (is_addcolor == 1){
@@ -4683,6 +4659,24 @@ static void EdgeBlack(int gw, int gh)
   glDisable(GL_SCISSOR_TEST);
 }
 
+/* TEMPORARY probe (YAB_GL_AREA=1): the same per-field draw/quad/area
+   accounting the Vulkan renderer prints, so the two fill factors are
+   comparable.  The quad positions are already in screen pixels. */
+static int g_glarea_on = -1;
+static double g_glarea_area;
+static unsigned g_glarea_draws, g_glarea_quads, g_glarea_fields;
+static float g_glarea_bb[4];   /* xmin, ymin, xmax, ymax over the window */
+static double g_glarea_byid[256];
+/* Per-layer breakdown: the program's id is the VDP2 layer (0..3 = NBG0..NBG3,
+   4 = RBG0), so the same layer can be found in the Vulkan renderer's table. */
+static double g_glarea_byidL[8][256];
+/* TEMPORARY probes (skiplayers / skipfb / skipback): drop one draw group of
+   the field to attribute the GPU time it costs.  The names are shared with the
+   Vulkan renderer, so the same bucket can be dropped on either side. */
+static int g_glskip_layers = -1;
+static float g_glarea_sample[3][4];
+static int g_glarea_ns;
+
 void YglRender(void)
 {
   YglLevel *level;
@@ -4715,6 +4709,11 @@ void YglRender(void)
   // the start of YglRenderVDP1): second guard at the VDP1 sprites -> VDP2 composition boundary.
   YglInvalidateProgramCache();
   FrameProfileAdd("YglRender start");
+
+  { const char *e = getenv("YAB_GL_AREA");
+    if (g_glarea_on < 0) g_glarea_on = (e != NULL && e[0] == '1');
+    if (g_glarea_on) g_glarea_fields++; }
+  if (g_glskip_layers < 0) g_glskip_layers = yab_probe_flag("skiplayers");
 
   if ((Vdp2TvmdForRender() & 0x8000) == 0)
   {
@@ -4781,7 +4780,7 @@ void YglRender(void)
     glScissor(0, 0, _Ygl->width, _Ygl->height);
   }
 
-  if ((fixVdp2Regs->BKTAU & 0x8000) != 0)
+  if ((fixVdp2Regs->BKTAU & 0x8000) != 0 && !yab_probe_flag("skipback"))
   {
     YglDrawBackScreen(GlWidth, GlHeight);
   }
@@ -4850,7 +4849,7 @@ void YglRender(void)
         glEnable(GL_BLEND);
         glBlendFunc(blendfunc_src, blendfunc_dst);
 
-        if (Vdp1External.disptoggle & 0x01)
+        if ((Vdp1External.disptoggle & 0x01) && !yab_probe_flag("skipfb"))
         {
           YglRenderFrameBuffer(from, to);
         }
@@ -4946,7 +4945,38 @@ void YglRender(void)
           {
             glVertexAttribPointer(level->prg[j].vaid, 4, GL_FLOAT, GL_FALSE, 0, level->prg[j].vertexAttribute);
           }
-          glDrawArrays(GL_TRIANGLES, 0, level->prg[j].currentQuad / 2);
+          if (!g_glskip_layers) glDrawArrays(GL_TRIANGLES, 0, level->prg[j].currentQuad / 2);
+
+          if (g_glarea_on == 1) {
+            const int nq = level->prg[j].currentQuad / 12;
+            const float *q = level->prg[j].quads;
+            for (int k = 0; k < nq; k++) {
+              const float *v = q + k * 12;
+              float x0 = v[0], x1 = v[0], y0 = v[1], y1 = v[1];
+              for (int t = 1; t < 6; t++) {
+                const float x = v[t * 2], y = v[t * 2 + 1];
+                if (x < x0) x0 = x; if (x > x1) x1 = x;
+                if (y < y0) y0 = y; if (y > y1) y1 = y;
+              }
+              { const double a_ = (double)(x1 - x0) * (double)(y1 - y0);
+                g_glarea_area += a_;
+                { const int id_ = (int)level->prg[j].prgid;
+                  int lay_ = (int)level->prg[j].id;
+                  if (lay_ < 0 || lay_ > 7) lay_ = 7;
+                  if (id_ >= 0 && id_ < 256) g_glarea_byid[id_] += a_;
+                  if (id_ >= 0 && id_ < 256) g_glarea_byidL[lay_][id_] += a_; } }
+              if (g_glarea_ns == 0) { g_glarea_bb[0] = x0; g_glarea_bb[1] = y0; g_glarea_bb[2] = x1; g_glarea_bb[3] = y1; }
+              if (x0 < g_glarea_bb[0]) g_glarea_bb[0] = x0;
+              if (y0 < g_glarea_bb[1]) g_glarea_bb[1] = y0;
+              if (x1 > g_glarea_bb[2]) g_glarea_bb[2] = x1;
+              if (y1 > g_glarea_bb[3]) g_glarea_bb[3] = y1;
+              if (g_glarea_ns < 3) { g_glarea_sample[g_glarea_ns][0] = x0; g_glarea_sample[g_glarea_ns][1] = y0;
+                                     g_glarea_sample[g_glarea_ns][2] = x1; g_glarea_sample[g_glarea_ns][3] = y1;
+                                     g_glarea_ns++; }
+            }
+            g_glarea_draws++;
+            g_glarea_quads += (unsigned)nq;
+          }
 
           if (level->prg[j].bwin0 != 0 || level->prg[j].bwin1 != 0 || level->prg[j].bwinsp != 0 || (level->prg[j].blendmode != VDP2_CC_NONE && ccwindow))
           {
@@ -4972,6 +5002,28 @@ void YglRender(void)
     {
       YglRenderFrameBuffer(from, 8);
     }
+  }
+
+  if (g_glarea_on == 1 && (g_glarea_fields % 60) == 0) {
+    const double px = (double)_Ygl->rwidth * (double)_Ygl->rheight;
+    fprintf(stderr, "glarea: n=%u draws=%.1f quads=%.0f area=%.2f screens fb=%.2f (%dx%d) bbox=%.0f,%.0f-%.0f,%.0f q0=%.0f,%.0f-%.0f,%.0f\n",
+            g_glarea_fields, g_glarea_draws / 60.0, g_glarea_quads / 60.0,
+            px > 0.0 ? g_glarea_area / 60.0 / px : 0.0, g_glarea_fbdraws / 60.0,
+            _Ygl->rwidth, _Ygl->rheight,
+            g_glarea_bb[0], g_glarea_bb[1], g_glarea_bb[2], g_glarea_bb[3],
+            g_glarea_sample[0][0], g_glarea_sample[0][1], g_glarea_sample[0][2], g_glarea_sample[0][3]);
+    g_glarea_area = 0.0;
+    g_glarea_draws = g_glarea_quads = g_glarea_fbdraws = 0;
+    g_glarea_ns = 0;
+    { fprintf(stderr, "gldraw:");
+      for (int lay_ = 0; lay_ < 8; lay_++)
+        for (int i_ = 0; i_ < 256; i_++)
+          if (px > 0.0 && g_glarea_byidL[lay_][i_] > px * 0.005)
+            fprintf(stderr, " L%d:%d=%.2f", lay_, i_, g_glarea_byidL[lay_][i_] / 60.0 / px);
+      fprintf(stderr, "\n");
+      for (int lay_ = 0; lay_ < 8; lay_++)
+        for (int i_ = 0; i_ < 256; i_++) g_glarea_byidL[lay_][i_] = 0.0;
+      for (int i_ = 0; i_ < 256; i_++) g_glarea_byid[i_] = 0.0; }
   }
 
   if ((fixVdp2Regs->SDCTL & 0xFF) != 0 || _Ygl->msb_shadow_count_[_Ygl->readframe] != 0)
@@ -5034,10 +5086,15 @@ render_finish:
   glDisable(GL_SCISSOR_TEST);
   glDisable(GL_STENCIL_TEST);
   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+#ifndef __LIBRETRO__
+  /* Standalone OSD: the libretro port hands messages to the front end and never
+     initialises OSD (OSDInit is only called by the standalone front ends), so
+     this call and the overlay are dead there. */
   OSDDisplayMessages(NULL, 0, 0);
   /* RetroAchievements message, drawn every frame independent of the FPS OSD
      (defined only in the retro_arena build) */
   if (OSDNanovgDrawRAOverlay) OSDNanovgDrawRAOverlay();
+#endif
 
   /* GPU backlog measurement that does not change the flow: set a fence at the end of the
      frame and only poll it (timeout 0) in the following frames; if it is still unsignaled,
@@ -5272,7 +5329,7 @@ void YglRenderDestinationAlpha(void)
       {
         glDisable(GL_BLEND);
       }
-      if (Vdp1External.disptoggle & 0x01)
+      if ((Vdp1External.disptoggle & 0x01) && !yab_probe_flag("skipfb"))
       {
         YglRenderFrameBuffer(from, to);
       }
@@ -5347,6 +5404,23 @@ void YglRenderDestinationAlpha(void)
           glVertexAttribPointer(level->prg[j].vaid, 4, GL_FLOAT, GL_FALSE, 0, level->prg[j].vertexAttribute);
         }
         glDrawArrays(GL_TRIANGLES, 0, level->prg[j].currentQuad / 2);
+
+        if (g_glarea_on == 1) {
+          const int nq = level->prg[j].currentQuad / 12;
+          const float *q = level->prg[j].quads;
+          for (int k = 0; k < nq; k++) {
+            const float *v = q + k * 12;
+            float x0 = v[0], x1 = v[0], y0 = v[1], y1 = v[1];
+            for (int t = 1; t < 6; t++) {
+              const float x = v[t * 2], y = v[t * 2 + 1];
+              if (x < x0) x0 = x; if (x > x1) x1 = x;
+              if (y < y0) y0 = y; if (y > y1) y1 = y;
+            }
+            g_glarea_area += (double)(x1 - x0) * (double)(y1 - y0);
+          }
+          g_glarea_draws++;
+          g_glarea_quads += (unsigned)nq;
+        }
 
         if (level->prg[j].bwin0 != 0 || level->prg[j].bwin1 != 0 || level->prg[j].bwinsp != 0 || (level->prg[j].blendmode != VDP2_CC_NONE && ccwindow))
         {

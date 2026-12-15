@@ -55,9 +55,31 @@ class Vdp1Renderer {
   };
   struct OffscreenPass {
     int32_t width, height;
+    /* Two variants of the same pass, differing only in the colour load op:
+       renderPass loads what the slot holds (used for the field whose CPU-written
+       frame buffer was blitted into it), renderPassClear starts every other
+       field from transparent black.  Carrying the colour across fields left
+       VDP1 trails on screen (a Sonic Jam demo kept its "ZONE 1 / ACT 1" card and
+       a trail behind every moving sprite); clearing each field reproduces the
+       GL output, which is what the other backends are compared against.  The
+       game's own erase command keeps its own pass on the slot that is on
+       display (see erase()): folding it into this pass moved it one field later
+       and made the bottom line of a boot screen blink at 30 Hz.  The
+       attachments, their formats, the subpass layouts and the clear values are
+       identical, so one set of pipelines serves both. */
     VkFramebuffer frameBuffer[2];
+    VkFramebuffer frameBufferClear[2];
+    /* The same colour attachment without a depth/stencil one, for the fields
+       that need no user clip: the system clip becomes a scissor rectangle and
+       the stencil mask is never read (it cost 38.8% of the VDP1 pass to keep the
+       attachments).  Its attachment set differs from the two passes above, so it
+       is not compatible with them and the sprite pipelines need a variant per
+       program id (VdpPipeline::getGraphicsPipeline). */
+    VkRenderPass renderPassNoDepth;
+    VkFramebuffer frameBufferNoDepth[2];
     FrameBufferAttachment color[2], depth;
     VkRenderPass renderPass;
+    VkRenderPass renderPassClear;
     VkSampler sampler;
     VkDescriptorImageInfo descriptor;
   } offscreenPass;
@@ -72,6 +94,9 @@ class Vdp1Renderer {
   };
 
 public:
+
+  /* Shader-table enumeration: writes the clear pass's two texts to the dump. */
+  void dumpShaderTexts();
   Vdp1Renderer(int width, int height, VIDVulkan * vulkan);
   ~Vdp1Renderer();
 
@@ -122,15 +147,35 @@ public:
 
   void readFrameBuffer(u32 type, u32 addr, void * out);
 
+  /* The field's vertex/texture uploads are submitted from tm->updateTextureImage()
+     at drawEnd; waiting them is part of the field boundary (VIDVulkan::Sync). */
+  void waitUploads();
+
   void writeFrameBuffer(u32 type, u32 addr, u32 val);
 
   int getMsbShadowCount() {
     return msbShadowCount[readframe];
   }
 
+  /* True when this field's sprites can land inside the [from,to] VDP2 priority
+     band, i.e. when compositing the VDP1 frame buffer into that band is not a
+     no-op.  The composite program discards every fragment whose sprite priority
+     falls outside the band, so drawing a band with no sprites in it costs a
+     full-screen pass for nothing; the GLES path returns early from
+     YglRenderFrameBuffer on the same test. */
+  bool hasSpritePriorityIn(int from, int to) const {
+    return !(vdp1_maxpri < from || vdp1_minpri > to);
+  }
+
   void setPolygonMode(POLYGONMODE p) {
     proygonMode = p;
   }
+
+  /* Drop the pipeline set; the ids are rebuilt on demand.  Called when the
+     polygon mode changes, because the VDP1 objects pick their shader pair in the
+     constructor (and, with the shared pipeline per id, a new object would
+     otherwise keep borrowing the pipeline built for the old pair). */
+  void discardPipelines();
 
 protected:
 
@@ -139,8 +184,14 @@ protected:
   VertexManager  * vm;
   VdpPipelineFactory * pipleLineFactory;
 
-  int readframe = 0;
-  int drawframe = 1;
+  /* Same convention as YglInit(): drawframe is the VDP1 frame being drawn and
+     tracks Vdp1External.current_frame (both start at 0 and toggle on every
+     Vdp1FrameChange); readframe is the frame VDP2 displays.  Starting the pair
+     the other way round made the displayed slot the one the game keeps drawing
+     into (and, with a frozen frame-buffer swap, one field of the loading
+     sequence showed the buffer being redrawn: a one-frame flash). */
+  int readframe = 1;
+  int drawframe = 0;
 
   VdpPipeline *currentPipeLine = nullptr;
 
@@ -149,6 +200,15 @@ protected:
 
   vector<VdpPipeline*> piplelines;
 
+  /* Slot the CPU-written frame buffer was blitted into during this field, or -1.
+     drawEnd() skips the per-field clear when it is the slot being drawn. */
+  int cpuBlitTarget = -1;
+
+  /* Set when a sprite of this field carries a user clip (CMDPMOD bits 9-10).
+     Only then does the field need the stencil attachment: without a user clip
+     the system clip is one rectangle and the pass runs with a scissor instead. */
+  bool fieldNeedsStencil = false;
+
   void createCommandPool();
   VkCommandPool _command_pool = VK_NULL_HANDLE;
   std::vector<VkCommandBuffer> _command_buffers;
@@ -156,6 +216,14 @@ protected:
 
   VkCommandBuffer getNextCommandBuffer() {
     VkCommandBuffer rtn = _command_buffers[_current_command_buffer];
+#ifdef __LIBRETRO__
+    /* Handed out again after ~16 fields (a field takes one or two of the 32),
+       while the front end's image ring bounds how far the CPU can run ahead of
+       the GPU to about three fields -- so this buffer has finished executing and
+       is reset on its own instead of resetting the whole pool, which would
+       discard buffers that may still be pending. */
+    vkResetCommandBuffer(rtn, 0);
+#endif
     _current_command_buffer += 1;
     if (_current_command_buffer >= _command_buffers.size()) {
       _current_command_buffer = 0;
@@ -169,8 +237,11 @@ protected:
 
   VkSubmitInfo submitInfo;
 
-  s16 localX;
-  s16 localY;
+  /* The VDP1 local coordinate lives in Vdp1Regs (localX/localY), the same place
+     the GLES renderer keeps it and the state file carries it.  A private copy
+     here would be written by LocalCoordinate() and read by the draw calls, but
+     Vdp1SaveState() only writes Vdp1Regs, so a state saved by this backend
+     would hand the next loader a stale origin and shift every sprite. */
 
   void createUniformBuffer();
   void prepareOffscreen();
@@ -206,8 +277,6 @@ protected:
 
   VkBuffer _vertexBuffer;
   VkDeviceMemory _vertexBufferMemory;
-  VkBuffer _indexBuffer;
-  VkDeviceMemory _indexBufferMemory;
   VkBuffer _clearUniformBuffer;
   VkDeviceMemory _clearUniformBufferMemory;
   VkDescriptorSet _descriptorSet;
@@ -237,6 +306,11 @@ protected:
   VkDeviceMemory writeDeviceImageMemory = VK_NULL_HANDLE;
   VkImage writeImage = VK_NULL_HANDLE;
   VkDeviceMemory writeImageMemory = VK_NULL_HANDLE;
+  /* The host writes writeImage through mapped memory and the copy that follows
+     uses it as a transfer source; the layout it is actually in has to be
+     tracked so the barrier on it does not lie (UNDEFINED while it still has
+     never been submitted, TRANSFER_SRC_OPTIMAL afterwards). */
+  VkImageLayout writeImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   int writeWidth = -1;
   int writeHeight = -1;
 
@@ -244,6 +318,15 @@ protected:
 
   int msbShadowCount[2] = {};
 
-  POLYGONMODE proygonMode;
+  /* Sprites of the field being drawn: the lowest/highest priority any entry of
+     the PRIS block selects.  Set in drawStart from the render snapshot. */
+  int vdp1_maxpri = 0;
+  int vdp1_minpri = 7;
+
+  /* Set from the video core's polygon mode.  It used to be left uninitialised
+     until a mode *change* arrived, so the first renderer of a session ran the
+     subdivision decision on stack garbage whenever the configured mode already
+     equalled the VIDVulkan default. */
+  POLYGONMODE proygonMode = PERSPECTIVE_CORRECTION;
 
 };

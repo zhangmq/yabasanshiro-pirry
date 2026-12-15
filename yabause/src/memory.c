@@ -49,6 +49,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include <sys/stat.h>
 #include <ctype.h>
 
+#include "libretro/log.h"
 #include "memory.h"
 #ifdef __LIBRETRO__
 #include "peripheral.h"   /* ST-V IOGA (JAMMA) port hooks */
@@ -1479,38 +1480,78 @@ void FormatBackupRam(void *mem, u32 size)
 
 //////////////////////////////////////////////////////////////////////////////
 
+/* Large enough for the biggest state the engine writes: an ST-V title with all
+   of work RAM, VRAM and the backup RAM reached 4,874,633 bytes.  Saves bigger
+   than this fail with the fmemopen error rather than truncating. */
+#define YAB_STATE_BUFFER_MAX (16u << 20)
+
+size_t YabSaveStateBufferMax(void)
+{
+   return (size_t)YAB_STATE_BUFFER_MAX;
+}
+
 int YabSaveStateBuffer(void ** buffer, size_t * size)
 {
    FILE * fp;
    int status;
-   size_t num_read = 0;
+   char *mem = NULL;
+   size_t len = 0;
 
    if (buffer != NULL) *buffer = NULL;
    *size = 0;
 
-   fp = tmpfile();
+   /* tmpfile() has no writable /tmp on Android: it returns NULL there, and the
+      writer aborted on the null FILE* under FORTIFY (the libretro save-state
+      path is exactly this function).  A fixed memory buffer via fmemopen()
+      replaces it: unlike open_memstream(), a seekable fixed buffer supports the
+      seek-back-and-patch the chunk writers do (open_memstream lost those writes
+      and produced a state with a valid header and no chunks). */
+   mem = (char *)calloc(1, YAB_STATE_BUFFER_MAX);
+   if (mem == NULL)
+      return -1;
+
+   fp = fmemopen(mem, YAB_STATE_BUFFER_MAX, "w+");
+   if (fp == NULL)
+   {
+      LOG_WARN("YabSaveStateBuffer: fmemopen(w+) failed");
+      free(mem);
+      return -1;
+   }
 
    ScspLockThread();
    status = YabSaveStateStream(fp);
    ScspUnLockThread();
 
+   if (status == 0 && (fflush(fp) != 0 || ferror(fp)))
+   {
+      LOG_WARN("YabSaveStateBuffer: flush/ferror after write");
+      status = -1;
+   }
+
+   if (status == 0)
+   {
+      if (fseek(fp, 0, SEEK_END) == 0)
+         len = (size_t)ftell(fp);
+      else {
+         LOG_WARN("YabSaveStateBuffer: fseek(END) failed");
+         status = -1;
+      }
+   }
+   fclose(fp);
+
    if (status != 0)
    {
-      fclose(fp);
+      LOG_WARN("YabSaveStateBuffer: stream returned %d", status);
+      free(mem);
       return status;
    }
 
-   fseek(fp, 0, SEEK_END);
-   *size = ftell(fp);
-   fseek(fp, 0, SEEK_SET);
-
+   LOG_INFO("YabSaveStateBuffer: wrote %u bytes", (unsigned)len);
+   *size = len;
    if (buffer != NULL)
-   {
-      *buffer = malloc(*size);
-      num_read = fread(*buffer, 1, *size, fp);
-   }
-
-   fclose(fp);
+      *buffer = mem;
+   else
+      free(mem);
    return 0;
 }
 
@@ -1555,6 +1596,8 @@ int YabSaveState(const char *filename)
 int YabSaveStateStream(FILE *fp)
 {
    u32 i;
+   if (fp == NULL)
+      return -1;
    int offset;
    IOCheck_struct check;
    u8 *buf;
@@ -1683,10 +1726,17 @@ int YabLoadStateBuffer(const void * buffer, size_t size)
    FILE * fp;
    int status;
 
-   fp = tmpfile();
-   fwrite(buffer, 1, size, fp);
+   if (buffer == NULL || size == 0)
+      return -1;
 
-   fseek(fp, 0, SEEK_SET);
+   /* fmemopen, not tmpfile(): same reason as YabSaveStateBuffer -- Android has
+      no writable /tmp, and tmpfile() returned NULL there. */
+   fp = fmemopen((void *)buffer, size, "rb");
+   if (fp == NULL)
+   {
+      LOG_WARN("YabLoadStateBuffer: fmemopen failed (%u bytes)", (unsigned)size);
+      return -1;
+   }
 
    ScspLockThread();
    status = YabLoadStateStream(fp);
@@ -1724,6 +1774,8 @@ int YabLoadState(const char *filename)
 
 int YabLoadStateStream(FILE *fp)
 {
+   if (fp == NULL)
+      return -1;
    /* collect the pending VBlank token before the state is overwritten,
       otherwise the next join hangs (see vdp2.cpp) */
    { extern void Vdp2DrainPendingVIN(void); Vdp2DrainPendingVIN(); }
@@ -1754,6 +1806,7 @@ int YabLoadStateStream(FILE *fp)
 
    if (strncmp(id, "YSS", 3) != 0)
    {
+      LOG_INFO("state: bad signature %02x %02x %02x", (unsigned char)id[0], (unsigned char)id[1], (unsigned char)id[2]);
       return -2;
    }
 
@@ -1792,11 +1845,16 @@ int YabLoadStateStream(FILE *fp)
       return -3;
    }
 
-   // Make sure size variable matches actual size minus header
+   // Make sure the payload the header announces fits in what we were given.
+   // A front end may hand the state back in a buffer that is not the exact same
+   // length as the one it was written into (RetroArch's RZIP container returns
+   // 2097172 bytes for a 2097200-byte buffer here), so require "fits", not
+   // "equals": the chunks carry their own sizes and trailing bytes are ignored.
    fseek(fp, 0, SEEK_END);
 
-   if (size != (ftell(fp) - headersize))
+   if (size > (ftell(fp) - headersize))
    {
+      LOG_INFO("state: size %d > file %ld - header %d", size, (long)ftell(fp), headersize);
       return -2;
    }
    fseek(fp, headersize, SEEK_SET);
@@ -1807,6 +1865,7 @@ int YabLoadStateStream(FILE *fp)
    if (StateCheckRetrieveHeader(fp, "CART", &version, &chunksize) != 0)
    {
       // Revert back to old state here
+      LOG_INFO("state: chunk CART missing");
       return -3;
    }
    CartLoadState(fp, version, chunksize);
@@ -1814,6 +1873,7 @@ int YabLoadStateStream(FILE *fp)
    if (StateCheckRetrieveHeader(fp, "CS2 ", &version, &chunksize) != 0)
    {
       // Revert back to old state here
+      LOG_INFO("state: chunk CS2 missing");
       return -3;
    }
    Cs2LoadState(fp, version, chunksize);
@@ -1821,6 +1881,7 @@ int YabLoadStateStream(FILE *fp)
    if (StateCheckRetrieveHeader(fp, "MSH2", &version, &chunksize) != 0)
    {
       // Revert back to old state here
+      LOG_INFO("state: chunk MSH2 missing");
       return -3;
    }
    SH2LoadState(MSH2, fp, version, chunksize);
@@ -1828,6 +1889,7 @@ int YabLoadStateStream(FILE *fp)
    if (StateCheckRetrieveHeader(fp, "SSH2", &version, &chunksize) != 0)
    {
       // Revert back to old state here
+      LOG_INFO("state: chunk SSH2 missing");
       return -3;
    }
    SH2LoadState(SSH2, fp, version, chunksize);
@@ -1835,6 +1897,7 @@ int YabLoadStateStream(FILE *fp)
    if (StateCheckRetrieveHeader(fp, "SCSP", &version, &chunksize) != 0)
    {
       // Revert back to old state here
+      LOG_INFO("state: chunk SCSP missing");
       return -3;
    }
    SoundLoadState(fp, version, chunksize);
@@ -1842,6 +1905,7 @@ int YabLoadStateStream(FILE *fp)
    if (StateCheckRetrieveHeader(fp, "SCU ", &version, &chunksize) != 0)
    {
       // Revert back to old state here
+      LOG_INFO("state: chunk SCU missing");
       return -3;
    }
    ScuLoadState(fp, version, chunksize);
@@ -1849,6 +1913,7 @@ int YabLoadStateStream(FILE *fp)
    if (StateCheckRetrieveHeader(fp, "SMPC", &version, &chunksize) != 0)
    {
       // Revert back to old state here
+      LOG_INFO("state: chunk SMPC missing");
       return -3;
    }
    SmpcLoadState(fp, version, chunksize);
@@ -1856,6 +1921,7 @@ int YabLoadStateStream(FILE *fp)
    if (StateCheckRetrieveHeader(fp, "VDP1", &version, &chunksize) != 0)
    {
       // Revert back to old state here
+      LOG_INFO("state: chunk VDP1 missing");
       return -3;
    }
    Vdp1LoadState(fp, version, chunksize);
@@ -1863,6 +1929,7 @@ int YabLoadStateStream(FILE *fp)
    if (StateCheckRetrieveHeader(fp, "VDP2", &version, &chunksize) != 0)
    {
       // Revert back to old state here
+      LOG_INFO("state: chunk VDP2 missing");
       return -3;
    }
    Vdp2LoadState(fp, version, chunksize);

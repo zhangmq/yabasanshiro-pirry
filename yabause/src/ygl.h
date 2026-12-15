@@ -95,8 +95,14 @@ extern "C" {
 #define GL_TESS_CONTROL_SHADER            0x8E88
 #endif
 
+#if !(defined(__ANDROID__) && defined(__LIBRETRO__))
 typedef void(*PFNGLPATCHPARAMETERIPROC) (GLenum pname, GLint value);
 extern PFNGLPATCHPARAMETERIPROC glPatchParameteri;
+#endif
+/* Android+libretro: the NDK's <GLES3/gl32.h> declares glPatchParameteri() as a
+   function and also defines the PFN type, so no variable of that name may be
+   declared here.  The core's GL loader (libretro/ygl_glproc.h) maps the name to
+   the resolved pointer the core actually calls, like every other entry point. */
 
 #define GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT 0x00000001
 #define GL_ELEMENT_ARRAY_BARRIER_BIT      0x00000002
@@ -174,8 +180,14 @@ extern PFNGLPATCHPARAMETERIPROC glPatchParameteri;
 #define GL_TESS_CONTROL_SHADER            0x8E88
 #endif
 
+#if !(defined(__ANDROID__) && defined(__LIBRETRO__))
 typedef void(*PFNGLPATCHPARAMETERIPROC) (GLenum pname, GLint value);
 extern PFNGLPATCHPARAMETERIPROC glPatchParameteri;
+#endif
+/* Android+libretro: the NDK's <GLES3/gl32.h> declares glPatchParameteri() as a
+   function and also defines the PFN type, so no variable of that name may be
+   declared here.  The core's GL loader (libretro/ygl_glproc.h) maps the name to
+   the resolved pointer the core actually calls, like every other entry point. */
 
 #define GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT 0x00000001
 #define GL_ELEMENT_ARRAY_BARRIER_BIT      0x00000002
@@ -199,7 +211,13 @@ extern PFNGLMEMORYBARRIERPROC glMemoryBarrier;
     #include <OpenGL/gl3.h>
 
 #else // Linux?
-    #if defined(_OGL3_)
+    #if defined(__LIBRETRO__) && defined(YAB_GL_DESKTOP)
+        /* Desktop libretro build: the front end owns the context and every
+           entry point is resolved at run time (ygl_glproc.h below), so a
+           desktop GL header would only declare the same names twice.  The
+           ES 3.2 header that ygl_glproc.h pulls in supplies the types and
+           constants; the renderer itself is compiled for desktop GL. */
+    #elif defined(_OGL3_)
         #define GL_GLEXT_PROTOTYPES 1
         #define GLX_GLXEXT_PROTOTYPES 1
         //#include <GL/glew.h>
@@ -342,12 +360,15 @@ int YglIsCached(YglTextureManager * tm, u64, YglCache *);
 void YglCacheAdd(YglTextureManager * tm, u64, YglCache *);
 void YglCacheReset(YglTextureManager * tm);
 void YglCacheSetSource(u32 srcaddr, u32 srclen, u32 srcaddr2, u32 srclen2, int unit);
+int YglRangeCleanFor(int unit, u32 srcaddr, u32 srclen, u32 gen);
 extern u32 g_vdp2_char_bank_mask;
 void YglCacheSetCharBankMask(u32 mask);
 void YglTMDirtyRect(YglTextureManager * tm, int y, int h);
 void YglTMRequestFlush(void);
 int  YglTMFlushRequested(void);
 extern int g_texcache_persist;
+void YabSetTexcachePersist(int on);
+int  YabGetTexcachePersist(void);
 
 #define VDP1_COLOR_CL_REPLACE 0x00
 #define VDP1_COLOR_CL_SHADOW 0x10
@@ -888,7 +909,11 @@ int YglCleanUpWindow(YglProgram * prg);
 void YglEraseWriteVDP1();
 void YglFrameChangeVDP1();
 
-#if !defined(__APPLE__) && !defined(__ANDROID__) && !defined(_USEGLEW_) && !defined(_OGLES3_) && !defined(NX)
+/* Desktop builds that link GLEW-less entry points themselves (standalone)
+   declare them here.  A libretro build never does: every one of these names is
+   already a resolved pointer from ygl_glproc.h, which the names below would
+   redeclare as different symbols. */
+#if !defined(__LIBRETRO__) && !defined(__APPLE__) && !defined(__ANDROID__) && !defined(_USEGLEW_) && !defined(_OGLES3_) && !defined(NX)
 
 extern GLuint (STDCALL *glCreateProgram)(void);
 extern GLuint (STDCALL *glCreateShader)(GLenum);

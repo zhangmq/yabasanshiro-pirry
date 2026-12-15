@@ -407,6 +407,7 @@ extern Vdp2Internal_struct Vdp2Internal;
 extern s64 lastticks;   /* signed, see vdp2.cpp */
 extern int vdp2_is_odd_frame;
 extern Vdp2 Vdp2Lines[270];
+extern Vdp2 * Vdp2LinesRender;   /* live array, or the VBlank-OUT snapshot */
 
 struct CellScrollData
 {
@@ -465,6 +466,8 @@ void VdpResume(void);
 void VDP2SetFrameLimit(int mode);
 
 Vdp2 * Vdp2RestoreRegs(int line, Vdp2* lines);
+/* YAB_VDP2_FORCE=mz:0x...,cc:0x... : override MZCTL / CCCTL blur bits for tests. */
+void Vdp2ApplyDebugOverrides(Vdp2 * regs);
 
 #include "threads.h"
 void * VdpProc( void *arg );
