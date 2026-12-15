@@ -575,11 +575,25 @@ void Vdp2ModeChanged(int native_w, int native_h)
    if (native_w <= 0 || native_h <= 0)
       return;
 
+   if (hw_is_vulkan) {
+      /* The Vulkan renderer only takes the new extent in Window::resize(),
+         which this port runs at the next field boundary
+         (core_apply_resolution).  Publishing the size here would tell the
+         front end about a rectangle the image does not have yet, so record
+         the pending change and let core_apply_resolution() publish it after
+         the resize, in the same field as the rebuilt image. */
+      if (native_w != game_width || native_h != game_height)
+         g_mode_pending = 1;
+      return;
+   }
+
    field_width  = native_w;
    field_height = native_h;
 
-   _Ygl->screen_width  = native_w;
-   _Ygl->screen_height = native_h;
+   if (_Ygl != NULL) {
+      _Ygl->screen_width  = native_w;
+      _Ygl->screen_height = native_h;
+   }
    GlWidth  = native_w;
    GlHeight = native_h;
 
@@ -618,6 +632,11 @@ static void core_apply_resolution(void)
       VIDCore->Resize(0, 0, (unsigned)nw, (unsigned)nh, 1, FULL);
       game_width  = nw;
       game_height = nh;
+      /* The slot images the front end samples are rebuilt by that resize;
+         record the size now so retro_run() publishes the size of the frame
+         it is about to hand over (Vdp2ModeChanged() only flags the change). */
+      field_width  = nw;
+      field_height = nh;
       return;
    }
 
@@ -1418,6 +1437,16 @@ void LibretroEngineContextReset(void)
          const char *pl = getenv("YAB_PERLINE");
          if (pl != NULL && pl[0] == '0') {
             LOG_INFO("per-line: disabled by YAB_PERLINE=0 (deciline throughout)");
+         } else if (pl != NULL && pl[0] == '2') {
+            /* Test knob: per-line from the very first field, with no wall-clock
+               switch.  The timed switch depends on how many seconds of host
+               time have passed since VDP1 started drawing, so two runs can
+               change slicing at different emulated fields and diverge; a
+               field-by-field comparison has to pin the slicer from the start.
+               The shipping path below (timed switch) stays the default. */
+            g_perline_requested = 0;
+            YabauseSetDecilineMode(0);
+            LOG_INFO("per-line: pinned from the first field (YAB_PERLINE=2)");
          } else {
             g_perline_requested = 1;
             YabauseSetDecilineMode(1);
