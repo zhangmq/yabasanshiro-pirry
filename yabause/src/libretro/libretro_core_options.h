@@ -119,7 +119,7 @@ static struct retro_core_option_v2_definition option_defs_us[] = {
       "yabasanshiro_rbg_resolution_mode",
       "RBG Resolution Mode",
       NULL,
-      "Rotated background (RBG0) resolution.",
+      "Internal rotated-background (RBG0) texture resolution; the output frame size follows Resolution Mode.",
       NULL,
       "video",
       {

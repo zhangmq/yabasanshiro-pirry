@@ -1165,6 +1165,9 @@ static void yab_options_apply(void)
 
    if (opt_rbg_resolution_mode != applied_rbg_res) {
       applied_rbg_res = opt_rbg_resolution_mode;
+      /* RBG sizes an internal rotated-background texture only.  It is
+         composited into the main screen frame, so this must not touch the
+         frame size, geometry or the front-end image. */
       VideoSetSetting(VDP_SETTING_RBG_RESOLUTION_MODE, opt_rbg_resolution_mode);
       LOG_INFO("option: RBG resolution mode %d", opt_rbg_resolution_mode);
    }
@@ -2233,7 +2236,9 @@ static void yab_fill_geometry(struct retro_game_geometry *geom)
       /* Base is the native Saturn mode, not the fixed-multiple frame: the
          front end sizes its window/aspect from base and allocates from max.
          frame_width/height are the scaled frame, so divide the current scale
-         back out; it is always native * yab_selected_resolution_scale(). */
+         back out; it is always native * yab_selected_resolution_scale().
+         The RBG option sizes a layer texture that is composited into this
+         frame; it is not a frame size and never enters geometry or video_cb. */
       const int scale = yab_selected_resolution_scale();
       geom->base_width = (unsigned)(frame_width > 0 ? frame_width / scale : game_width);
       geom->base_height = (unsigned)(frame_height > 0 ? frame_height / scale : game_height);
