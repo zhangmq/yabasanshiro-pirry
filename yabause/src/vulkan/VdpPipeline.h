@@ -205,23 +205,26 @@ public:
   bool isPatchList() const { return !tessControll.empty(); }
 
   VkBuffer ubo;
-  uint32_t uboSize;
+  uint32_t uboSize = 0;
   void setUBO(const void * ubo, int size);
 
-  VkBuffer _uniformBuffer;
-  VkDeviceMemory _uniformBufferMemory;
+  /* One buffer and one memory allocation hold the whole ring; a slot is a byte
+     offset into it (see _uniformStride).  Allocated on the first setUBO(). */
+  VkBuffer _uniformBuffer = VK_NULL_HANDLE;
+  VkDeviceMemory _uniformBufferMemory = VK_NULL_HANDLE;
 
   /* Several draws can share one pipeline object: the effect blits (mosaic,
      per-line, blur) are single objects used by every layer that needs them, and
      the whole field's draws are recorded before the command buffer is submitted,
      so a single uniform buffer would make all of them read the last write --
      the per-line blit then wrote the second layer's depth over the whole frame.
-     One buffer per draw, rotating over a small ring (draws in flight are at
-     most a few fields' worth), keeps each draw's uniforms its own. */
-  std::vector<VkBuffer> _uniformRing;
-  std::vector<VkDeviceMemory> _uniformRingMemory;
+     One slot per draw, rotating over a small ring (draws in flight are at most
+     a few fields' worth), keeps each draw's uniforms its own.  The slots share
+     one buffer allocation: each slot is at _uniformStride * slot, where the
+     stride covers the device's uniform offset alignment. */
   unsigned _uniformSeq = 0;
   size_t _uniformLast = 0;
+  size_t _uniformStride = 0;
   /* Slots in the ring (and descriptor sets, see _descriptorSets): one draw's
      worth of uniform each, chosen in setUBO().  Defined in the .cpp. */
   static const size_t kUniformSlots;

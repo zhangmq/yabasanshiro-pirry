@@ -195,12 +195,14 @@ VdpPipeline::~VdpPipeline() {
     _descriptorPool = VK_NULL_HANDLE;
   }
 
-  for (size_t i = 0; i < _uniformRing.size(); i++) {
-    vkDestroyBuffer(device, _uniformRing[i], nullptr);
-    vkFreeMemory(device, _uniformRingMemory[i], nullptr);
+  if (_uniformBuffer != VK_NULL_HANDLE) {
+    vkDestroyBuffer(device, _uniformBuffer, nullptr);
+    _uniformBuffer = VK_NULL_HANDLE;
   }
-  _uniformRing.clear();
-  _uniformRingMemory.clear();
+  if (_uniformBufferMemory != VK_NULL_HANDLE) {
+    vkFreeMemory(device, _uniformBufferMemory, nullptr);
+    _uniformBufferMemory = VK_NULL_HANDLE;
+  }
 
   if (owns_own_objects) {
     /* Built for itself (the back pipeline and the ones outside the factory):
@@ -298,19 +300,27 @@ void VdpPipeline::setUBO(const void * ubo, int size) {
     throw std::runtime_error("MAX_UBO_SIZE over!!");
   }
   const size_t slot = (size_t)(_uniformSeq++ % kUniformSlots);
-  while (_uniformRing.size() <= slot) {
-    VkBuffer b = VK_NULL_HANDLE;
-    VkDeviceMemory m = VK_NULL_HANDLE;
-    vulkan->createBuffer(MAX_UBO_SIZE,
+  if (_uniformBuffer == VK_NULL_HANDLE) {
+    /* The slots share one allocation.  A descriptor's offset has to be a
+       multiple of minUniformBufferOffsetAlignment, so the stride is at least
+       that (and never below MAX_UBO_SIZE).  Mapping the whole buffer at offset
+       zero keeps this independent of minMemoryMapAlignment. */
+    VkPhysicalDeviceProperties props = {};
+    vkGetPhysicalDeviceProperties(vulkan->getPhysicalDevice(), &props);
+    VkDeviceSize align = props.limits.minUniformBufferOffsetAlignment;
+    if (align < 1) align = 1;
+    VkDeviceSize stride = (((VkDeviceSize)MAX_UBO_SIZE + align - 1) / align) * align;
+    if (stride < (VkDeviceSize)MAX_UBO_SIZE) stride = (VkDeviceSize)MAX_UBO_SIZE;
+    _uniformStride = (size_t)stride;
+    vulkan->createBuffer((VkDeviceSize)_uniformStride * kUniformSlots,
       VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, b, m);
-    _uniformRing.push_back(b);
-    _uniformRingMemory.push_back(m);
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+      _uniformBuffer, _uniformBufferMemory);
   }
   void* data;
-  vkMapMemory(device, _uniformRingMemory[slot], 0, size, 0, &data);
-  memcpy(data, ubo, size);
-  vkUnmapMemory(device, _uniformRingMemory[slot]);
+  vkMapMemory(device, _uniformBufferMemory, 0, VK_WHOLE_SIZE, 0, &data);
+  memcpy((char *)data + slot * _uniformStride, ubo, size);
+  vkUnmapMemory(device, _uniformBufferMemory);
   _uniformLast = slot;
   uboSize = size;
   /* The set that belongs to this slot: updateDescriptorSets() writes this one,
@@ -347,10 +357,6 @@ void VdpPipeline::createGraphicsPipeline() {
      pipeline creation; LOG_DEBUG times it so a "why is the first field slow"
      question can be answered from a log instead of guessed. */
   const auto started = std::chrono::steady_clock::now();
-
-  vulkan->createBuffer(MAX_UBO_SIZE,
-    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-    _uniformBuffer, _uniformBufferMemory);
 
   initDescriptorSets(bindid);
 
@@ -934,8 +940,8 @@ void VdpPipeline::updateDescriptorSets()
 
 
   VkDescriptorBufferInfo bufferInfo = {};
-  bufferInfo.buffer = _uniformRing.empty() ? _uniformBuffer : _uniformRing[_uniformLast];
-  bufferInfo.offset = 0;
+  bufferInfo.buffer = _uniformBuffer;
+  bufferInfo.offset = (VkDeviceSize)(_uniformLast * _uniformStride);
   bufferInfo.range = uboSize;
 
   VkWriteDescriptorSet descriptorWrite = {};
