@@ -1704,6 +1704,14 @@ void VIDVulkan::Vdp2DrawScreens(void)
   }
 }
 
+#ifdef __LIBRETRO__
+/* The port defines this hook in libretro.c with C linkage.  A block-scope
+   `extern` inside a C++ function gets the C++ mangled name, so the weak
+   reference never resolved and the Vulkan renderer never told the front end
+   about a mode change.  The weak attribute keeps the standalone linkable. */
+extern "C" void Vdp2ModeChanged(int w, int h) __attribute__((weak));
+#endif
+
 void VIDVulkan::Vdp2SetResolution(u16 TVMD)
 {
   int width = 0, height = 0;
@@ -1789,11 +1797,8 @@ void VIDVulkan::Vdp2SetResolution(u16 TVMD)
      the port records this field's mode, publishes it with SET_GEOMETRY and
      reconfigures the renderer's targets.  The weak symbol keeps the standalone
      linkable -- only the libretro build defines it. */
-  {
-    extern void Vdp2ModeChanged(int w, int h) __attribute__((weak));
-    if (Vdp2ModeChanged)
-      Vdp2ModeChanged(width, height);
-  }
+  if (Vdp2ModeChanged)
+    Vdp2ModeChanged(width, height);
 #endif
   /* VDP1 double interlace: FBCR bit 3 enables it and bit 2 selects the field.
      The bitmap background path (drawBitmapCoordinateInc) then draws every second

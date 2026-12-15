@@ -575,11 +575,25 @@ void Vdp2ModeChanged(int native_w, int native_h)
    if (native_w <= 0 || native_h <= 0)
       return;
 
+   if (hw_is_vulkan) {
+      /* The Vulkan renderer only takes the new extent in Window::resize(),
+         which this port runs at the next field boundary
+         (core_apply_resolution).  Publishing the size here would tell the
+         front end about a rectangle the image does not have yet, so record
+         the pending change and let core_apply_resolution() publish it after
+         the resize, in the same field as the rebuilt image. */
+      if (native_w != game_width || native_h != game_height)
+         g_mode_pending = 1;
+      return;
+   }
+
    field_width  = native_w;
    field_height = native_h;
 
-   _Ygl->screen_width  = native_w;
-   _Ygl->screen_height = native_h;
+   if (_Ygl != NULL) {
+      _Ygl->screen_width  = native_w;
+      _Ygl->screen_height = native_h;
+   }
    GlWidth  = native_w;
    GlHeight = native_h;
 
@@ -618,6 +632,11 @@ static void core_apply_resolution(void)
       VIDCore->Resize(0, 0, (unsigned)nw, (unsigned)nh, 1, FULL);
       game_width  = nw;
       game_height = nh;
+      /* The slot images the front end samples are rebuilt by that resize;
+         record the size now so retro_run() publishes the size of the frame
+         it is about to hand over (Vdp2ModeChanged() only flags the change). */
+      field_width  = nw;
+      field_height = nh;
       return;
    }
 
