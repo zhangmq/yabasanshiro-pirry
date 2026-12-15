@@ -4446,46 +4446,10 @@ void VIDVulkan::drawRotation(RBGDrawInfo * rbg, VdpPipeline ** pipleLine)
 
 
   if (vdp2height >= 448) lineInc <<= 1;
-  if (vdp2height >= 448) rbg->vres = (vdp2height >> 1); else rbg->vres = vdp2height;
-  if (vdp2width >= 640) rbg->hres = (vdp2width >> 1); else rbg->hres = vdp2width;
-
-
-  switch (rbgResolutionMode) {
-  case RBG_RES_ORIGINAL:
-    rbg->rotate_mval_h = 1.0f;
-    rbg->rotate_mval_v = 1.0f;
-    rbg->hres = rbg->hres * rbg->rotate_mval_h;
-    rbg->vres = rbg->vres * rbg->rotate_mval_v;
-    break;
-  case RBG_RES_2x:
-    rbg->rotate_mval_h = 2.0f;
-    rbg->rotate_mval_v = 2.0f;
-    rbg->hres = rbg->hres * rbg->rotate_mval_h;
-    rbg->vres = rbg->vres * rbg->rotate_mval_v;
-    break;
-  case RBG_RES_720P:
-    rbg->rotate_mval_h = 1280.0f / rbg->hres;
-    rbg->rotate_mval_v = 720.0f / rbg->vres;
-    rbg->hres = 1280;
-    rbg->vres = 720;
-    break;
-  case RBG_RES_1080P:
-    rbg->rotate_mval_h = 1920.0f / rbg->hres;
-    rbg->rotate_mval_v = 1080.0f / rbg->vres;
-    rbg->hres = 1920;
-    rbg->vres = 1080;
-    break;
-  case RBG_RES_FIT_TO_EMULATION:
-    rbg->rotate_mval_h = (float)_device_width / rbg->hres;
-    rbg->rotate_mval_v = (float)_device_height / rbg->vres;
-    rbg->hres = _device_width;
-    rbg->vres = _device_height;
-    break;
-  default:
-    rbg->rotate_mval_h = 1.0;
-    rbg->rotate_mval_v = 1.0;
-    break;
-  }
+  Vdp2GetRbgResolution(rbgResolutionMode, vdp2width, vdp2height,
+                       _device_width, _device_height,
+                       &rbg->hres, &rbg->vres,
+                       &rbg->rotate_mval_h, &rbg->rotate_mval_v);
 
   if (rbg_use_compute_shader) {
     rbgGenerator->init(this, rbg->hres, rbg->vres);
