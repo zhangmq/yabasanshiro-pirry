@@ -4,6 +4,8 @@ on:
   workflow_dispatch:
   push:
     branches: [ci-build]
+    tags:
+      - 'v*-h700-*'
     paths:
       - 'yabause/**'
       - 'build-libretro.sh'
@@ -15,9 +17,13 @@ env:
   # compiles the prebuilt shader table with them.
   VULKAN_SDK_VERSION: 1.4.363.1
 
+permissions:
+  actions: read
+  contents: read
+
 jobs:
   aarch64:
-    name: libretro core (aarch64)
+    name: libretro core (aarch64, GLES3 only)
     runs-on: ubuntu-22.04
     env:
       H700_DEPS: ${{ github.workspace }}/deps-aarch64
@@ -80,7 +86,7 @@ jobs:
   # The H700 is the reference device for the Vulkan backend: it was brought up
   # and measured on an H700 running muOS with the malisx2 Vulkan driver.
   aarch64-vulkan:
-    name: libretro core (aarch64, Vulkan)
+    name: libretro core (aarch64, GLES3 + Vulkan)
     runs-on: ubuntu-22.04
     env:
       H700_DEPS: ${{ github.workspace }}/deps-aarch64-vulkan
@@ -166,7 +172,7 @@ jobs:
           if-no-files-found: error
 
   x86_64:
-    name: libretro core (x86_64, GL + Vulkan)
+    name: libretro core (x86_64, desktop GL + Vulkan)
     runs-on: ubuntu-22.04
     env:
       YAB_DEPS_CACHE: ${{ github.workspace }}/deps
@@ -223,7 +229,7 @@ jobs:
           if-no-files-found: error
 
   android:
-    name: libretro core (Android aarch64, GL + Vulkan)
+    name: libretro core (Android aarch64, GLES3 + Vulkan)
     runs-on: ubuntu-22.04
     env:
       YAB_DEPS_CACHE: ${{ github.workspace }}/deps
@@ -295,3 +301,76 @@ jobs:
           name: yabasanshiro_libretro-android-aarch64
           path: dist/yabasanshiro_libretro-android-aarch64/
           if-no-files-found: error
+
+  release:
+    name: draft GitHub release
+    needs: [aarch64, aarch64-vulkan, x86_64, android]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-22.04
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: yabasanshiro_libretro-aarch64
+          path: artifacts/yabasanshiro_libretro-aarch64
+      - uses: actions/download-artifact@v4
+        with:
+          name: yabasanshiro_libretro-aarch64-vulkan
+          path: artifacts/yabasanshiro_libretro-aarch64-vulkan
+      - uses: actions/download-artifact@v4
+        with:
+          name: yabasanshiro_libretro-x86_64
+          path: artifacts/yabasanshiro_libretro-x86_64
+      - uses: actions/download-artifact@v4
+        with:
+          name: yabasanshiro_libretro-android-aarch64
+          path: artifacts/yabasanshiro_libretro-android-aarch64
+
+      - name: Create target archives and checksums
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          python3 - <<'PY'
+          from pathlib import Path
+          import zipfile
+
+          targets = [
+              ("yabasanshiro_libretro-aarch64", "yabasanshiro_libretro-aarch64-gles3-only.zip"),
+              ("yabasanshiro_libretro-aarch64-vulkan", "yabasanshiro_libretro-aarch64-gles3-vulkan.zip"),
+              ("yabasanshiro_libretro-x86_64", "yabasanshiro_libretro-x86_64-gl-vulkan.zip"),
+              ("yabasanshiro_libretro-android-aarch64", "yabasanshiro_libretro-android-aarch64-gles3-vulkan.zip"),
+          ]
+          for artifact, archive in targets:
+              source = Path("artifacts") / artifact / "yabasanshiro_libretro.so"
+              if not source.is_file():
+                  raise SystemExit(f"missing {source}")
+              with zipfile.ZipFile(Path("release") / archive, "w", zipfile.ZIP_DEFLATED) as zf:
+                  zf.write(source, arcname="yabasanshiro_libretro.so")
+          PY
+          (cd release && sha256sum -- *.zip > SHA256SUMS.txt)
+          ls -lh release
+          cat release/SHA256SUMS.txt
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          notes=".github/release-notes/$tag.md"
+          test -f "$notes"
+          gh release create "$tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --verify-tag \
+            --title "$tag" \
+            --notes-file "$notes" \
+            "release/yabasanshiro_libretro-aarch64-gles3-only.zip#aarch64 - GLES3 only (no Vulkan)" \
+            "release/yabasanshiro_libretro-aarch64-gles3-vulkan.zip#aarch64 - GLES3 + Vulkan" \
+            "release/yabasanshiro_libretro-x86_64-gl-vulkan.zip#x86_64 - desktop GL + Vulkan" \
+            "release/yabasanshiro_libretro-android-aarch64-gles3-vulkan.zip#Android aarch64 - GLES3 + Vulkan" \
+            "release/SHA256SUMS.txt#SHA-256 checksums"
