@@ -119,6 +119,13 @@ static void glgpu_field_end(void)
   }
 }
 
+#else
+
+/* Standalone builds do not have the libretro timer-query entry points.
+   vidogl.c keeps the profiling hooks as calls; make them no-ops there. */
+static inline void glgpu_mark(int i) { (void)i; }
+static inline void glgpu_field_end(void) {}
+
 #endif /* __LIBRETRO__ */
 
 #endif /* GL_GPU_PROF_H */
