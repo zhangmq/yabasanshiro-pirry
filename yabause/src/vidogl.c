@@ -4238,46 +4238,10 @@ static void FASTCALL Vdp2DrawRotation(RBGDrawInfo * rbg)
 
 
   if (vdp2height >= 448) lineInc <<= 1;
-  if (vdp2height >= 448) rbg->vres = (vdp2height >> 1); else rbg->vres = vdp2height;
-  if (vdp2width >= 640) rbg->hres = (vdp2width >> 1); else rbg->hres = vdp2width;
-  
-
-  switch (_Ygl->rbg_resolution_mode) {
-  case RBG_RES_ORIGINAL:
-    rbg->rotate_mval_h = 1.0f;
-    rbg->rotate_mval_v = 1.0f;
-    rbg->hres = rbg->hres * rbg->rotate_mval_h;
-    rbg->vres = rbg->vres * rbg->rotate_mval_v;
-    break;
-  case RBG_RES_2x:
-    rbg->rotate_mval_h = 2.0f;
-    rbg->rotate_mval_v = 2.0f;
-    rbg->hres = rbg->hres * rbg->rotate_mval_h;
-    rbg->vres = rbg->vres * rbg->rotate_mval_v;
-    break;
-  case RBG_RES_720P:
-    rbg->rotate_mval_h = 1280.0f / rbg->hres;
-    rbg->rotate_mval_v = 720.0f / rbg->vres;
-    rbg->hres = 1280;
-    rbg->vres = 720;
-    break;
-  case RBG_RES_1080P:
-    rbg->rotate_mval_h = 1920.0f / rbg->hres;
-    rbg->rotate_mval_v = 1080.0f / rbg->vres;
-    rbg->hres = 1920;
-    rbg->vres = 1080;
-    break;
-  case RBG_RES_FIT_TO_EMULATION:
-    rbg->rotate_mval_h = (float)GlWidth / rbg->hres;
-    rbg->rotate_mval_v = (float)GlHeight / rbg->vres;
-    rbg->hres = GlWidth;
-    rbg->vres = GlHeight;
-    break;
-  default:
-    rbg->rotate_mval_h = 1.0;
-    rbg->rotate_mval_v = 1.0;
-    break;
-  }
+  Vdp2GetRbgResolution(_Ygl->rbg_resolution_mode, vdp2width, vdp2height,
+                       GlWidth, GlHeight,
+                       &rbg->hres, &rbg->vres,
+                       &rbg->rotate_mval_h, &rbg->rotate_mval_v);
 
   if (_Ygl->rbg_use_compute_shader) {
 	  RBGGenerator_init(rbg->hres, rbg->vres);

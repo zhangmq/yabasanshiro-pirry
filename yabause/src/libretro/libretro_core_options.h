@@ -104,7 +104,7 @@ static struct retro_core_option_v2_definition option_defs_us[] = {
       "yabasanshiro_resolution_mode",
       "Resolution Mode",
       NULL,
-      "Main screen internal resolution.",
+      "Main screen fixed-multiple raster resolution; the front end scales the frame to the window.",
       NULL,
       "video",
       {
@@ -119,7 +119,7 @@ static struct retro_core_option_v2_definition option_defs_us[] = {
       "yabasanshiro_rbg_resolution_mode",
       "RBG Resolution Mode",
       NULL,
-      "Rotated background (RBG0) resolution.",
+      "Internal rotated-background (RBG0) texture resolution; the output frame size follows Resolution Mode.",
       NULL,
       "video",
       {

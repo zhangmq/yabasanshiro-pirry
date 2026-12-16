@@ -785,3 +785,50 @@ fixed32 Vdp2ReadCoefficientMode0_2FP(vdp2rotationparameterfp_struct *parameter, 
 
 //////////////////////////////////////////////////////////////////////////////
 
+/* Maps the RBG resolution option to the rotated-background texture size.
+   The base is the VDP2 resolution; original/2x keep multiples of it and
+   720p/1080p are fixed sizes.  The internal fit-to-emulation mode uses the
+   caller-supplied output size.  This is the only copy of the mapping. */
+void Vdp2GetRbgResolution(int mode, int vdp2width, int vdp2height,
+                          int fit_width, int fit_height,
+                          int *hres, int *vres,
+                          float *rotate_mval_h, float *rotate_mval_v)
+{
+   const int base_hres = (vdp2width >= 640) ? (vdp2width >> 1) : vdp2width;
+   const int base_vres = (vdp2height >= 448) ? (vdp2height >> 1) : vdp2height;
+
+   *hres = base_hres;
+   *vres = base_vres;
+   *rotate_mval_h = 1.0f;
+   *rotate_mval_v = 1.0f;
+
+   switch (mode) {
+   case RBG_RES_2x:
+      *rotate_mval_h = 2.0f;
+      *rotate_mval_v = 2.0f;
+      *hres = base_hres * 2;
+      *vres = base_vres * 2;
+      break;
+   case RBG_RES_720P:
+      *rotate_mval_h = 1280.0f / base_hres;
+      *rotate_mval_v = 720.0f / base_vres;
+      *hres = 1280;
+      *vres = 720;
+      break;
+   case RBG_RES_1080P:
+      *rotate_mval_h = 1920.0f / base_hres;
+      *rotate_mval_v = 1080.0f / base_vres;
+      *hres = 1920;
+      *vres = 1080;
+      break;
+   case RBG_RES_FIT_TO_EMULATION:
+      *rotate_mval_h = (float)fit_width / base_hres;
+      *rotate_mval_v = (float)fit_height / base_vres;
+      *hres = fit_width;
+      *vres = fit_height;
+      break;
+   case RBG_RES_ORIGINAL:
+   default:
+      break;
+   }
+}

@@ -1028,6 +1028,14 @@ int PixelIsSpecialPriority(int specialcode, int dot);
    both backends redirect the same layers to the tiled path. */
 int PerLineIsIdentity(vdp2draw_struct *info, int height_val, int *h0, int *v0);
 
+/* Maps the RBG resolution option to the rotated-background texture size.
+   Both the GL and Vulkan renderers use this mapping; fit_width/height is
+   the renderer-specific target for the internal fit-to-emulation mode. */
+void Vdp2GetRbgResolution(int mode, int vdp2width, int vdp2height,
+                          int fit_width, int fit_height,
+                          int *hres, int *vres,
+                          float *rotate_mval_h, float *rotate_mval_v);
+
 void VDP2genVRamCyclePattern();
 
 #if defined (__cplusplus)
