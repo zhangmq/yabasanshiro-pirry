@@ -251,25 +251,25 @@ static void DoDMA(u32 ReadAddress, unsigned int ReadAdd,
             u32 counter = 0;
             u32 val;
             if (ReadAddress & 2) {  // Avoid misaligned access
-               val = MappedMemoryReadWord(ReadAddress,NULL) << 16
-                   | MappedMemoryReadWord(ReadAddress+2, NULL);
+               val = MappedMemoryReadWordNocache(ReadAddress,NULL) << 16
+                   | MappedMemoryReadWordNocache(ReadAddress+2, NULL);
             } else {
-               val = MappedMemoryReadLong(ReadAddress, NULL);
+               val = MappedMemoryReadLongNocache(ReadAddress, NULL);
             }
             while (counter < TransferSize) {
-               if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteWord(WriteAddress, (u16)(val >> 16), NULL);
+               if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteWordNocache(WriteAddress, (u16)(val >> 16), NULL);
                WriteAddress += WriteAdd;
-               if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteWord(WriteAddress, (u16)val, NULL);
+               if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteWordNocache(WriteAddress, (u16)val, NULL);
                WriteAddress += WriteAdd;
                counter += 4;
             }
          } else {
             u32 counter = 0;
             while (counter < TransferSize) {
-               u32 tmp = MappedMemoryReadLong(ReadAddress, NULL);
-               if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteWord(WriteAddress, (u16)(tmp >> 16), NULL);
+               u32 tmp = MappedMemoryReadLongNocache(ReadAddress, NULL);
+               if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteWordNocache(WriteAddress, (u16)(tmp >> 16), NULL);
                WriteAddress += WriteAdd;
-               if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteWord(WriteAddress, (u16)tmp, NULL);
+               if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteWordNocache(WriteAddress, (u16)tmp, NULL);
                WriteAddress += WriteAdd;
                ReadAddress += ReadAdd;
                counter += 4;
@@ -280,10 +280,10 @@ static void DoDMA(u32 ReadAddress, unsigned int ReadAdd,
          // Fill in 32-bit units (always aligned).
          u32 start = WriteAddress;
          if (constant_source) {
-            u32 val = MappedMemoryReadLong(ReadAddress, NULL);
+            u32 val = MappedMemoryReadLongNocache(ReadAddress, NULL);
             u32 counter = 0;
             while (counter < TransferSize) {
-               if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteLong(WriteAddress, val, NULL);
+               if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteLongNocache(WriteAddress, val, NULL);
                ReadAddress += ReadAdd;
                WriteAddress += WriteAdd;
                counter += 4;
@@ -291,8 +291,8 @@ static void DoDMA(u32 ReadAddress, unsigned int ReadAdd,
          } else {
             u32 counter = 0;
             while (counter < TransferSize) {
-               if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteLong(WriteAddress,
-                                     MappedMemoryReadLong(ReadAddress, NULL), NULL);
+               if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteLongNocache(WriteAddress,
+                                     MappedMemoryReadLongNocache(ReadAddress, NULL), NULL);
                ReadAddress += ReadAdd;
                WriteAddress += WriteAdd;
                counter += 4;
@@ -311,8 +311,8 @@ static void DoDMA(u32 ReadAddress, unsigned int ReadAdd,
          // Copy in 16-bit units, avoiding misaligned accesses.
          u32 counter = 0;
          if (ReadAddress & 2) {  // Avoid misaligned access
-            u16 tmp = MappedMemoryReadWord(ReadAddress, NULL);
-            if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteWord(WriteAddress, tmp, NULL);
+            u16 tmp = MappedMemoryReadWordNocache(ReadAddress, NULL);
+            if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteWordNocache(WriteAddress, tmp, NULL);
             WriteAddress += WriteAdd;
             ReadAddress += 2;
             counter += 2;
@@ -320,18 +320,18 @@ static void DoDMA(u32 ReadAddress, unsigned int ReadAdd,
          if (TransferSize >= 3)
          {
             while (counter < TransferSize-2) {
-               u32 tmp = MappedMemoryReadLong(ReadAddress, NULL);
-               if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteWord(WriteAddress, (u16)(tmp >> 16), NULL);
+               u32 tmp = MappedMemoryReadLongNocache(ReadAddress, NULL);
+               if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteWordNocache(WriteAddress, (u16)(tmp >> 16), NULL);
                WriteAddress += WriteAdd;
-               if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteWord(WriteAddress, (u16)tmp, NULL);
+               if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteWordNocache(WriteAddress, (u16)tmp, NULL);
                WriteAddress += WriteAdd;
                ReadAddress += 4;
                counter += 4;
             }
          }
          if (counter < TransferSize) {
-            u16 tmp = MappedMemoryReadWord(ReadAddress, NULL);
-            if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteWord(WriteAddress, tmp, NULL);
+            u16 tmp = MappedMemoryReadWordNocache(ReadAddress, NULL);
+            if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteWordNocache(WriteAddress, tmp, NULL);
             WriteAddress += WriteAdd;
             ReadAddress += 2;
             counter += 2;
@@ -340,8 +340,8 @@ static void DoDMA(u32 ReadAddress, unsigned int ReadAdd,
       else if (((ReadAddress & 0x1FFFFFFF) >= 0x5A00000 && (ReadAddress & 0x1FFFFFFF) < 0x5FF0000)) {
         u32 counter = 0;
         while (counter < TransferSize) {
-          u16 tmp = MappedMemoryReadWord(ReadAddress, NULL);
-          if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteWord(WriteAddress, tmp, NULL);
+          u16 tmp = MappedMemoryReadWordNocache(ReadAddress, NULL);
+          if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteWordNocache(WriteAddress, tmp, NULL);
           WriteAddress += (WriteAdd>>1);
           ReadAddress += 2;
           counter += 2;
@@ -351,7 +351,7 @@ static void DoDMA(u32 ReadAddress, unsigned int ReadAdd,
          u32 counter = 0;
          u32 start = WriteAddress;
          while (counter < TransferSize) {
-            if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteLong(WriteAddress, MappedMemoryReadLong(ReadAddress, NULL), NULL);
+            if (!ScuDmaVdp1Reg(WriteAddress)) MappedMemoryWriteLongNocache(WriteAddress, MappedMemoryReadLongNocache(ReadAddress, NULL), NULL);
             ReadAddress += 4;
             WriteAddress += WriteAdd;
             counter += 4;
@@ -409,9 +409,9 @@ static void FASTCALL ScuDMA(scudmainfo_struct *dmainfo) {
       // Indirect DMA
 
       for (;;) {
-         u32 ThisTransferSize = MappedMemoryReadLong(dmainfo->WriteAddress, NULL);
-         u32 ThisWriteAddress = MappedMemoryReadLong(dmainfo->WriteAddress+4, NULL);
-         u32 ThisReadAddress  = MappedMemoryReadLong(dmainfo->WriteAddress+8, NULL);
+         u32 ThisTransferSize = MappedMemoryReadLongNocache(dmainfo->WriteAddress, NULL);
+         u32 ThisWriteAddress = MappedMemoryReadLongNocache(dmainfo->WriteAddress+4, NULL);
+         u32 ThisReadAddress  = MappedMemoryReadLongNocache(dmainfo->WriteAddress+8, NULL);
 
          //LOG("SCU Indirect DMA: src %08x, dst %08x, size = %08x\n", ThisReadAddress, ThisWriteAddress, ThisTransferSize);
          DoDMA(ThisReadAddress & 0x7FFFFFFF, ReadAdd, ThisWriteAddress,
@@ -687,12 +687,12 @@ static void writeloadimdest(u8 num, u32 val)
 static INLINE u32 dsp_dma_read(scudspregs_struct *sc, u32 add) {
    const u32 a = sc->RA0M << 2;
    if (a >= 0x05A00000 && a <= 0x05FBFFFF) {
-      const u32 v = ((u32)MappedMemoryReadWord(a, NULL) << 16) | (u32)MappedMemoryReadWord(a | 2, NULL);
+      const u32 v = ((u32)MappedMemoryReadWordNocache(a, NULL) << 16) | (u32)MappedMemoryReadWordNocache(a | 2, NULL);
       sc->RA0M += 1;
       return v;
    }
    {
-      const u32 v = MappedMemoryReadLong(a, NULL);
+      const u32 v = MappedMemoryReadLongNocache(a, NULL);
       sc->RA0M += (add >> 2);
       return v;
    }
@@ -766,7 +766,7 @@ void dsp_dma_write_d0bus(scudspregs_struct *sc, int sel, int add, int count){
     {
       u32 Val = sc->MD[sel][sc->CT[sel] & 0x3F];
       Adr = (sc->WA0M << 2);
-      MappedMemoryWriteLong(Adr, Val, NULL);
+      MappedMemoryWriteLongNocache(Adr, Val, NULL);
       sc->CT[sel]++;
       sc->WA0M += add;
       sc->CT[sel] &= 0x3F;
@@ -781,8 +781,8 @@ void dsp_dma_write_d0bus(scudspregs_struct *sc, int sel, int add, int count){
       for (i = 0; i < count; i++)
       { 
         u32 Val = sc->MD[sel][sc->CT[sel] & 0x3F];
-        MappedMemoryWriteWord(Adr, (Val>>16), NULL);
-        MappedMemoryWriteWord(Adr+2, Val, NULL);
+        MappedMemoryWriteWordNocache(Adr, (Val>>16), NULL);
+        MappedMemoryWriteWordNocache(Adr+2, Val, NULL);
         sc->CT[sel]++;
         sc->CT[sel] &= 0x3F;
         Adr += (add << 2);
@@ -906,7 +906,7 @@ void dsp_dma03(scudspregs_struct *sc, u32 inst)
         for (i = 0; i < Counter; i++)
         {
             u32 Adr = (sc->RA0 << 2);
-            sc->ProgramRam[i] = MappedMemoryReadLong(Adr);
+            sc->ProgramRam[i] = MappedMemoryReadLongNocache(Adr);
             sc->RA0 += incl;
         }
     }
@@ -917,7 +917,7 @@ void dsp_dma03(scudspregs_struct *sc, u32 inst)
         {
             u32 Adr = (sc->RA0 << 2);
 
-            sc->MD[DestinationId][sc->CT[DestinationId]] = MappedMemoryReadLong(Adr);
+            sc->MD[DestinationId][sc->CT[DestinationId]] = MappedMemoryReadLongNocache(Adr);
             sc->CT[DestinationId]++;
             sc->CT[DestinationId] &= 0x3F;
             sc->RA0 += incl;
@@ -1106,10 +1106,10 @@ static int DmaIndInvalid(scudmainfo_struct * dmainfo) {
 }
 
 static void DmaIndReadEntry(scudmainfo_struct *d) {
-  d->TransferNumber = MappedMemoryReadLong(d->InDirectAdress, NULL);
+  d->TransferNumber = MappedMemoryReadLongNocache(d->InDirectAdress, NULL);
   DmaIndCount(d);
-  d->WriteAddress = MappedMemoryReadLong(d->InDirectAdress + 4, NULL);
-  d->ReadAddress = MappedMemoryReadLong(d->InDirectAdress + 8, NULL);
+  d->WriteAddress = MappedMemoryReadLongNocache(d->InDirectAdress + 4, NULL);
+  d->ReadAddress = MappedMemoryReadLongNocache(d->InDirectAdress + 8, NULL);
   d->InDirectAdress += 0xC;
 }
 
@@ -1232,19 +1232,19 @@ void SucDmaExec(scudmainfo_struct * dma, int * time ) {
       if (constant_source) {
         u32 val;
         if (dma->ReadAddress & 2) {  // Avoid misaligned access
-          val = MappedMemoryReadWord( (dma->ReadAddress&0x0FFFFFFF) , NULL) << 16
-            | MappedMemoryReadWord( (dma->ReadAddress&0x0FFFFFFF) + 2, NULL);
+          val = MappedMemoryReadWordNocache( (dma->ReadAddress&0x0FFFFFFF) , NULL) << 16
+            | MappedMemoryReadWordNocache( (dma->ReadAddress&0x0FFFFFFF) + 2, NULL);
         }
         else {
-          val = MappedMemoryReadLong((dma->ReadAddress & 0x0FFFFFFF), NULL);
+          val = MappedMemoryReadLongNocache((dma->ReadAddress & 0x0FFFFFFF), NULL);
         }
 
         u32 start = dma->WriteAddress;
         while ( *time > 0 ) {
           *time -= 1;
-          if (!ScuDmaVdp1Reg(dma->WriteAddress)) MappedMemoryWriteWord(dma->WriteAddress, (u16)(val >> 16), &cycle);
+          if (!ScuDmaVdp1Reg(dma->WriteAddress)) MappedMemoryWriteWordNocache(dma->WriteAddress, (u16)(val >> 16), &cycle);
           dma->WriteAddress += dma->WriteAdd;
-          if (!ScuDmaVdp1Reg(dma->WriteAddress)) MappedMemoryWriteWord(dma->WriteAddress, (u16)val, &cycle);
+          if (!ScuDmaVdp1Reg(dma->WriteAddress)) MappedMemoryWriteWordNocache(dma->WriteAddress, (u16)val, &cycle);
           dma->WriteAddress += dma->WriteAdd;
           dma->TransferNumber -= 4;
           if (dma->TransferNumber <= 0 ) {
@@ -1258,10 +1258,10 @@ void SucDmaExec(scudmainfo_struct * dma, int * time ) {
         u32 start = dma->WriteAddress;
         while ( *time > 0) {
           *time -= 1;
-          u32 tmp = MappedMemoryReadLong((dma->ReadAddress & 0x0FFFFFFF), &cycle);
-          if (!ScuDmaVdp1Reg(dma->WriteAddress)) MappedMemoryWriteWord(dma->WriteAddress, (u16)(tmp >> 16), &cycle);
+          u32 tmp = MappedMemoryReadLongNocache((dma->ReadAddress & 0x0FFFFFFF), &cycle);
+          if (!ScuDmaVdp1Reg(dma->WriteAddress)) MappedMemoryWriteWordNocache(dma->WriteAddress, (u16)(tmp >> 16), &cycle);
           dma->WriteAddress += dma->WriteAdd;
-          if (!ScuDmaVdp1Reg(dma->WriteAddress)) MappedMemoryWriteWord(dma->WriteAddress, (u16)tmp, &cycle);
+          if (!ScuDmaVdp1Reg(dma->WriteAddress)) MappedMemoryWriteWordNocache(dma->WriteAddress, (u16)tmp, &cycle);
           dma->WriteAddress += dma->WriteAdd;
           dma->ReadAddress += dma->ReadAdd;
           dma->TransferNumber -= 4;
@@ -1277,10 +1277,10 @@ void SucDmaExec(scudmainfo_struct * dma, int * time ) {
       // Fill in 32-bit units (always aligned).
       u32 start = dma->WriteAddress;
       if (constant_source) {
-        u32 val = MappedMemoryReadLong((dma->ReadAddress & 0x0FFFFFFF), &cycle);
+        u32 val = MappedMemoryReadLongNocache((dma->ReadAddress & 0x0FFFFFFF), &cycle);
         while ( *time > 0) {
           *time -= 1;
-          if (!ScuDmaVdp1Reg(dma->WriteAddress)) MappedMemoryWriteLong(dma->WriteAddress, val, &cycle);
+          if (!ScuDmaVdp1Reg(dma->WriteAddress)) MappedMemoryWriteLongNocache(dma->WriteAddress, val, &cycle);
           dma->ReadAddress += dma->ReadAdd;
           dma->WriteAddress += dma->WriteAdd;
           dma->TransferNumber -= 4;
@@ -1293,8 +1293,8 @@ void SucDmaExec(scudmainfo_struct * dma, int * time ) {
       else {
         while (*time > 0) {
           *time -= 1;
-          u32 val = MappedMemoryReadLong((dma->ReadAddress & 0x0FFFFFFF), &cycle);
-          if (!ScuDmaVdp1Reg(dma->WriteAddress)) MappedMemoryWriteLong(dma->WriteAddress, val, &cycle);
+          u32 val = MappedMemoryReadLongNocache((dma->ReadAddress & 0x0FFFFFFF), &cycle);
+          if (!ScuDmaVdp1Reg(dma->WriteAddress)) MappedMemoryWriteLongNocache(dma->WriteAddress, val, &cycle);
           dma->ReadAddress += dma->ReadAdd;
           dma->WriteAddress += dma->WriteAdd;
           dma->TransferNumber -= 4;
@@ -1339,8 +1339,8 @@ void SucDmaExec(scudmainfo_struct * dma, int * time ) {
       }
       while (*time > 0) {
         *time -= 1;
-        u16 tmp = MappedMemoryReadWord((dma->ReadAddress & 0x0FFFFFFF), &cycle);
-        if (!ScuDmaVdp1Reg(dma->WriteAddress)) MappedMemoryWriteWord(dma->WriteAddress, tmp, &cycle);
+        u16 tmp = MappedMemoryReadWordNocache((dma->ReadAddress & 0x0FFFFFFF), &cycle);
+        if (!ScuDmaVdp1Reg(dma->WriteAddress)) MappedMemoryWriteWordNocache(dma->WriteAddress, tmp, &cycle);
         dma->WriteAddress += dma->WriteAdd;
         dma->ReadAddress += 2;
         dma->TransferNumber -= 2;
@@ -1355,8 +1355,8 @@ void SucDmaExec(scudmainfo_struct * dma, int * time ) {
       u32 start = dma->WriteAddress;
       while ( *time > 0) {
         *time -= 1;
-        u16 tmp = MappedMemoryReadWord((dma->ReadAddress & 0x0FFFFFFF), &cycle);
-        if (!ScuDmaVdp1Reg(dma->WriteAddress)) MappedMemoryWriteWord(dma->WriteAddress, tmp, &cycle);
+        u16 tmp = MappedMemoryReadWordNocache((dma->ReadAddress & 0x0FFFFFFF), &cycle);
+        if (!ScuDmaVdp1Reg(dma->WriteAddress)) MappedMemoryWriteWordNocache(dma->WriteAddress, tmp, &cycle);
         dma->WriteAddress += (dma->WriteAdd >> 1);
         dma->ReadAddress += 2;
         dma->TransferNumber -= 2;
@@ -1372,8 +1372,8 @@ void SucDmaExec(scudmainfo_struct * dma, int * time ) {
       u32 start = dma->WriteAddress;
       while (*time > 0) {
         *time -= 1;
-        u32 val = MappedMemoryReadLong((dma->ReadAddress & 0x0FFFFFFF), &cycle);
-        if (!ScuDmaVdp1Reg(dma->WriteAddress)) MappedMemoryWriteLong(dma->WriteAddress, val , &cycle);
+        u32 val = MappedMemoryReadLongNocache((dma->ReadAddress & 0x0FFFFFFF), &cycle);
+        if (!ScuDmaVdp1Reg(dma->WriteAddress)) MappedMemoryWriteLongNocache(dma->WriteAddress, val , &cycle);
         dma->ReadAddress += 4;
         dma->WriteAddress += dma->WriteAdd;
         dma->TransferNumber -= 4;

@@ -216,6 +216,7 @@ struct tagSH2
   uintptr_t lookup_hw;     /* &CompileBlocks::LookupTable[0] (HWRAM) -> offset 200 */
   uintptr_t cur_block;     /* last entered block (used by the chaining stub) -> offset 208 */
   uintptr_t chain_target;    /* address of chain_stub -> offset 216 */
+  uintptr_t getmembytetas;   /* TAS read hook (cache-through) -> offset 224 */
 };
 
 /* The offsets are hard-coded in dynalib_arm64.s. If the structure changes,
@@ -229,6 +230,7 @@ static_assert(offsetof(tagSH2, memcycle) == (16+3+7)*4+11*8, "memcycle must be a
 static_assert(offsetof(tagSH2, lookup_hw)  == 200, "lookup_hw must be at offset 200");
 static_assert(offsetof(tagSH2, cur_block)  == 208, "cur_block must be at offset 208");
 static_assert(offsetof(tagSH2, chain_target) == 216, "chain_target must be at offset 216");
+static_assert(offsetof(tagSH2, getmembytetas) == 224, "getmembytetas must be at offset 224");
 static_assert(offsetof(tagSH2, SysReg) + 5*4 == 96, "ICOUNT (SysReg[5]) must be at offset 96");
 
 // Instruction
@@ -341,6 +343,9 @@ public:
     if( __builtin_expect(instance_ != NULL, 1) ) return instance_;
     return createInstance();
   }
+  /* Leaf cache write wrappers only use an already-created instance; they
+     fall back to the full accessor when it is not there yet. */
+  static CompileBlocks * getExistingInstance() { return instance_; }
 private:
   static __attribute__((noinline)) CompileBlocks * createInstance();
 public:
@@ -382,12 +387,16 @@ public:
      into the memory write functions. */
   void setDirtySlow(u32 addr);
 
-  inline void setDirty(u32 addr) {
+  inline bool dirtyNeeded(u32 addr) const {
     addr = adress_mask(addr);
-    /* prefilter through the presence bitmap */
-    if (!PresenceIsSet(addr)) return;
-    if (LookupParentTable[addr].size() == 0) return;
-    setDirtySlow(addr);
+    if (!PresenceIsSet(addr)) return false;
+    if (LookupParentTable[addr].size() == 0) return false;
+    return true;
+  }
+
+  inline void setDirty(u32 addr) {
+    if (!dirtyNeeded(addr)) return;
+    setDirtySlow(adress_mask(addr));
   }
 
   void Init();
@@ -535,10 +544,17 @@ extern "C"
   void memSetByte(u32, u8 );
   void memSetWord(u32, u16);
   void memSetLong(u32, u32);
+  void memSetByteCache(u32, u8);
+  void memSetWordCache(u32, u16);
+  void memSetLongCache(u32, u32);
 
   u8 memGetByte(u32);
+  u8 memGetByteTas(u32);
   u16 memGetWord(u32);
   u32 memGetLong(u32);  
+  u8 memGetByteCache(u32);
+  u16 memGetWordCache(u32);
+  u32 memGetLongCache(u32);
   
 }
 

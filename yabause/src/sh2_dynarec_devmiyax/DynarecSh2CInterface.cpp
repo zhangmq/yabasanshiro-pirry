@@ -27,6 +27,32 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "DynarecSh2.h"
 #include "../debug.h"
 #include "yabause.h"
+#include "../sh2cache_inline.h"
+
+/* These accessors keep the cache hot path free of the stack-canary save and
+   check on every guest load/store.  They have no stack buffers to protect. */
+#if defined(__has_attribute)
+# if __has_attribute(no_stack_protector)
+#  define YAB_NO_STACK_PROTECTOR __attribute__((no_stack_protector))
+# else
+#  define YAB_NO_STACK_PROTECTOR
+# endif
+#elif defined(__GNUC__) && (__GNUC__ >= 11)
+#define YAB_NO_STACK_PROTECTOR __attribute__((no_stack_protector))
+#else
+#define YAB_NO_STACK_PROTECTOR
+#endif
+
+#if defined(__GNUC__)
+#define YAB_NOINLINE __attribute__((noinline))
+#else
+#define YAB_NOINLINE
+#endif
+
+/* Current-memory accessor path in the executing JIT block.  Only set by the
+   cache-enabled SH2DynExec wrapper; cache-off builds and calls leave it
+   untouched and never dereference it. */
+static cache_enty *g_dynarec_cache_ptr = NULL;
 
 
 #define SH2CORE_DYNAMIC             3
@@ -38,6 +64,7 @@ void SH2DynDeInit(void);
 void SH2DynReset(SH2_struct *context);
 void SH2DynDebugReset(SH2_struct *context);
 void FASTCALL SH2DynExec(SH2_struct *context, u32 cycles);
+static void FASTCALL SH2DynExecCache(SH2_struct *context, u32 cycles);
 void SH2DynGetRegisters(SH2_struct *context, sh2regs_struct *regs);
 u32 SH2DynGetGPR(SH2_struct *context, int num);
 u32 SH2DynGetSR(SH2_struct *context);
@@ -141,6 +168,8 @@ SH2Interface_struct SH2DynDebug = {
 };
 
 int SH2DynInit(void) {
+  SH2Dyn.Exec = yabsys.use_sh2_cache ? SH2DynExecCache : SH2DynExec;
+  SH2DynDebug.Exec = SH2Dyn.Exec;
   return 0;
 }
 
@@ -194,7 +223,9 @@ void SH2DynDebugReset(SH2_struct *context) {
    not a cycle distance. A regular master slice (not a catch-up run from a slave doorbell) starts
    when both CPUs have finished the previous step, so both counters restart there. */
 extern "C" { unsigned long long g_sync_cycles[2] = { 0, 0 }; }
-void FASTCALL SH2DynExec(SH2_struct *context, u32 cycles){
+
+static INLINE void SH2DynExecCommon(SH2_struct *context, u32 cycles, bool use_cache)
+{
   DynarecSh2* pctx = ((DynarecSh2*)context->ext);
   // SH2DynExec can be re-entered from inside a compiled block (an FRT
   // input-capture doorbell runs the other CPU synchronously). The previous
@@ -205,9 +236,29 @@ void FASTCALL SH2DynExec(SH2_struct *context, u32 cycles){
     g_sync_cycles[0] = 0;
     g_sync_cycles[1] = 0;
   }
-  pctx->SetCurrentContext();
+  cache_enty *prev_cache = NULL;
+  if (use_cache) {
+    prev_cache = g_dynarec_cache_ptr;
+    pctx->SetCurrentContext();
+    g_dynarec_cache_ptr = (context != NULL) ? &context->onchip.cache : NULL;
+  } else {
+    pctx->SetCurrentContext();
+  }
   pctx->ExecuteCount(cycles);
+  if (use_cache) {
+    g_dynarec_cache_ptr = prev_cache;
+  }
   DynarecSh2::CurrentContext = prev_ctx;
+}
+
+void FASTCALL SH2DynExec(SH2_struct *context, u32 cycles)
+{
+  SH2DynExecCommon(context, cycles, false);
+}
+
+static void FASTCALL SH2DynExecCache(SH2_struct *context, u32 cycles)
+{
+  SH2DynExecCommon(context, cycles, true);
 }
 
 /* Cycles this CPU has run since the common point, including the running slice. */
@@ -413,17 +464,103 @@ void SH2DynWriteNotify(u32 start, u32 length){
 #endif
 
 
-void memSetByte(u32 addr , u8 data )
+/* A cache hit reports no extra memory cycles.  Most cache-mode accesses are
+   hits, so keep the memcycle update out of that path instead of loading and
+   storing the counter for a zero addition. */
+static inline void addMemcycle(u32 cycle)
+{
+  if (cycle != 0)
+    DynarecSh2::CurrentContext->getDynaSh()->memcycle += cycle;
+}
+
+/* Code-cache invalidation shared by the full write accessors and the cache-on
+   leaf wrappers.  High Wram uses setDirty()'s presence prefilter; the bool
+   return tells the leaf wrapper that the rare slow path must run. */
+static inline void memSetByteLowInvalidate(CompileBlocks *block, u32 addr)
+{
+  block->LookupTableLow[(addr & 0xFFFFF) >> 1] = NULL;
+}
+
+static inline bool memSetByteHighDirty(CompileBlocks *block, u32 addr, u8 data)
+{
+#if defined(SET_DIRTY)
+  return block->dirtyNeeded(addr) &&
+         T2ReadByte(HighWram, addr & 0xFFFFF) != data;
+#else
+  block->LookupTable[(addr & 0xFFFFF) >> 1] = NULL;
+  return false;
+#endif
+}
+
+static inline void memSetWordLowInvalidate(CompileBlocks *block, u32 addr)
+{
+  block->LookupTableLow[(addr & 0xFFFFF) >> 1] = NULL;
+}
+
+static inline bool memSetWordHighDirty(CompileBlocks *block, u32 addr, u16 data)
+{
+#if defined(SET_DIRTY)
+  return block->dirtyNeeded(addr) &&
+         T2ReadWord(HighWram, addr & 0xFFFFF) != data;
+#else
+  block->LookupTable[(addr & 0xFFFFF) >> 1] = NULL;
+  return false;
+#endif
+}
+
+static inline void memSetLongLowInvalidate(CompileBlocks *block, u32 addr)
+{
+  u32 index = (addr & 0xFFFFF) >> 1;
+  block->LookupTableLow[index] = NULL;
+  block->LookupTableLow[index + 1] = NULL;
+}
+
+static inline bool memSetLongHighDirty(CompileBlocks *block, u32 addr, u32 data)
+{
+#if defined(SET_DIRTY)
+  if (!block->dirtyNeeded(addr) && !block->dirtyNeeded(addr + 2))
+    return false;
+  return T2ReadLong(HighWram, addr & 0xFFFFF) != data;
+#else
+  u32 index = (addr & 0xFFFFF) >> 1;
+  block->LookupTable[index] = NULL;
+  block->LookupTable[index + 1] = NULL;
+  return false;
+#endif
+}
+
+
+YAB_NO_STACK_PROTECTOR void memSetByte(u32 addr , u8 data )
 {
   dynaLock();
   u32 cycle = 0;
   //LOG("memSetWord %08X, %08X\n", addr, data);
   CompileBlocks * block = CompileBlocks::getInstance();
+  if (yabsys.use_sh2_cache) {
+    switch (addr & 0xDFF00000)
+    {
+    case 0x00200000:
+      memSetByteLowInvalidate(block, addr);
+      break;
+    case 0x06000000:
+      if (memSetByteHighDirty(block, addr, data))
+        block->setDirty(addr);
+      break;
+    default:
+      if ((addr & 0xFF000000) == 0xC0000000)
+        block->LookupTableC[(addr & 0x000FFFFF) >> 1] = NULL;
+      break;
+    }
+    cache_memory_write_b(&CurrentSH2->onchip.cache, addr, data, &cycle);
+    addMemcycle(cycle);
+    dynaFree();
+    return;
+  }
   switch (addr & 0xDFF00000)
   {
   // Low Memory
   case 0x00200000:
-    block->LookupTableLow[  (addr&0x000FFFFF)>>1 ] = NULL;
+    memSetByteLowInvalidate(block, addr);
     T2WriteByte(LowWram, addr & 0xFFFFF, data);
     if (addr & 0x20000000) DynarecSh2::CurrentContext->getDynaSh()->memcycle += 7;
     dynaFree();
@@ -431,13 +568,8 @@ void memSetByte(u32 addr , u8 data )
     break;
   // High Memory
   case 0x06000000:
-#if defined(SET_DIRTY)
-    {
-      if (T2ReadByte(HighWram, addr & 0xFFFFF) != data) block->setDirty(addr);   /* same value: code stays valid */
-    }
-#else
-    block->LookupTable[ (addr&0x000FFFFF)>>1 ] = NULL;
-#endif
+    if (memSetByteHighDirty(block, addr, data))
+      block->setDirty(addr);
     T2WriteByte(HighWram, addr & 0xFFFFF, data);
     if (addr & 0x20000000) DynarecSh2::CurrentContext->getDynaSh()->memcycle += 2;
     dynaFree();
@@ -456,18 +588,38 @@ void memSetByte(u32 addr , u8 data )
   dynaFree();
 }
 
-void memSetWord(u32 addr, u16 data )
+YAB_NO_STACK_PROTECTOR void memSetWord(u32 addr, u16 data )
 {
   dynaLock();
   u32 cycle = 0;
   //LOG("memSetWord %08X, %08X\n", addr, data);
 
   CompileBlocks * block = CompileBlocks::getInstance();
+  if (yabsys.use_sh2_cache) {
+    switch (addr & 0xDFF00000)
+    {
+    case 0x00200000:
+      memSetWordLowInvalidate(block, addr);
+      break;
+    case 0x06000000:
+      if (memSetWordHighDirty(block, addr, data))
+        block->setDirty(addr);
+      break;
+    default:
+      if ((addr & 0xFF000000) == 0xC0000000)
+        block->LookupTableC[(addr & 0x000FFFFF) >> 1] = NULL;
+      break;
+    }
+    cache_memory_write_w(&CurrentSH2->onchip.cache, addr, data, &cycle);
+    addMemcycle(cycle);
+    dynaFree();
+    return;
+  }
   switch (addr & 0xDFF00000)
   {
   // Low Memory
    case 0x00200000:
-    block->LookupTableLow[ (addr&0x000FFFFF)>>1 ] = NULL;
+    memSetWordLowInvalidate(block, addr);
     T2WriteWord(LowWram, addr & 0xFFFFF, data);
     if (addr & 0x20000000) DynarecSh2::CurrentContext->getDynaSh()->memcycle += 7;
     dynaFree();
@@ -475,13 +627,8 @@ void memSetWord(u32 addr, u16 data )
     break;
   // High Memory
    case 0x06000000:  {
-#if defined(SET_DIRTY)
-     {
-       if (T2ReadWord(HighWram, addr & 0xFFFFF) != data) block->setDirty(addr);   /* same value: code stays valid */
-     }
-#else
-     block->LookupTable[(addr & 0x000FFFFF) >> 1] = NULL;
-#endif
+    if (memSetWordHighDirty(block, addr, data))
+      block->setDirty(addr);
     T2WriteWord(HighWram, addr & 0xFFFFF, data);
     if (addr & 0x20000000) DynarecSh2::CurrentContext->getDynaSh()->memcycle += 2;
     dynaFree();
@@ -500,19 +647,40 @@ void memSetWord(u32 addr, u16 data )
   dynaFree();
 }
 
-void memSetLong(u32 addr , u32 data )
+YAB_NO_STACK_PROTECTOR void memSetLong(u32 addr , u32 data )
 {
   dynaLock();
   //LOG("memSetLong %08X, %08X\n", addr, data);
   u32 cycle = 0;
 
   CompileBlocks * block = CompileBlocks::getInstance();
+  if (yabsys.use_sh2_cache) {
+    switch (addr & 0xDFF00000)
+    {
+    case 0x00200000:
+      memSetLongLowInvalidate(block, addr);
+      break;
+    case 0x06000000:
+      if (memSetLongHighDirty(block, addr, data)) {
+        block->setDirty(addr);
+        block->setDirty(addr + 2);
+      }
+      break;
+    default:
+      if ((addr & 0xFF000000) == 0xC0000000)
+        block->LookupTableC[(addr & 0x000FFFFF) >> 1] = NULL;
+      break;
+    }
+    cache_memory_write_l(&CurrentSH2->onchip.cache, addr, data, &cycle);
+    addMemcycle(cycle);
+    dynaFree();
+    return;
+  }
   switch (addr & 0xDFF00000)
   {  
-    // Low Memory
+  // Low Memory
   case 0x00200000:
-    block->LookupTableLow[ (addr & 0x000FFFFF)>>1  ] = NULL;
-    block->LookupTableLow[ ((addr & 0x000FFFFF)>>1) + 1 ] = NULL;
+    memSetLongLowInvalidate(block, addr);
     T2WriteLong(LowWram, addr & 0xFFFFF, data);
     if(addr&0x20000000) DynarecSh2::CurrentContext->getDynaSh()->memcycle += 7;
     dynaFree();
@@ -520,15 +688,10 @@ void memSetLong(u32 addr , u32 data )
     break;
   // High Memory
   case 0x06000000:
-#if defined(SET_DIRTY)
-    if (T2ReadLong(HighWram, addr & 0xFFFFF) != data) {   /* same value: code stays valid */
+    if (memSetLongHighDirty(block, addr, data)) {
       block->setDirty(addr);
       block->setDirty(addr+2);
     }
-#else
-    block->LookupTable[(addr & 0x000FFFFF) >> 1] = NULL;
-    block->LookupTable[((addr & 0x000FFFFF) >> 1) + 1] = NULL;
-#endif
     T2WriteLong(HighWram, addr & 0xFFFFF, data);
     if (addr & 0x20000000) DynarecSh2::CurrentContext->getDynaSh()->memcycle += 2;
     dynaFree();
@@ -547,15 +710,126 @@ void memSetLong(u32 addr , u32 data )
   dynaFree();
 }
 
+/* Cache-on write fast paths.  Only the cacheable Low/High work RAM regions
+   are handled here; every other address falls back to the full accessor.
+   On these regions the cache-use write cost is zero cycles, so no memcycle
+   update is needed.  HWRAM code invalidation can still require the slow
+   path (setDirtySlow); the dirtyNeeded prefilter keeps the common path leaf. */
+YAB_NO_STACK_PROTECTOR void memSetByteCache(u32 addr, u8 data)
+{
+  dynaLock();
+  cache_enty *ca = g_dynarec_cache_ptr;
+  const u32 region = addr & 0xDFF00000u;
+  if (ca->enable && (addr & AREA_MASK) == 0 &&
+      (region == 0x00200000u || region == 0x06000000u)) {
+    CompileBlocks *block = CompileBlocks::getExistingInstance();
+    if (block == NULL) {
+      dynaFree();
+      memSetByte(addr, data);
+      return;
+    }
+    if (region == 0x06000000u && memSetByteHighDirty(block, addr, data)) {
+      dynaFree();
+      memSetByte(addr, data);
+      return;
+    }
+    if (region == 0x00200000u) {
+      memSetByteLowInvalidate(block, addr);
+      cache_lookup_write_b(ca, addr, data);
+      T2WriteByte(LowWram, addr & 0xFFFFF, data);
+    } else {
+      cache_lookup_write_b(ca, addr, data);
+      T2WriteByte(HighWram, addr & 0xFFFFF, data);
+    }
+    dynaFree();
+    return;
+  }
+  dynaFree();
+  memSetByte(addr, data);
+}
+
+YAB_NO_STACK_PROTECTOR void memSetWordCache(u32 addr, u16 data)
+{
+  dynaLock();
+  cache_enty *ca = g_dynarec_cache_ptr;
+  const u32 region = addr & 0xDFF00000u;
+  if (ca->enable && (addr & AREA_MASK) == 0 && !(addr & 0x01) &&
+      (region == 0x00200000u || region == 0x06000000u)) {
+    CompileBlocks *block = CompileBlocks::getExistingInstance();
+    if (block == NULL) {
+      dynaFree();
+      memSetWord(addr, data);
+      return;
+    }
+    if (region == 0x06000000u && memSetWordHighDirty(block, addr, data)) {
+      dynaFree();
+      memSetWord(addr, data);
+      return;
+    }
+    if (region == 0x00200000u) {
+      memSetWordLowInvalidate(block, addr);
+      cache_lookup_write_w(ca, addr, data);
+      T2WriteWord(LowWram, addr & 0xFFFFF, data);
+    } else {
+      cache_lookup_write_w(ca, addr, data);
+      T2WriteWord(HighWram, addr & 0xFFFFF, data);
+    }
+    dynaFree();
+    return;
+  }
+  dynaFree();
+  memSetWord(addr, data);
+}
+
+YAB_NO_STACK_PROTECTOR void memSetLongCache(u32 addr, u32 data)
+{
+  dynaLock();
+  cache_enty *ca = g_dynarec_cache_ptr;
+  const u32 region = addr & 0xDFF00000u;
+  if (ca->enable && (addr & AREA_MASK) == 0 && !(addr & 0x03) &&
+      (region == 0x00200000u || region == 0x06000000u)) {
+    CompileBlocks *block = CompileBlocks::getExistingInstance();
+    if (block == NULL) {
+      dynaFree();
+      memSetLong(addr, data);
+      return;
+    }
+    if (region == 0x06000000u && memSetLongHighDirty(block, addr, data)) {
+      dynaFree();
+      memSetLong(addr, data);
+      return;
+    }
+    if (region == 0x00200000u) {
+      memSetLongLowInvalidate(block, addr);
+      cache_lookup_write_l(ca, addr, data);
+      T2WriteLong(LowWram, addr & 0xFFFFF, data);
+    } else {
+      cache_lookup_write_l(ca, addr, data);
+      T2WriteLong(HighWram, addr & 0xFFFFF, data);
+    }
+    dynaFree();
+    return;
+  }
+  dynaFree();
+  memSetLong(addr, data);
+}
+
 /* Fast path for the SH2 on-chip registers (0xFFFFFE00-0xFFFFFFFF): reads
    skip the generic MappedMemoryRead dispatch. The memory cycle cost for this
    range is 0 in every configuration, so omitting memcycle is equivalent. */
 
-u8 memGetByte(u32 addr)
+YAB_NO_STACK_PROTECTOR YAB_NOINLINE u8 memGetByte(u32 addr)
 {
   dynaLock();
   u8 val;
   u32 cycle = 0;
+
+  if (yabsys.use_sh2_cache && addr < 0xFFFFFE00u) {
+    u8 cached = cache_memory_read_b(&CurrentSH2->onchip.cache, addr, &cycle);
+    addMemcycle(cycle);
+    dynaFree();
+    return cached;
+  }
   
   switch (addr & 0xDFF00000)
   {
@@ -583,12 +857,32 @@ u8 memGetByte(u32 addr)
   dynaFree();
   return val;
 }
+
+/* TAS reads are cache-through even in the cacheable area and do not compare
+   address tags (SH7604 manual 8.4.4).  They must therefore not use the cached
+   byte path above.  The following TAS write still uses memSetByte. */
+YAB_NO_STACK_PROTECTOR u8 memGetByteTas(u32 addr)
+{
+  dynaLock();
+  u32 cycle = 0;
+  u8 val = MappedMemoryReadByteTas(addr, &cycle);
+  addMemcycle(cycle);
+  dynaFree();
+  return val;
+}
  
-u16 memGetWord(u32 addr)
+YAB_NO_STACK_PROTECTOR YAB_NOINLINE u16 memGetWord(u32 addr)
 {
   dynaLock();
   u16 val;
   u32 cycle = 0;
+
+  if (yabsys.use_sh2_cache && addr < 0xFFFFFE00u) {
+    u16 cached = cache_memory_read_w(&CurrentSH2->onchip.cache, addr, &cycle, 0);
+    addMemcycle(cycle);
+    dynaFree();
+    return cached;
+  }
 
   switch (addr & 0xDFF00000)
   {
@@ -617,12 +911,19 @@ u16 memGetWord(u32 addr)
   return val;
 }
 
-u32 memGetLong(u32 addr)
+YAB_NO_STACK_PROTECTOR YAB_NOINLINE u32 memGetLong(u32 addr)
 {
   dynaLock();
 
   u32 val;
   u32 cycle = 0;
+
+  if (yabsys.use_sh2_cache && addr < 0xFFFFFE00u) {
+    u32 cached = cache_memory_read_l(&CurrentSH2->onchip.cache, addr, &cycle);
+    addMemcycle(cycle);
+    dynaFree();
+    return cached;
+  }
   switch (addr & 0xDFF00000)
   {
   // Low Memory
@@ -648,6 +949,45 @@ u32 memGetLong(u32 addr)
   DynarecSh2::CurrentContext->getDynaSh()->memcycle += cycle;
   dynaFree();
   return val;
+}
+
+YAB_NO_STACK_PROTECTOR u8 memGetByteCache(u32 addr)
+{
+  dynaLock();
+  u8 val;
+  cache_enty *ca = g_dynarec_cache_ptr;
+  if (cache_memory_hit_b(ca, addr, &val)) {
+    dynaFree();
+    return val;
+  }
+  dynaFree();
+  return memGetByte(addr);
+}
+
+YAB_NO_STACK_PROTECTOR u16 memGetWordCache(u32 addr)
+{
+  dynaLock();
+  u16 val;
+  cache_enty *ca = g_dynarec_cache_ptr;
+  if (cache_memory_hit_w(ca, addr, &val)) {
+    dynaFree();
+    return val;
+  }
+  dynaFree();
+  return memGetWord(addr);
+}
+
+YAB_NO_STACK_PROTECTOR u32 memGetLongCache(u32 addr)
+{
+  dynaLock();
+  u32 val;
+  cache_enty *ca = g_dynarec_cache_ptr;
+  if (cache_memory_hit_l(ca, addr, &val)) {
+    dynaFree();
+    return val;
+  }
+  dynaFree();
+  return memGetLong(addr);
 }
 
 #if defined(__JETSON__) || defined(__N2__) || defined(__XU4__) || defined(__RP64__)
@@ -803,4 +1143,3 @@ extern "C" int SH2DynRemoveInterruptHit(SH2_struct *context, u8 vector) {
   pctx->RemoveInterrupt(vector, 0);
   return pctx->m_IntruptTbl.size() != prev_cnt;
 }
-

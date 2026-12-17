@@ -31,7 +31,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #ifndef DYN_BACKEND_ARM64_H
 #define DYN_BACKEND_ARM64_H
 
-#define PROLOGSIZE		     (11*4)
+#define PROLOGSIZE		     (12*4)
 #define SEPERATORSIZE_NORMAL (2*4)
 #define NORMAL_CLOCK_OFFSET 4
 #define NORMAL_CLOCK_OFFSET_DEBUG 4

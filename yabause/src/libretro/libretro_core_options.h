@@ -204,6 +204,20 @@ static struct retro_core_option_v2_definition option_defs_us[] = {
       "dynarec"
    },
    {
+      "yabasanshiro_sh2_cache",
+      "SH2 Cache (restart)",
+      NULL,
+      "Emulate the SH-2 on-chip cache. Needed by a few games; costs host performance.",
+      NULL,
+      "system",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled"
+   },
+   {
       "yabasanshiro_addon_cart",
       "Addon Cartridge (restart)",
       NULL,

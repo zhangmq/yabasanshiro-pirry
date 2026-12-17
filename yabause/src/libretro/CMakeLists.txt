@@ -8,6 +8,23 @@ if(NOT CMAKE_BUILD_TYPE)
    set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
 
+# Link-time optimization across the whole core.  -fno-semantic-interposition
+# is what makes it useful here: without it GCC keeps internal calls
+# preemptible, so they go through the PLT and cannot be inlined.  The option is
+# off by default so other build lanes are unchanged unless they opt in.
+option(YAB_LTO "Enable link-time optimization in the libretro core" OFF)
+if(YAB_LTO)
+   if(NOT CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+      message(FATAL_ERROR "YAB_LTO requires GCC or Clang")
+   endif()
+   add_compile_options(
+      "$<$<COMPILE_LANGUAGE:C>:-flto>"
+      "$<$<COMPILE_LANGUAGE:CXX>:-flto>"
+      "$<$<COMPILE_LANGUAGE:C>:-fno-semantic-interposition>"
+      "$<$<COMPILE_LANGUAGE:CXX>:-fno-semantic-interposition>")
+   add_link_options(-flto)
+endif()
+
 # Dependencies: the SAME sources and pins the standalone uses, so the two builds
 # can never drift apart:
 #   libchdr  devmiyax/libchdr @ 074ff1614f2a685f2b5a95b0e788bff6297d5680

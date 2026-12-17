@@ -206,7 +206,7 @@ jobs:
         # Desktop GL (the host front end's GL driver) and Vulkan in one core:
         # the backend is the front end's choice through GET_PREFERRED_HW_RENDER.
         run: |
-          ./build-libretro.sh --build build-x86_64 \
+          ./build-libretro.sh --build build-x86_64 --lto \
             -DYAB_GL_DESKTOP=ON -DYAB_LIBRETRO_VULKAN=ON
 
       - name: Report what was built

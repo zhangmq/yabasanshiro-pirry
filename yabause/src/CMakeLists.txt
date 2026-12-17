@@ -29,6 +29,7 @@ set(yabause_HEADERS
 	shaders/FXAA_DefaultES.h
 	frameprofile.h
 	sh2cache.h
+	sh2cache_inline.h
 	BackupManager.h
 	base64.h
 	json/json.h	)
@@ -153,12 +154,6 @@ else ()
 	# no Vulkan or GL header, only the C++ standard library.
 	set(yabause_SOURCES ${yabause_SOURCES} vulkan/VkShaderTexts.cpp)
 endif ()
-
-option(YAB_WANT_SH2_CACHE "Enable Sh2 cache emulation" OFF)
-if (YAB_WANT_SH2_CACHE)
-    add_definitions(-DCACHE_ENABLE=1)
-    add_definitions(-DEXEC_FROM_CACHE=1)
-endif()
 
 #-------------------------------------------------------
 
@@ -1155,6 +1150,3 @@ option(YAB_TESTS "Build test programs for cores" OFF)
 if (YAB_TESTS)
 	add_subdirectory("tools")
 endif()
-
-
-

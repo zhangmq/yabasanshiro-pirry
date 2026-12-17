@@ -225,7 +225,7 @@ static bool LoopAddressWanders(u32 b_addr, u32 e_addr)
   if (words > 129) return false;  /* safety limit */
   u16 w[129];
   for (u32 i = 0; i < words; i++)
-    w[i] = MappedMemoryReadWord(b_addr + (i << 1), NULL);
+    w[i] = MappedMemoryReadInst(b_addr + (i << 1), NULL);
 
   /* Wandering detection. A load wanders only if its address depends
      circularly on itself: r is loaded from memory via a base that (directly
@@ -386,7 +386,7 @@ static int ComputeLoopScan(u32 b, u32 e, unsigned *cmp_op, unsigned *cont, unsig
 {
   if (e < b || (e - b) > 128) return 0;
   for (u32 a = b; a <= e; a += 2) {
-    const u16 op = MappedMemoryReadWord(a, NULL);
+    const u16 op = MappedMemoryReadInst(a, NULL);
     const int n = (op >> 8) & 0xF, m = (op >> 4) & 0xF;
     switch (op >> 12) {
       case 0x0:
@@ -460,7 +460,7 @@ static bool CycleJumpsTo(u32 b_addr, u32 e_addr, u32 goal)
     if (a < b_addr || a > e_addr) continue;
     /* second argument = cycle counter; read exactly as CompileBlock reads the
        opcodes, so this sees what is in the block */
-    const u16 op = MappedMemoryReadWord(a, NULL);
+    const u16 op = MappedMemoryReadInst(a, NULL);
     s32 disp;
     if ((op & 0xF000) == 0xA000) {                      /* bra   disp12 */
       disp = (op & 0x800) ? (s32)((op & 0xFFF) | 0xFFFFF000) : (s32)(op & 0xFFF);
@@ -469,8 +469,8 @@ static bool CycleJumpsTo(u32 b_addr, u32 e_addr, u32 goal)
       disp = (s32)(signed char)(op & 0x00FF);
       /* fall-through path of a non-delayed bt/bf (the block ends exactly here) leads to `bra target ; nop` */
       if (a == e_addr && ((op & 0xFF00) == 0x8900 || (op & 0xFF00) == 0x8B00)) {
-        const u16 t0 = MappedMemoryReadWord(e_addr + 2, NULL);
-        const u16 t1 = MappedMemoryReadWord(e_addr + 4, NULL);
+        const u16 t0 = MappedMemoryReadInst(e_addr + 2, NULL);
+        const u16 t1 = MappedMemoryReadInst(e_addr + 4, NULL);
         if ((t0 & 0xF000) == 0xA000 && t1 == 0x0009) {
           const s32 td = (t0 & 0x800) ? (s32)((t0 & 0xFFF) | 0xFFFFF000) : (s32)(t0 & 0xFFF);
           if ((u32)(e_addr + 2 + 4 + (td << 1)) == goal) {
@@ -1511,7 +1511,7 @@ int CompileBlocks::EmmitCode(Block *page, addrs * ParentT, bool is_slave )
   //while (ptr - startptr < MaxSize) {
   while (1) {
     // translate the opcode and insert code
-    op = MappedMemoryReadWord(addr, NULL);
+    op = MappedMemoryReadInst(addr, NULL);
 #ifdef SET_DIRTY
     if (ParentT) {
       /* Check whether the entry is already present instead of using
@@ -1547,7 +1547,7 @@ int CompileBlocks::EmmitCode(Block *page, addrs * ParentT, bool is_slave )
     }else if(delay == 1 || delay == 5) {
       calsize = (ptr - startptr) + *asm_list[i].size + nomal_seperator_size + Y_MAX(internal_jmp_size,DELAYJUMPSIZE) + EPILOGSIZE;
     } else {
-      u32 op2 = memGetWord(addr+2);
+      u32 op2 = MappedMemoryReadInst(addr+2, NULL);
       u32 delayop = dsh2_instructions[op2];
       calsize = (ptr - startptr) + *asm_list[i].size + *asm_list[delayop].size + 
       delay_seperator_size + Y_MAX(internal_delay_jmp_size,SEPERATORSIZE_DELAY_AFTER) + EPILOGSIZE;
@@ -1558,7 +1558,7 @@ int CompileBlocks::EmmitCode(Block *page, addrs * ParentT, bool is_slave )
     }else if(delay == 1 || delay == 5) {
       calsize = (ptr - startptr) + *asm_list[i].size + nomal_seperator_size + DELAYJUMPSIZE + EPILOGSIZE;
     } else {
-      u32 op2 = MappedMemoryReadWord(addr+2,NULL);
+      u32 op2 = MappedMemoryReadInst(addr+2,NULL);
       u32 delayop = dsh2_instructions[op2];
       calsize = (ptr - startptr) + *asm_list[i].size + *asm_list[delayop].size + delay_seperator_size + SEPERATORSIZE_DELAY_AFTER + EPILOGSIZE;
     }
@@ -1573,7 +1573,8 @@ int CompileBlocks::EmmitCode(Block *page, addrs * ParentT, bool is_slave )
 
     // Inifinity Loop Detection
     if (count == 0 && (op & 0xF00F) == 0x6000) { // mov ? R0
-      u32 loopcheck = memGetLong(addr + 2);
+      u32 loopcheck = ((u32)MappedMemoryReadInst(addr + 2, NULL) << 16) |
+                      MappedMemoryReadInst(addr + 4, NULL);
       if ((loopcheck & 0xFF00FFFF) == 0xC80089FC) { // test, bf
         page->flags |= BLOCK_LOOP;
       }
@@ -1729,7 +1730,7 @@ int CompileBlocks::EmmitCode(Block *page, addrs * ParentT, bool is_slave )
       ptr += *(asm_list[i].size) + delay_seperator_size;
 
       // Get NExt instruction
-      temp = MappedMemoryReadWord(addr,NULL);
+      temp = MappedMemoryReadInst(addr,NULL);
 #ifdef SET_DIRTY
       if (ParentT) {
         /* same duplicate check as above */
@@ -2009,12 +2010,26 @@ DynarecSh2::DynarecSh2() {
      else tail-jumps to the C functions, so results are identical. HWRAM writes
      check the presence bits: if they are clear the store is done directly,
      otherwise the C function runs (invalidation). */
-  m_pDynaSh2->getmembyte = (uintptr_t)memGetByteFast5;
-  m_pDynaSh2->getmemword = (uintptr_t)memGetWordFast5;
-  m_pDynaSh2->getmemlong = (uintptr_t)memGetLongFast5;
-  m_pDynaSh2->setmembyte = (uintptr_t)memSetByteFast;
-  m_pDynaSh2->setmemword = (uintptr_t)memSetWordFast;
-  m_pDynaSh2->setmemlong = (uintptr_t)memSetLongFast;
+  if (yabsys.use_sh2_cache) {
+    /* The cache has to see every access, so the assembly fast paths (which
+       read HWRAM/LowWRAM directly) cannot be used. */
+    m_pDynaSh2->getmembyte = (uintptr_t)memGetByteCache;
+    m_pDynaSh2->getmemword = (uintptr_t)memGetWordCache;
+    m_pDynaSh2->getmemlong = (uintptr_t)memGetLongCache;
+    m_pDynaSh2->setmembyte = (uintptr_t)memSetByteCache;
+    m_pDynaSh2->setmemword = (uintptr_t)memSetWordCache;
+    m_pDynaSh2->setmemlong = (uintptr_t)memSetLongCache;
+    m_pDynaSh2->getmembytetas = (uintptr_t)memGetByteTas;
+  }
+  else {
+    m_pDynaSh2->getmembyte = (uintptr_t)memGetByteFast5;
+    m_pDynaSh2->getmemword = (uintptr_t)memGetWordFast5;
+    m_pDynaSh2->getmemlong = (uintptr_t)memGetLongFast5;
+    m_pDynaSh2->setmembyte = (uintptr_t)memSetByteFast;
+    m_pDynaSh2->setmemword = (uintptr_t)memSetWordFast;
+    m_pDynaSh2->setmemlong = (uintptr_t)memSetLongFast;
+    m_pDynaSh2->getmembytetas = (uintptr_t)memGetByteFast5;
+  }
   m_pDynaSh2->eachclock = (uintptr_t)DebugEachClock;
   /* The work RAM pointers may not exist yet here (the constructor can run
      before memory is allocated), so they are also refreshed on every block
@@ -2469,7 +2484,7 @@ int DynarecSh2GetDisasmebleString(string & out, u32 from, u32 to) {
   char linebuf[128];
   if (from > to) return -1;
   for (u32 i = from; i < (to+2); i += 2) {
-    SH2Disasm(i, MappedMemoryReadWord(i,NULL), 0, NULL, linebuf);
+    SH2Disasm(i, MappedMemoryReadInst(i,NULL), 0, NULL, linebuf);
     out += linebuf;
     out += "\n";
   }

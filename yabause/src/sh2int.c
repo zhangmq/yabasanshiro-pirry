@@ -194,33 +194,21 @@ static u32 FASTCALL FetchBios(u32 addr)
     }
   }
 
-#if CACHE_ENABLE
-   return cache_memory_read_w(&CurrentSH2->onchip.cache, addr);
-#else
    return T2ReadWord(BiosRom, addr & 0x7FFFF);
-#endif
 }
 
 //////////////////////////////////////////////////////////////////////////////
 
 static u32 FASTCALL FetchCs0(u32 addr)
 {
-#if CACHE_ENABLE
-   return cache_memory_read_w(&CurrentSH2->onchip.cache, addr);
-#else
    return CartridgeArea->Cs0ReadWord(addr);
-#endif
 }
 
 //////////////////////////////////////////////////////////////////////////////
 
 static u32 FASTCALL FetchLWram(u32 addr)
 {
-#if CACHE_ENABLE
-	return cache_memory_read_w(&CurrentSH2->onchip.cache, addr);
-#else
 	return T2ReadWord(LowWram, addr & 0xFFFFF);
-#endif
 
 }
 
@@ -228,11 +216,7 @@ static u32 FASTCALL FetchLWram(u32 addr)
 
 static u32 FASTCALL FetchHWram(u32 addr)
 {
-#if CACHE_ENABLE
-	return cache_memory_read_w(&CurrentSH2->onchip.cache, addr);
-#else
 	return T2ReadWord(HighWram, addr & 0xFFFFF);
-#endif
 }
 
 extern u8 * Vdp1Ram;
@@ -255,14 +239,23 @@ static u32 FASTCALL FetchInvalid(UNUSED u32 addr)
 
 //////////////////////////////////////////////////////////////////////////////
 
+static INLINE u32 FASTCALL FetchInstruction(u32 addr)
+{
+   if (yabsys.use_sh2_cache)
+      return MappedMemoryReadInst(addr, NULL);
+#ifdef EXEC_FROM_CACHE
+   if ((addr & 0xC0000000) == 0xC0000000)
+      return DataArrayReadWord(addr);
+#endif
+   return fetchlist[(addr >> 20) & 0x0FF](addr);
+}
+
+//////////////////////////////////////////////////////////////////////////////
+
 static void FASTCALL SH2delay(SH2_struct * sh, u32 addr)
 {
    // Fetch Instruction
-#ifdef EXEC_FROM_CACHE
-   if ((addr & 0xC0000000) == 0xC0000000) sh->instruction = DataArrayReadWord(addr);
-   else
-#endif
-   sh->instruction = fetchlist[(addr >> 20) & 0x0FF](addr);
+   sh->instruction = FetchInstruction(addr);
 
 #ifdef DMPHISTORY
    sh->pchistory_index++;
@@ -2455,7 +2448,7 @@ static void FASTCALL SH2tas(SH2_struct * sh)
    s32 temp;
    s32 n = INSTRUCTION_B(sh->instruction);
 
-   temp=(s32) MappedMemoryReadByte(sh->regs.R[n], &cycle);
+   temp=(s32) MappedMemoryReadByteTas(sh->regs.R[n], &cycle);
 
    if (temp==0)
       sh->regs.SR.part.T=1;
@@ -3074,11 +3067,7 @@ FASTCALL void SH2DebugInterpreterExec(SH2_struct *context, u32 cycles)
 #endif
 
       // Fetch Instruction
-#ifdef EXEC_FROM_CACHE
-      if ((context->regs.PC & 0xC0000000) == 0xC0000000) context->instruction = DataArrayReadWord(context->regs.PC);
-      else
-#endif
-      context->instruction = fetchlist[(context->regs.PC >> 20) & 0x0FF](context->regs.PC);
+      context->instruction = FetchInstruction(context->regs.PC);
 
       SH2HandleBackTrace(context);
       SH2HandleStepOverOut(context);
@@ -3121,11 +3110,7 @@ FASTCALL void SH2InterpreterExec(SH2_struct *context, u32 cycles)
    {
 
       // Fetch Instruction
-#ifdef EXEC_FROM_CACHE
-      if ((context->regs.PC & 0xC0000000) == 0xC0000000) context->instruction = DataArrayReadWord(context->regs.PC);
-      else
-#endif
-      context->instruction = fetchlist[(context->regs.PC >> 20) & 0x0FF](context->regs.PC);
+      context->instruction = FetchInstruction(context->regs.PC);
 
       // Execute it
       opcodes[context->instruction](context);

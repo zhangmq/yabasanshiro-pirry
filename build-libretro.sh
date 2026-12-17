@@ -1,12 +1,13 @@
 #!/bin/sh
 # Build the libretro core (yabasanshiro_libretro.so).
 #
-#   ./build-libretro.sh [--release] [--clean] [--build DIR] [--toolchain FILE] [cmake args...]
+#   ./build-libretro.sh [--release] [--clean] [--lto] [--build DIR] [--toolchain FILE] [cmake args...]
 #
 #   --build DIR       build directory              (default: ./build-libretro)
 #   --clean           remove the build directory first
 #   --release         wipe the dependency cache first, so every source is
 #                     fetched online - this is what a release build must prove
+#   --lto             link-time optimization across the core (GCC/Clang)
 #   --toolchain FILE  CMake toolchain file (default: none, i.e. build with the
 #                     host compiler; the dynarec helper library follows
 #                     CMAKE_SYSTEM_PROCESSOR, see yabause/src/libretro)
@@ -27,9 +28,11 @@ BUILD=$ROOT/build-libretro
 DEPS=${YAB_DEPS_CACHE:-$ROOT/deps}
 TOOLCHAIN=${YAB_TOOLCHAIN_FILE:-}
 RELEASE=0
+LTO=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --release)   RELEASE=1; shift ;;
+    --lto)       LTO=1; shift ;;
     --clean)     rm -rf "$BUILD"; shift ;;
     --build)     BUILD=$2; shift 2 ;;
     --toolchain) TOOLCHAIN=$2; shift 2 ;;
@@ -87,6 +90,9 @@ JOBS=${JOBS:-$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || ech
 
 set -- -S "$ROOT/yabause/src/libretro" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release \
        -DYAB_DEPS_CACHE="$DEPS" "$@"
+if [ "$LTO" = 1 ]; then
+  set -- "$@" -DYAB_LTO=ON
+fi
 if [ -n "$TOOLCHAIN" ]; then
   set -- "$@" -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN"
 fi
