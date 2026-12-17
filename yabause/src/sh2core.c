@@ -42,6 +42,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 */
 
 #include <stdlib.h>
+#include <stddef.h>
 #include "sh2core.h"
 #include "debug.h"
 #include "memory.h"
@@ -191,6 +192,12 @@ void SH2Reset(SH2_struct *context)
 {
    int i;
 
+   // The dynarec reset sequence fetches the reset vector from memory before
+   // the rest of the CPU reset has run.  Cache dispatches therefore need a
+   // valid CurrentSH2 and a cleared cache state (cache disabled) already.
+   CurrentSH2 = context;
+   cache_clear(&context->onchip.cache);
+
    SH2Core->Reset(context);
    
    // Reset general registers
@@ -228,8 +235,6 @@ void SH2Reset(SH2_struct *context)
 
    // Reset Onchip modules
    OnchipReset(context);
-   CurrentSH2 = context;
-   cache_clear(&context->onchip.cache);
 
    // Reset backtrace
    context->bt.numbacktrace = 0;
@@ -1565,15 +1570,7 @@ void FASTCALL OnchipWriteByte(u32 addr, u8 val) {
          return;
       case 0x092:
          CurrentSH2->onchip.CCR = val & 0xCF;
-		 if (val & 0x10){
-			 cache_clear(&CurrentSH2->onchip.cache);
-		 }
-		 if ( (CurrentSH2->onchip.CCR & 0x01)  ){
-			 cache_enable(&CurrentSH2->onchip.cache);
-		 }
-		 else{
-			 cache_disable(&CurrentSH2->onchip.cache);
-		 }
+         cache_set_ccr(&CurrentSH2->onchip.cache, val);
          return;
       case 0x0E0:
          CurrentSH2->onchip.ICR = ((val & 0x1) << 8) | (CurrentSH2->onchip.ICR & 0xFEFF);
@@ -1685,15 +1682,7 @@ void FASTCALL OnchipWriteWord(u32 addr, u16 val) {
          return;
       case 0x092:
          CurrentSH2->onchip.CCR = val & 0xCF;
-		 if (val&0x10){
-			 cache_clear( &CurrentSH2->onchip.cache );
-		 }
-		 if ((CurrentSH2->onchip.CCR & 0x01)){
-			 cache_enable(&CurrentSH2->onchip.cache);
-		 }
-		 else{
-			 cache_disable(&CurrentSH2->onchip.cache);
-		 }
+         cache_set_ccr(&CurrentSH2->onchip.cache, val);
          return;
       case 0x0E0:
          CurrentSH2->onchip.ICR = val & 0x0101;
@@ -1998,113 +1987,6 @@ void FASTCALL OnchipWriteLong(u32 addr, u32 val)  {
 }
 
 //////////////////////////////////////////////////////////////////////////////
-
-u32 FASTCALL AddressArrayReadLong(u32 addr) {
-#ifdef CACHE_ENABLE
-   int way = (CurrentSH2->onchip.CCR >> 6) & 3;
-   int entry = (addr & 0x3FC) >> 4;
-   u32 data = CurrentSH2->onchip.cache.way[way][entry].tag;
-   data |= CurrentSH2->onchip.cache.lru[entry] << 4;
-   data |= CurrentSH2->onchip.cache.way[way][entry].v << 2;
-   return data;
-#else
-   return CurrentSH2->AddressArray[(addr & 0x3FC) >> 2];
-#endif
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-void FASTCALL AddressArrayWriteLong(u32 addr, u32 val)  {
-#ifdef CACHE_ENABLE
-   int way = (CurrentSH2->onchip.CCR >> 6) & 3;
-   int entry = (addr & 0x3FC) >> 4;
-   CurrentSH2->onchip.cache.way[way][entry].tag = addr & 0x1FFFFC00;
-   CurrentSH2->onchip.cache.way[way][entry].v = (addr >> 2) & 1;
-   CurrentSH2->onchip.cache.lru[entry] = (val >> 4) & 0x3f;
-#else
-   CurrentSH2->AddressArray[(addr & 0x3FC) >> 2] = val;
-#endif
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-u8 FASTCALL DataArrayReadByte(u32 addr) {
-#ifdef CACHE_ENABLE
-   int way = (addr >> 10) & 3;
-   int entry = (addr >> 4) & 0x3f;
-   return CurrentSH2->onchip.cache.way[way][entry].data[addr&0xf];
-#else
-   return T2ReadByte(CurrentSH2->DataArray, addr & 0xFFF);
-#endif
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-u16 FASTCALL DataArrayReadWord(u32 addr) {
-#ifdef CACHE_ENABLE
-   int way = (addr >> 10) & 3;
-   int entry = (addr >> 4) & 0x3f;
-   return ((u16)(CurrentSH2->onchip.cache.way[way][entry].data[addr&0xf]) << 8) | CurrentSH2->onchip.cache.way[way][entry].data[(addr&0xf) + 1];
-#else
-   return T2ReadWord(CurrentSH2->DataArray, addr & 0xFFF);
-#endif
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-u32 FASTCALL DataArrayReadLong(u32 addr) {
-#ifdef CACHE_ENABLE
-   int way = (addr >> 10) & 3;
-   int entry = (addr >> 4) & 0x3f;
-   u32 data = ((u32)(CurrentSH2->onchip.cache.way[way][entry].data[addr&0xf]) << 24) |
-      ((u32)(CurrentSH2->onchip.cache.way[way][entry].data[(addr& 0xf) + 1]) << 16) |
-      ((u32)(CurrentSH2->onchip.cache.way[way][entry].data[(addr& 0xf) + 2]) << 8) |
-      ((u32)(CurrentSH2->onchip.cache.way[way][entry].data[(addr& 0xf) + 3]) << 0);
-   return data;
-#else
-   return T2ReadLong(CurrentSH2->DataArray, addr & 0xFFF);
-#endif
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-void FASTCALL DataArrayWriteByte(u32 addr, u8 val)  {
-#ifdef CACHE_ENABLE
-   int way = (addr >> 10) & 3;
-   int entry = (addr >> 4) & 0x3f;
-   CurrentSH2->onchip.cache.way[way][entry].data[addr&0xf] = val;
-#else
-   T2WriteByte(CurrentSH2->DataArray, addr & 0xFFF, val);
-#endif
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-void FASTCALL DataArrayWriteWord(u32 addr, u16 val)  {
-#ifdef CACHE_ENABLE
-   int way = (addr >> 10) & 3;
-   int entry = (addr >> 4) & 0x3f;
-   CurrentSH2->onchip.cache.way[way][entry].data[addr&0xf] = val >> 8;
-   CurrentSH2->onchip.cache.way[way][entry].data[(addr&0xf) + 1] = val;
-#else
-   T2WriteWord(CurrentSH2->DataArray, addr & 0xFFF, val);
-#endif
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-void FASTCALL DataArrayWriteLong(u32 addr, u32 val)  {
-#ifdef CACHE_ENABLE
-   int way = (addr >> 10) & 3;
-   int entry = (addr >> 4) & 0x3f;
-   CurrentSH2->onchip.cache.way[way][entry].data[(addr& 0xf)] = ((val >> 24) & 0xFF);
-   CurrentSH2->onchip.cache.way[way][entry].data[(addr& 0xf) + 1] = ((val >> 16) & 0xFF);
-   CurrentSH2->onchip.cache.way[way][entry].data[(addr& 0xf) + 2] = ((val >> 8) & 0xFF);
-   CurrentSH2->onchip.cache.way[way][entry].data[(addr& 0xf) + 3] = ((val >> 0) & 0xFF);
-#else
-   T2WriteLong(CurrentSH2->DataArray, addr & 0xFFF, val);
-#endif
-}
 
 //////////////////////////////////////////////////////////////////////////////
 
@@ -2464,7 +2346,7 @@ void DMATransferCycles(Dmac * dmac, int cycles ){
          case 0:
             while( dmac->copy_clock >= 0 )  {
                dmac->copy_clock -= eat;
-				       MappedMemoryWriteByteNocache(*dmac->DAR, MappedMemoryReadByteNocache(*dmac->SAR));
+				       MappedMemoryWriteByteNocache(*dmac->DAR, MappedMemoryReadByteNocache(*dmac->SAR, NULL), NULL);
                *dmac->SAR += srcInc;
                *dmac->DAR += destInc;
                *dmac->TCR -= 1;
@@ -2487,7 +2369,7 @@ void DMATransferCycles(Dmac * dmac, int cycles ){
             srcInc *= 2;
             while (dmac->copy_clock >= 0) {
               dmac->copy_clock -= eat;
-				      MappedMemoryWriteWordNocache(*dmac->DAR, MappedMemoryReadWordNocache(*dmac->SAR));
+				      MappedMemoryWriteWordNocache(*dmac->DAR, MappedMemoryReadWordNocache(*dmac->SAR, NULL), NULL);
                *dmac->SAR += srcInc;
                *dmac->DAR += destInc;
                *dmac->TCR -= 1;
@@ -2510,9 +2392,9 @@ void DMATransferCycles(Dmac * dmac, int cycles ){
             srcInc *= 4;
             while (dmac->copy_clock >= 0) {
               dmac->copy_clock -= eat;
-               u32 val = MappedMemoryReadLongNocache(*dmac->SAR);
+               u32 val = MappedMemoryReadLongNocache(*dmac->SAR, NULL);
                //printf("CPU DMA src:%08X dst:%08X val:%08X\n", *SAR, *DAR, val);
-				       MappedMemoryWriteLongNocache(*dmac->DAR,val);
+				       MappedMemoryWriteLongNocache(*dmac->DAR,val, NULL);
                *dmac->DAR += destInc;
                *dmac->SAR += srcInc;
                *dmac->TCR -= 1;
@@ -2534,9 +2416,9 @@ void DMATransferCycles(Dmac * dmac, int cycles ){
            srcInc *= 4;
            while (dmac->copy_clock >= 0) {
              dmac->copy_clock -= (eat>>2);
-             u32 val = MappedMemoryReadLongNocache(*dmac->SAR);
+             u32 val = MappedMemoryReadLongNocache(*dmac->SAR, NULL);
              //printf("CPU DMA src:%08X dst:%08X val:%08X\n", *SAR, *DAR, val);
-             MappedMemoryWriteLongNocache(*dmac->DAR, val);
+             MappedMemoryWriteLongNocache(*dmac->DAR, val, NULL);
              *dmac->DAR += destInc;
              *dmac->SAR += srcInc;
              *dmac->TCR -= 1;
@@ -2590,7 +2472,7 @@ void DMATransfer(u32 *CHCR, u32 *SAR, u32 *DAR, u32 *TCR, u32 *VCRDMA)
       switch (size = ((*CHCR & 0x0C00) >> 10)) {
          case 0:
             for (i = 0; i < *TCR; i++) {
-				MappedMemoryWriteByteNocache(*DAR, MappedMemoryReadByteNocache(*SAR));
+				MappedMemoryWriteByteNocache(*DAR, MappedMemoryReadByteNocache(*SAR, NULL), NULL);
                *SAR += srcInc;
                *DAR += destInc;
             }
@@ -2602,7 +2484,7 @@ void DMATransfer(u32 *CHCR, u32 *SAR, u32 *DAR, u32 *TCR, u32 *VCRDMA)
             srcInc *= 2;
 
             for (i = 0; i < *TCR; i++) {
-				MappedMemoryWriteWordNocache(*DAR, MappedMemoryReadWordNocache(*SAR));
+				MappedMemoryWriteWordNocache(*DAR, MappedMemoryReadWordNocache(*SAR, NULL), NULL);
                *SAR += srcInc;
                *DAR += destInc;
             }
@@ -2613,9 +2495,9 @@ void DMATransfer(u32 *CHCR, u32 *SAR, u32 *DAR, u32 *TCR, u32 *VCRDMA)
             destInc *= 4;
             srcInc *= 4;
             for (i = 0; i < *TCR; i++) {
-               u32 val = MappedMemoryReadLongNocache(*SAR);
+               u32 val = MappedMemoryReadLongNocache(*SAR, NULL);
                //printf("CPU DMA src:%08X dst:%08X val:%08X\n", *SAR, *DAR, val);
-				   MappedMemoryWriteLongNocache(*DAR,val);
+				   MappedMemoryWriteLongNocache(*DAR,val, NULL);
                *DAR += destInc;
                *SAR += srcInc;
             }
@@ -2631,11 +2513,11 @@ void DMATransfer(u32 *CHCR, u32 *SAR, u32 *DAR, u32 *TCR, u32 *VCRDMA)
            srcInc *= 4;
            for (i = 0; i < *TCR; i += 4) {
              for (i2 = 0; i2 < 4; i2++) {
-               buffer[i2] = MappedMemoryReadLongNocache((*SAR + (i2 << 2) & 0x07FFFFFC));
+               buffer[i2] = MappedMemoryReadLongNocache((*SAR + (i2 << 2) & 0x07FFFFFC), NULL);
              }
              *SAR += 0x10;
              for (i2 = 0; i2 < 4; i2++) {
-               MappedMemoryWriteLongNocache(*DAR & 0x07FFFFFC, buffer[i2]);
+               MappedMemoryWriteLongNocache(*DAR & 0x07FFFFFC, buffer[i2], NULL);
                if (show) {
                  LOG("mov %08X @%08X", buffer[i2], *DAR);
                }
@@ -2859,10 +2741,10 @@ int SH2SaveState(SH2_struct *context, FILE *fp)
 
    // Write header
    if (context->isslave == 0)
-      offset = StateWriteHeader(fp, "MSH2", 4);
+      offset = StateWriteHeader(fp, "MSH2", 5);
    else
    {
-      offset = StateWriteHeader(fp, "SSH2", 4);
+      offset = StateWriteHeader(fp, "SSH2", 5);
       ywrite(&check, (void *)&yabsys.IsSSH2Running, 1, 1, fp);
    }
 
@@ -2904,6 +2786,38 @@ int SH2SaveState(SH2_struct *context, FILE *fp)
 
 //////////////////////////////////////////////////////////////////////////////
 
+/* Version 4 saved the old cache layout.  The non-cache on-chip fields have the
+   same order in both layouts; only the cache member changed size/layout. */
+static void convV4toV5(Onchip_struct *dst, const Onchip_struct_v4 *src)
+{
+   const size_t pre = offsetof(Onchip_struct, cache);
+   const size_t pre_src = offsetof(Onchip_struct_v4, cache);
+   const size_t post = sizeof(Onchip_struct) - pre - sizeof(dst->cache);
+   const size_t post_src = sizeof(Onchip_struct_v4) - pre_src - sizeof(src->cache);
+
+   memcpy(dst, src, pre);
+   memcpy((u8 *)dst + pre + sizeof(dst->cache),
+          (u8 *)src + pre_src + sizeof(src->cache),
+          post < post_src ? post : post_src);
+   memset(&dst->cache, 0, sizeof(dst->cache));
+}
+
+/* Old cache-off builds used the legacy DataArray as the 4K on-chip RAM.
+   With the runtime cache enabled the same storage is the cache data array;
+   preserve the old state's observable data-array bytes when loading it. */
+static void convV4DataArray(SH2_struct *context)
+{
+   u32 ea;
+   for (ea = 0; ea < 0x1000; ea++) {
+      u32 entry = (ea >> 4) & 0x3F;
+      u32 way = (ea >> 10) & 3;
+      context->onchip.cache.way[entry].data[way][ea & 0xF] =
+         T2ReadByte(context->DataArray, ea);
+   }
+}
+
+//////////////////////////////////////////////////////////////////////////////
+
 int SH2LoadState(SH2_struct *context, FILE *fp, UNUSED int version, int size)
 {
    IOCheck_struct check = { 0, 0 };
@@ -2926,11 +2840,27 @@ int SH2LoadState(SH2_struct *context, FILE *fp, UNUSED int version, int size)
 
    // Read onchip registers
    if (version < 2) {
-     yread(&check, (void *)&context->onchip, sizeof(Onchip_struct)-sizeof(u32)/*CHCR0M*/-sizeof(u32)/*WTCSRM*/ , 1, fp);
+     Onchip_struct_v4 v4;
+     memset(&v4, 0, sizeof(v4));
+     yread(&check, (void *)&v4, sizeof(Onchip_struct_v4)-sizeof(u32)/*CHCR0M*/-sizeof(u32)/*WTCSRM*/ , 1, fp);
+     convV4toV5(&context->onchip, &v4);
    }else if (version == 3) {
-      yread(&check, (void *)&context->onchip, sizeof(Onchip_struct)-sizeof(u32)/*WTCSRM*/, 1, fp);
+      Onchip_struct_v4 v4;
+      memset(&v4, 0, sizeof(v4));
+      yread(&check, (void *)&v4, sizeof(Onchip_struct_v4)-sizeof(u32)/*WTCSRM*/, 1, fp);
+      convV4toV5(&context->onchip, &v4);
+   }else if (version == 4) {
+      Onchip_struct_v4 v4;
+      memset(&v4, 0, sizeof(v4));
+      yread(&check, (void *)&v4, sizeof(Onchip_struct_v4), 1, fp);
+      convV4toV5(&context->onchip, &v4);
    }else {
      yread(&check, (void *)&context->onchip, sizeof(Onchip_struct), 1, fp);
+   }
+   if (version < 5) {
+      /* The old cache contents are not convertible.  Rebuild the control
+         state from the saved CCR; the cache starts empty. */
+      cache_set_ccr(&context->onchip.cache, context->onchip.CCR);
    }
 
    // Read internal variables
@@ -2946,6 +2876,9 @@ int SH2LoadState(SH2_struct *context, FILE *fp, UNUSED int version, int size)
    SH2Core->SetInterrupts(context, context->NumberOfInterrupts, context->interrupts);
    yread(&check, (void *)context->AddressArray, sizeof(u32), 0x100, fp);
    yread(&check, (void *)context->DataArray, sizeof(u8), 0x1000, fp);
+   if (version < 5 && yabsys.use_sh2_cache) {
+      convV4DataArray(context);
+   }
    yread(&check, (void *)&context->delay, sizeof(u32), 1, fp);
    yread(&check, (void *)&context->cycles, sizeof(u32), 1, fp);
    yread(&check, (void *)&context->isslave, sizeof(u8), 1, fp);

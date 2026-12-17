@@ -52,6 +52,9 @@
 #include <GLES3/gl3.h>
 
 #include "yabause.h"
+#ifdef CACHE_STATICS
+#include "sh2cache.h"
+#endif
 #include "vdp1.h"     /* VIDCore->GetNativeResolution / Resize */
 #include "vidogl.h"
 #include "sh2core.h"
@@ -912,6 +915,7 @@ static int  opt_texcache_persist = 1;   /* on by default: the fence removed the 
 static int  opt_interlace_half = 0;
 static int  opt_frameskip = 0;
 static int  opt_sh2coretype = 3;                /* dynarec (DYNAREC_DEVMIYAX) */
+static int  opt_sh2_cache = 0;
 static int  opt_addon_cart = CART_DRAM32MBIT;
 /* "Region" core option: the area the emulated SMPC reports (smpc.c: SmpcInit).
    0 = auto, i.e. the engine's own detection (the first area code of the disc
@@ -1014,6 +1018,7 @@ static void yab_options_read(void)
 
    opt_sh2coretype = opt_is("yabasanshiro_sh2coretype", "interpreter")
                      ? SH2CORE_INTERPRETER : 3;
+   opt_sh2_cache = opt_is("yabasanshiro_sh2_cache", "enabled");
 
    if (opt_is("yabasanshiro_addon_cart", "none"))                 opt_addon_cart = CART_NONE;
    else if (opt_is("yabasanshiro_addon_cart", "1M_extended_ram")) opt_addon_cart = CART_DRAM8MBIT;
@@ -1301,6 +1306,8 @@ void LibretroEngineContextReset(void)
       static yabauseinit_struct yinit;
       memset(&yinit, 0, sizeof(yinit));
       yinit.sh2coretype     = opt_sh2coretype;   /* core option "SH2 Core" */
+      yinit.use_sh2_cache   = opt_sh2_cache;     /* core option "SH2 Cache" */
+      LOG_INFO("SH2 cache: %s\n", opt_sh2_cache ? "enabled" : "disabled");
 #ifdef HAVE_VULKAN
       yinit.vidcoretype     = hw_is_vulkan ? VIDCORE_VULKAN : VIDCORE_OGL;
 #else
@@ -2586,6 +2593,19 @@ RETRO_API void retro_run(void)
                acc_call_ms = acc_gap_ms = acc_finish_ms = 0.0;
                acc_calls = acc_machine_n = 0;
             }
+#ifdef CACHE_STATICS
+            {
+               cache_stats_t st;
+               cache_stats_get(0, &st);
+               LOG_INFO("SH2CACHE cpu0 hits=%u misses=%u writes=%u write_hits=%u fills=%u purge_all=%u purge_line=%u through_hits=%u",
+                        st.read_hits, st.read_misses, st.writes, st.write_hits,
+                        st.line_fills, st.purge_all, st.purge_line, st.through_write_hits);
+               cache_stats_get(1, &st);
+               LOG_INFO("SH2CACHE cpu1 hits=%u misses=%u writes=%u write_hits=%u fills=%u purge_all=%u purge_line=%u through_hits=%u",
+                        st.read_hits, st.read_misses, st.writes, st.write_hits,
+                        st.line_fills, st.purge_all, st.purge_line, st.through_write_hits);
+            }
+#endif
             {
                /* Audio, once per second: which path is live, what the submit
                   costs on the thread that owns it, and the ring balance.  In
@@ -3187,6 +3207,9 @@ static void sram_sync(void)
 
 RETRO_API bool retro_load_game(const struct retro_game_info *game)
 {
+#ifdef CACHE_STATICS
+   cache_stats_reset();
+#endif
    /* The render target's format is whatever this call answers, and the front
       end builds the FBO before context_reset can hand it to us: RetroArch on
       GLES gives a 32-bit RGBA8 target only to a core that asks for 32-bit,

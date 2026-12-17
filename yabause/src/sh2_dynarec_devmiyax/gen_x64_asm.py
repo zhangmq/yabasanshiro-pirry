@@ -123,6 +123,7 @@ add('DMULU', TWO, '  mov  eax, [r15+rcx*4]\n  mov  edx, [r15+rdx*4]\n  imul rax,
 # only needed after the call could be loaded late instead, but keeping one shape
 # for all of them is easier to audit.
 GETB='  call qword ptr [r15+104]\n'
+GETB_TAS='  call qword ptr [r15+224]\n'
 GETW='  call qword ptr [r15+112]\n'
 GETL='  call qword ptr [r15+120]\n'
 SETB='  call qword ptr [r15+128]\n'
@@ -192,7 +193,7 @@ add('MOVLLG', DISP, '  shl  edi, 2\n' + GBR + GETL + '  mov  [r15], eax\n', imm=
 add('MOVA', '  mov  eax, 0\n', '  mov  edx, r14d\n  add  edx, 4\n  and  edx, -4\n  lea  edx, [rdx+rax*4]\n  mov  [r15], edx\n', imm='1')
 
 # TAS.B @Rn: T = (byte == 0), then write back byte|0x80
-add('TAS', '  mov  edx, 0\n', '  mov  edi, [r15+rdx*4]\n' + KEEP('rdi') + GETB + DROP('rdi') +
+add('TAS', '  mov  edx, 0\n', '  mov  edi, [r15+rdx*4]\n' + KEEP('rdi') + GETB_TAS + DROP('rdi') +
     '  movzx eax, al\n  test eax, eax\n  sete cl\n  movzx ecx, cl\n  and  ebx, -2\n  or   ebx, ecx\n'
     '  or   eax, 0x80\n  mov  esi, eax\n' + SETB, dest='1')
 

@@ -1,4 +1,4 @@
-﻿/*  Copyright 2005 Guillaume Duhamel
+/*  Copyright 2005 Guillaume Duhamel
     Copyright 2005-2006 Theo Berkau
 
     This file is part of Yabause.
@@ -81,16 +81,6 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 
 #include "vidsoft.h"
 #include "vidogl.h"
-
-#if CACHE_ENABLE
-#else
-u8 FASTCALL MappedMemoryReadByteNocache(u32 addr){ return MappedMemoryReadByte(addr, NULL); }
-u16 FASTCALL MappedMemoryReadWordNocache(u32 addr){ return MappedMemoryReadWord(addr, NULL); }
-u32 FASTCALL MappedMemoryReadLongNocache(u32 addr){ return MappedMemoryReadLong(addr, NULL); }
-void FASTCALL MappedMemoryWriteByteNocache(u32 addr, u8 val){ MappedMemoryWriteByte(addr,val, NULL);  }
-void FASTCALL MappedMemoryWriteWordNocache(u32 addr, u16 val){ MappedMemoryWriteWord(addr, val, NULL); }
-void FASTCALL MappedMemoryWriteLongNocache(u32 addr, u32 val){ MappedMemoryWriteLong(addr, val, NULL); }
-#endif
 
 //////////////////////////////////////////////////////////////////////////////
 
@@ -875,14 +865,7 @@ INLINE int getVramCycle(u32 addr) {
 
 
 //////////////////////////////////////////////////////////////////////////////
-#if CACHE_ENABLE
-u8 FASTCALL MappedMemoryReadByte(u32 addr){
-	return cache_memory_read_b(&CurrentSH2->onchip.cache, addr);
-}
-u8 FASTCALL MappedMemoryReadByteNocache(u32 addr)
-#else
-u8 FASTCALL MappedMemoryReadByte(u32 addr, u32 * cycle)
-#endif
+u8 FASTCALL MappedMemoryReadByteNocache(u32 addr, u32 * cycle)
 {
   if (cycle != NULL) {
     GET_MEM_CYCLE_R
@@ -938,14 +921,7 @@ u8 FASTCALL MappedMemoryReadByte(u32 addr, u32 * cycle)
 
 
 //////////////////////////////////////////////////////////////////////////////
-#if CACHE_ENABLE
-u16 FASTCALL MappedMemoryReadWord(u32 addr){
-	return cache_memory_read_w(&CurrentSH2->onchip.cache, addr);
-}
-u16 FASTCALL MappedMemoryReadWordNocache(u32 addr)
-#else
-u16 FASTCALL MappedMemoryReadWord(u32 addr, u32 * cycle)
-#endif
+u16 FASTCALL MappedMemoryReadWordNocache(u32 addr, u32 * cycle)
 {
   if (cycle != NULL) {
     GET_MEM_CYCLE_R
@@ -1000,14 +976,7 @@ u16 FASTCALL MappedMemoryReadWord(u32 addr, u32 * cycle)
 }
 
 //////////////////////////////////////////////////////////////////////////////
-#if CACHE_ENABLE
-u32 FASTCALL MappedMemoryReadLong(u32 addr){
-	return cache_memory_read_l(&CurrentSH2->onchip.cache, addr);
-}
-u32 FASTCALL MappedMemoryReadLongNocache(u32 addr)
-#else
-u32 FASTCALL MappedMemoryReadLong(u32 addr, u32 * cycle)
-#endif
+u32 FASTCALL MappedMemoryReadLongNocache(u32 addr, u32 * cycle)
 {
   if (cycle != NULL) {
     GET_MEM_CYCLE_R
@@ -1065,14 +1034,7 @@ u32 FASTCALL MappedMemoryReadLong(u32 addr, u32 * cycle)
 }
 
 //////////////////////////////////////////////////////////////////////////////
-#if CACHE_ENABLE
-void FASTCALL MappedMemoryWriteByte(u32 addr, u8 val){
-	cache_memory_write_b(&CurrentSH2->onchip.cache,addr,val);
-}
-void FASTCALL MappedMemoryWriteByteNocache(u32 addr, u8 val)
-#else
-void FASTCALL MappedMemoryWriteByte(u32 addr, u8 val, u32 * cycle)
-#endif
+void FASTCALL MappedMemoryWriteByteNocache(u32 addr, u8 val, u32 * cycle)
 {
   if (cycle != NULL) {
     GET_MEM_CYCLE_W
@@ -1128,14 +1090,7 @@ void FASTCALL MappedMemoryWriteByte(u32 addr, u8 val, u32 * cycle)
 }
 
 //////////////////////////////////////////////////////////////////////////////
-#if CACHE_ENABLE
-void FASTCALL MappedMemoryWriteWord(u32 addr, u16 val){
-	cache_memory_write_w(&CurrentSH2->onchip.cache, addr, val);
-}
-void FASTCALL MappedMemoryWriteWordNocache(u32 addr, u16 val)
-#else
-void FASTCALL MappedMemoryWriteWord(u32 addr, u16 val, u32 * cycle )
-#endif
+void FASTCALL MappedMemoryWriteWordNocache(u32 addr, u16 val, u32 * cycle )
 {
   if (cycle != NULL) {
     GET_MEM_CYCLE_W
@@ -1191,14 +1146,7 @@ void FASTCALL MappedMemoryWriteWord(u32 addr, u16 val, u32 * cycle )
 }
 
 //////////////////////////////////////////////////////////////////////////////
-#if CACHE_ENABLE
-void FASTCALL MappedMemoryWriteLong(u32 addr, u32 val){
-	cache_memory_write_l(&CurrentSH2->onchip.cache, addr, val);
-}
-void FASTCALL MappedMemoryWriteLongNocache(u32 addr, u32 val)
-#else
-void FASTCALL MappedMemoryWriteLong(u32 addr, u32 val, u32 * cycle )
-#endif
+void FASTCALL MappedMemoryWriteLongNocache(u32 addr, u32 val, u32 * cycle )
 {
   if (cycle != NULL) {
     GET_MEM_CYCLE_W
@@ -2370,4 +2318,69 @@ result_struct *MappedMemorySearch(u32 startaddr, u32 endaddr, int searchtype,
 
    maxresults[0] = numresults;
    return results;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// SH-2 memory API.  The Nocache functions above are the raw bus accesses;
+// these entry points model the SH7604 on-chip cache when the option is on.
+//////////////////////////////////////////////////////////////////////////////
+
+u8 FASTCALL MappedMemoryReadByte(u32 addr, u32 *cycle)
+{
+  if (yabsys.use_sh2_cache)
+    return cache_memory_read_b(&CurrentSH2->onchip.cache, addr, cycle);
+  return MappedMemoryReadByteNocache(addr, cycle);
+}
+
+u16 FASTCALL MappedMemoryReadWord(u32 addr, u32 *cycle)
+{
+  if (yabsys.use_sh2_cache)
+    return cache_memory_read_w(&CurrentSH2->onchip.cache, addr, cycle, 0);
+  return MappedMemoryReadWordNocache(addr, cycle);
+}
+
+u16 FASTCALL MappedMemoryReadInst(u32 addr, u32 *cycle)
+{
+  if (yabsys.use_sh2_cache)
+    return cache_memory_read_w(&CurrentSH2->onchip.cache, addr, cycle, 1);
+  return MappedMemoryReadWordNocache(addr, cycle);
+}
+
+/* TAS reads are cache-through even in a cacheable area and do not compare
+   address tags (SH7604 manual, section 8.4.4).  The write half of TAS still
+   uses the normal cached write path and does tag comparison. */
+u8 FASTCALL MappedMemoryReadByteTas(u32 addr, u32 *cycle)
+{
+  return MappedMemoryReadByteNocache(addr, cycle);
+}
+
+u32 FASTCALL MappedMemoryReadLong(u32 addr, u32 *cycle)
+{
+  if (yabsys.use_sh2_cache)
+    return cache_memory_read_l(&CurrentSH2->onchip.cache, addr, cycle);
+  return MappedMemoryReadLongNocache(addr, cycle);
+}
+
+void FASTCALL MappedMemoryWriteByte(u32 addr, u8 val, u32 *cycle)
+{
+  if (yabsys.use_sh2_cache)
+    cache_memory_write_b(&CurrentSH2->onchip.cache, addr, val, cycle);
+  else
+    MappedMemoryWriteByteNocache(addr, val, cycle);
+}
+
+void FASTCALL MappedMemoryWriteWord(u32 addr, u16 val, u32 *cycle)
+{
+  if (yabsys.use_sh2_cache)
+    cache_memory_write_w(&CurrentSH2->onchip.cache, addr, val, cycle);
+  else
+    MappedMemoryWriteWordNocache(addr, val, cycle);
+}
+
+void FASTCALL MappedMemoryWriteLong(u32 addr, u32 val, u32 *cycle)
+{
+  if (yabsys.use_sh2_cache)
+    cache_memory_write_l(&CurrentSH2->onchip.cache, addr, val, cycle);
+  else
+    MappedMemoryWriteLongNocache(addr, val, cycle);
 }

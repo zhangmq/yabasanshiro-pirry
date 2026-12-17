@@ -2307,7 +2307,7 @@ x86_TAS:
   mov  edi, [r15+rdx*4]
   push rdi
   push rdi
-  call qword ptr [r15+104]
+  call qword ptr [r15+224]
   pop  rdi
   pop  rdi
   movzx eax, al

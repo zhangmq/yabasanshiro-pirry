@@ -245,6 +245,7 @@ int YabauseInit(yabauseinit_struct *init)
 
    yabsys.frame_count = 0;
    yabsys.sync_shift = init->sync_shift;
+   yabsys.use_sh2_cache = init->use_sh2_cache;
 
    // Need to set this first, so init routines see it
    yabsys.UseThreads = init->usethreads;
@@ -1158,18 +1159,6 @@ int YabauseEmulate(void) {
      }
    }
 #endif
-#endif
-
-#ifdef CACHE_STATICS
-   DebugLog( "%d: MSH2 hit:%d, miss:%d, wirte:%d", yabsys.frame_count, MSH2->onchip.cache.read_hit_count, MSH2->onchip.cache.read_miss_count, MSH2->onchip.cache.write_count );
-   MSH2->onchip.cache.read_hit_count = 0;
-   MSH2->onchip.cache.read_miss_count = 0;
-   MSH2->onchip.cache.write_count = 0;
-
-   DebugLog( "%d: SSH2 hit:%d, miss:%d, wirte:%d", yabsys.frame_count, SSH2->onchip.cache.read_hit_count, SSH2->onchip.cache.read_miss_count, SSH2->onchip.cache.write_count );
-   SSH2->onchip.cache.read_hit_count = 0;
-   SSH2->onchip.cache.read_miss_count = 0;
-   SSH2->onchip.cache.write_count = 0;
 #endif
 
    return 0;

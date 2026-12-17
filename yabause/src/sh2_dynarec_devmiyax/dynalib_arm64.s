@@ -117,14 +117,18 @@ extern _EachClock, _DelayEachClock, _DebugEachClock, _DebugDelayClock
   blr x10
 .endm  
 
+.macro CALL_GETMEM_BYTE_TAS
+  ldr x10 , [x19, #(16+3+7)*4+(15*8) ]
+  blr x10
+.endm
+
 .macro CALL_GETMEM_WORD 
   ldr x10 , [x19, #(16+3+7)*4+(1*8) ]  
   blr x10
 .endm  
 
 .macro CALL_GETMEM_LONG
-  ldr x10 , [x19, #(16+3+7)*4+(2*8) ]  
-  blr x10
+  blr x29
 .endm  
 
 
@@ -275,6 +279,7 @@ stp  x23, x24, [sp,#32]
 stp  x29, x30, [sp,#48] 
 stp  x25, x26, [sp,#64]
 mov x19, x0      // GenReg( w0 has adress of m_pDynaSh2)
+ldr x29, [x19, #(16+3+7)*4+(2*8)] // cached memGetLongCache pointer
 LDR_PC w20       // PC
 LDR_COUNT w21    // ClockCounter
 LDR_EXIT_COUNT w25 // Target Count
@@ -783,7 +788,7 @@ sxth w0, w0
 str  w0, [x19, x22]
 
 
-opdesc MOVL_MEM_REG, (6*4),0,4,0xff,0xff,0xff
+opdesc MOVL_MEM_REG, 20,0,4,0xff,0xff,0xff
 opfunc MOVL_MEM_REG
 mov w1,  #0  // c
 mov w22,  #0  // b
@@ -816,7 +821,7 @@ sxth	w0, w0
 str	w0, [x19,x23]
 
 
-opdesc MOVLP,	(8*4),0,4,0xff,0xff,0xff
+opdesc MOVLP,	28,0,4,0xff,0xff,0xff
 opfunc MOVLP
 mov  w22, #0 // m
 mov  w23, #0 // n
@@ -859,7 +864,7 @@ sxth w0,w0
 str w0, [x19, x22]
 
 
-opdesc MOVLL0,	(8*4),0,4,0xff,0xff,0xff
+opdesc MOVLL0,	28,0,4,0xff,0xff,0xff
 opfunc MOVLL0
 mov w1,  #0  
 mov w22 , #0  
@@ -1290,7 +1295,7 @@ opdesc RTS,			4,0xff,0xff,0xff,0xff,0xff
 opfunc RTS
 LDR_PR w0
 
-opdesc RTE,			(16*4),0xff,0xff,0xff,0xff,0xff
+opdesc RTE,			56,0xff,0xff,0xff,0xff,0xff
 opfunc RTE
 ldr     w0, [x19, #60]
 CALL_GETMEM_LONG
@@ -1307,7 +1312,7 @@ and     w0, w0, w1
 STR_SR  w0
 mov     w0, w22
 
-opdesc TRAPA,	  (17*4),0xff,0xff,0xff,(13*4),0xff
+opdesc TRAPA,	  64,0xff,0xff,0xff,(13*4),0xff
 opfunc TRAPA
 ldr w0, [x19, #60]  // w0 = R[15]
 sub w0, w0, #4         // w0 -= 4
@@ -1416,7 +1421,7 @@ lsl     w0, w0, #22
 lsr     w0, w0, #22  // SR = w0 & 0w000003f3;
 STR_SR  w0
 
-opdesc LDC_SR_INC,	(12*4),0xff,0,0xff,0xff,0xff
+opdesc LDC_SR_INC,	44,0xff,0,0xff,0xff,0xff
 opfunc LDC_SR_INC
 mov     w1, #0  // m
 ldr     w23, [x19, x1] // w23 = R[m] 
@@ -1438,7 +1443,7 @@ ldr     w0, [x19, x0] // w5 = R[m]
 STR_GBR  w0
  
 
-opdesc LDC_GBR_INC,	(7*4),0xff,0,0xff,0xff,0xff
+opdesc LDC_GBR_INC,	24,0xff,0,0xff,0xff,0xff
 opfunc LDC_GBR_INC
 mov w2, #0 // m
 ldr w0, [x19, x2]
@@ -1454,7 +1459,7 @@ mov     w0, #0  // m
 ldr     w0, [x19, x0] // w5 = R[m] 
 STR_VBR  w0
 
-opdesc LDC_VBR_INC,	(7*4),0xff,0,0xff,0xff,0xff
+opdesc LDC_VBR_INC,	24,0xff,0,0xff,0xff,0xff
 opfunc LDC_VBR_INC
 mov w2, #0 // m
 ldr w0, [x19, x2]
@@ -1487,7 +1492,7 @@ mov w0, #0 // b
 ldr w0, [x19, x0]
 STR_PR w0
 
-opdesc LDS_PR_INC,	(7*4),0xff,0,0xff,0xff,0xff
+opdesc LDS_PR_INC,	24,0xff,0,0xff,0xff,0xff
 opfunc LDS_PR_INC
 mov w2, #0 // m
 ldr w0, [x19, x2]
@@ -1504,7 +1509,7 @@ ldr w0, [x19, x0]
 STR_MACH w0
 
 
-opdesc LDS_MACH_INC,	28,0xff,0,0xff,0xff,0xff
+opdesc LDS_MACH_INC,	24,0xff,0,0xff,0xff,0xff
 opfunc LDS_MACH_INC
 mov w2, #0 // m
 ldr w0, [x19, x2]
@@ -1521,7 +1526,7 @@ ldr w0, [x19, x0]
 STR_MACL w0
 
 
-opdesc LDS_MACL_INC,	28,0xff,0,0xff,0xff,0xff
+opdesc LDS_MACL_INC,	24,0xff,0,0xff,0xff,0xff
 opfunc LDS_MACL_INC
 mov w2, #0 // m
 ldr w0, [x19, x2]
@@ -1554,7 +1559,7 @@ CALL_GETMEM_WORD
 sxth w0,w0
 str w0, [x19, x22] // R[n] = readval
 
-opdesc MOVLI,  36,0xff,0,0xff,4,0xff
+opdesc MOVLI,  32,0xff,0,0xff,4,0xff
 opfunc MOVLI
 mov w22, #0 // n
 mov w2, #0 // disp
@@ -1586,7 +1591,7 @@ CALL_GETMEM_WORD
 sxth w0,w0
 str  w0, [x19, #0]
 
-opdesc MOVLL4, (8*4),0,(6*4),(2*4),0xff,0xff
+opdesc MOVLL4, 28,0,20,8,0xff,0xff
 opfunc MOVLL4
 mov w0, #0 // n
 ldr w2, [x19, x0]
@@ -1643,7 +1648,7 @@ CALL_GETMEM_WORD
 sxth w0,w0
 str  w0, [x19]
 
-opdesc MOVLLG,    24,0xff,0xff,0xff,0,0xff
+opdesc MOVLLG,    20,0xff,0xff,0xff,0,0xff
 opfunc MOVLLG
 mov w0, #0
 LDR_GBR w1
@@ -1742,7 +1747,7 @@ opdesc TAS,  (15*4),0xff,0,0xff,0xff,0xff
 opfunc TAS
 mov     w22, #0
 ldr     w0, [x19, x22]
-CALL_GETMEM_BYTE
+CALL_GETMEM_BYTE_TAS
 uxtb	w0, w0
 LDR_SR w3
 cbz	w0, TAS.ZERO
@@ -1933,7 +1938,7 @@ STR_MACL w1
 // MACL   ans = 32bit -> 64 bit MUL
 //        (MACH << 32 + MACL)  + ans 
 //-------------------------------------------------------------
-opdesc MAC_L, ((36)*4),0,4,0xff,0xff,0xff 
+opdesc MAC_L, 136,0,4,0xff,0xff,0xff 
 opfunc MAC_L
 mov w24, #0
 mov w23, #0
@@ -2411,7 +2416,7 @@ memGetByteFast5:
 // (= targetcnt of the time slice), w26 SR; 80-byte stack frame from the prolog.
 // Offsets: SR 64, PC 88, COUNT 92, ICOUNT 96, memcycle 192, lookup_hw 200,
 // cur_block 208, chain_target 216 (static_assert in DynarecSh2.h),
-// Block.flags 2060, PROLOGSIZE 44.
+// Block.flags 2060, PROLOGSIZE 48.
 // ===================================================================
 .section .text
 .align 4
@@ -2527,7 +2532,7 @@ chain_stub:
   STR_PC w20                     // stored state as after the old epilogue + prologue
   STR_COUNT w21
   STR_SR_REG w26
-  add  x9, x9, #44               // behind the prologue (the frame stays)
+  add  x9, x9, #48               // behind the prologue (the frame stays)
   br   x9
 9:                               // = old epilogue
   STR_PC w20

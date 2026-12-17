@@ -47,8 +47,6 @@ extern "C" {
 #include <stdlib.h>
 #include "core.h"
 
-//#define CACHE_ENABLE 0 
-
   /* Type 1 Memory, faster for byte (8 bits) accesses */
 
   u8 * T1MemoryInit(u32);
@@ -365,6 +363,8 @@ extern "C" {
   void MappedMemoryCartRemap(void);
   u8 FASTCALL MappedMemoryReadByte(u32 addr, u32 * cycle);
   u16 FASTCALL MappedMemoryReadWord(u32 addr, u32 * cycle);
+  u16 FASTCALL MappedMemoryReadInst(u32 addr, u32 * cycle);
+  u8 FASTCALL MappedMemoryReadByteTas(u32 addr, u32 * cycle);
 #ifdef __LIBRETRO__
 u16 FASTCALL DMAMappedMemoryReadWord(u32 addr);
 #endif
@@ -372,12 +372,12 @@ u16 FASTCALL DMAMappedMemoryReadWord(u32 addr);
   void FASTCALL MappedMemoryWriteByte(u32 addr, u8 val, u32 * cycle);
   void FASTCALL MappedMemoryWriteWord(u32 addr, u16 val, u32 * cycle);
   void FASTCALL MappedMemoryWriteLong(u32 addr, u32 val, u32 * cycle);
-  u8 FASTCALL MappedMemoryReadByteNocache(u32 addr);
-  u16 FASTCALL MappedMemoryReadWordNocache(u32 addr);
-  u32 FASTCALL MappedMemoryReadLongNocache(u32 addr);
-  void FASTCALL MappedMemoryWriteByteNocache(u32 addr, u8 val);
-  void FASTCALL MappedMemoryWriteWordNocache(u32 addr, u16 val);
-  void FASTCALL MappedMemoryWriteLongNocache(u32 addr, u32 val);
+  u8 FASTCALL MappedMemoryReadByteNocache(u32 addr, u32 *cycle);
+  u16 FASTCALL MappedMemoryReadWordNocache(u32 addr, u32 *cycle);
+  u32 FASTCALL MappedMemoryReadLongNocache(u32 addr, u32 *cycle);
+  void FASTCALL MappedMemoryWriteByteNocache(u32 addr, u8 val, u32 *cycle);
+  void FASTCALL MappedMemoryWriteWordNocache(u32 addr, u16 val, u32 *cycle);
+  void FASTCALL MappedMemoryWriteLongNocache(u32 addr, u32 val, u32 *cycle);
 
   extern u8 *HighWram;
   extern u8 *LowWram;

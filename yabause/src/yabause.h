@@ -86,6 +86,7 @@ typedef struct
    int scsp_sync_count_per_frame;
    int scsp_main_mode;
    u32 sync_shift;
+   int use_sh2_cache;
    const char *playRecordPath;
 #ifdef __LIBRETRO__
    /* ST-V: romset assembly inputs (STVSingleInit/STVInit in stv.c).
@@ -152,6 +153,7 @@ typedef struct
    u32 frame_count;
    int extend_backup;
    u32 sync_shift;
+   int use_sh2_cache;
 #ifdef __LIBRETRO__
    /* ST-V (Sega Titan Video): set by STVInit()/STVSingleInit() in stv.c. */
    u8 isSTV;
